@@ -355,7 +355,9 @@ class Benchmark:
         })
 
     def purge(self):
-        cmd = ["sudo", "-n", "purge"] if sys.platform == "darwin" else ["sudo", "-n", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]
+        cmd = ["purge"] if sys.platform == "darwin" else ["sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]
+        if os.geteuid() != 0:
+            cmd = ["sudo", "-n"] + cmd
         try:
             ok = subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0
         except (OSError, subprocess.TimeoutExpired):

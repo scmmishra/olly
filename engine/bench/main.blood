@@ -38,7 +38,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(command: str, args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError, cli.Usage } {
+priv fn run(command: str, args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError, cli.Usage } {
     match command {
         "describe" => run_describe(cli.parse<DescribeOpts>(args)?)?
         "gen-speed" => run_gen_speed(cli.parse<GenSpeedOpts>(args)?)?
@@ -107,8 +107,8 @@ pub struct QueryOpts {
     only: str
     @cli.Command(help: "Rounds. Each one runs every query once, with other parameters", default: "20")
     runs: u64
-    @cli.Command(help: "When not 0, run rounds until this time has passed, and ignore --runs", default: "0")
-    seconds: u64
+    @cli.Command(help: "Seconds from the start of one round to the start of the next. A late round starts at once", default: "0")
+    interval: u64
     @cli.Command(help: "Number of the first run. Other numbers give other parameters", default: "0")
     first_run: u64
     @cli.Command(help: "Queries at the same time", default: "1")
@@ -226,7 +226,7 @@ priv const MAX_RUNS: u64 = 1_000_000
 
 priv const MAX_CONNS: u64 = 64
 
-priv fn run_load_command(o: LoadOpts) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError } {
+priv fn run_load_command(o: LoadOpts) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError } {
     let sig = parse_signal(o.signal)?
     let encoding = Encoding.parse(o.encoding) ?? fail ToolError { msg: "--encoding must be none, gzip or zstd, not '${o.encoding}'" }
     in_range("--rows", o.rows, MAX_ROWS)?
@@ -246,7 +246,7 @@ priv fn run_load_command(o: LoadOpts) -> u8 needs { std.sys.Net, std.sys.Stdio, 
     if report.ok { 0 } else { 1 }
 }
 
-priv fn run_query_command(o: QueryOpts) -> u8 needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { ToolError } {
+priv fn run_query_command(o: QueryOpts) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { ToolError } {
     if !is_suite(o.suite) { fail ToolError { msg: "--suite must be triage, search, trace, agg or all, not '${o.suite}'" } }
     in_range("--rows", o.rows, MAX_ROWS)?
     in_range("--runs", o.runs, MAX_RUNS)?
@@ -260,7 +260,7 @@ priv fn run_query_command(o: QueryOpts) -> u8 needs { std.sys.Net, std.sys.Stdio
     }
     let chosen = choose_queries(o.suite, o.only)
     if chosen.len() == 0 { fail ToolError { msg: "the suite '${o.suite}' has no query named '${o.only}'" } }
-    let plan = QueryPlan { target: Target.parse(o.url)?, runs: o.runs, seconds: o.seconds, first_run: o.first_run % MAX_ROWS, concurrency: o.concurrency }
+    let plan = QueryPlan { target: Target.parse(o.url)?, runs: o.runs, interval: o.interval, first_run: o.first_run % MAX_ROWS, concurrency: o.concurrency }
     let report = run_queries(corpus, chosen, plan)
     print_line(report.json)?
     if report.ok { 0 } else { 1 }

@@ -3,7 +3,7 @@ namespace olly.bench
 // A small keep-alive HTTP/1.1 client over `std.sys.Net`. `http.Client.Live` dials for every request
 // and copies the body, which would make the client the bottleneck of the load test.
 //
-// There is no request timeout. `run.py` limits the run time of the whole process.
+// A request fails when its answer is not complete within the time limit of the connection.
 
 /// Where the server is.
 @derive(Copy)
@@ -27,6 +27,11 @@ pub struct Conn {
     target: Target
     fd: std.os.Fd
     rx: std.bytes.Bytes
+    /// Tells when `fd` has bytes to read.
+    ready: std.sys.Poller
+    limit_ms: u64
+    /// `std.perf.now_ns` at which the current request fails.
+    deadline: u64 = 0
 }
 
 pub struct Reply {
@@ -41,35 +46,60 @@ pub struct Reply {
 /// The request got no valid reply.
 pub struct NoReply {
     pub why: str
+    /// The time limit passed.
+    pub late: bool = false
 }
 
 priv const CONNECT_TIMEOUT_SECS: i64 = 5
 priv const RECV_CHUNK: u64 = 65_536
 
-priv fn dial(t: Target) -> std.os.Fd needs { std.sys.Net } fails { NoReply } {
+priv fn dial(t: Target) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
     std.sys.Net.connect(t.addr, .Some(std.os.Timespec { sec: CONNECT_TIMEOUT_SECS, nsec: 0 })) catch {
         e => fail NoReply { why: "cannot connect to ${t.addr.text()}: ${e.kind}" }
     }
 }
 
-pub fn Conn.open(t: Target) -> Conn needs { std.sys.Net } fails { NoReply } {
+pub fn Conn.open(t: Target, limit_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
     let fd = dial(t)?
-    Conn { target: t, fd: move fd, rx: std.bytes.Bytes.new() }
+    let ready = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail NoReply { why: "cannot watch the connection: ${e.kind}" }
+        }
+    }
+    let c = Conn { target: t, fd: move fd, rx: std.bytes.Bytes.new(), ready, limit_ms }
+    c.watch() catch {
+        e => {
+            (move c).close()
+            fail e
+        }
+    }
+    c
 }
 
-pub fn Conn.reopen(mut c: Conn) needs { std.sys.Net } fails { NoReply } {
+priv fn Conn.watch(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
+    std.sys.Poll.register(mut c.ready, c.fd.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch {
+        e => fail NoReply { why: "cannot watch the connection: ${e.kind}" }
+    }
+}
+
+pub fn Conn.reopen(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
     let fresh = dial(c.target)?
+    std.sys.Poll.deregister(mut c.ready, c.fd.borrow().raw_fd()) ?? ()
     let old = std.mem.replace(mut c.fd, move fresh)
     std.sys.Net.close_quiet(move old)
+    c.watch()?
 }
 
-pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
-    let Conn { fd, .. } = c
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { fd, ready, .. } = c
+    std.sys.Poll.close(mut ready) ?? ()
     std.sys.Net.close_quiet(move fd)
 }
 
 /// Sends a request and reads the reply. `headers` holds complete header lines, each ending in CRLF.
-pub fn Conn.request(mut c: Conn, method: str, path: str, headers: str, body: [u8]) -> Reply needs { std.sys.Net } fails { NoReply } {
+pub fn Conn.request(mut c: Conn, method: str, path: str, headers: str, body: [u8]) -> Reply needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
+    c.deadline = std.perf.now_ns() + c.limit_ms * 1_000_000
     let head = "$method $path HTTP/1.1\r\nHost: ${c.target.addr.text()}\r\n${headers}Content-Length: ${body.len()}\r\n\r\n"
     // A server may answer and close before it has read the whole body, so a failed send is not the last word.
     let sent = try c.send(head, body)
@@ -87,7 +117,7 @@ pub fn Conn.request(mut c: Conn, method: str, path: str, headers: str, body: [u8
     }
 }
 
-priv fn Conn.send(mut c: Conn, head: [u8], body: [u8]) needs { std.sys.Net } fails { NoReply } {
+priv fn Conn.send(mut c: Conn, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
     try {
         let n = std.sys.Net.send_vectored2(c.fd, head, body)?
         if n < head.len() {
@@ -102,12 +132,19 @@ priv fn Conn.send(mut c: Conn, head: [u8], body: [u8]) needs { std.sys.Net } fai
 }
 
 /// Appends more bytes to `c.rx`. Returns false when the server closed the connection.
-priv fn Conn.more(mut c: Conn) -> bool needs { std.sys.Net } fails { NoReply } {
+priv fn Conn.more(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.perf.now_ns()
+        if now >= c.deadline { fail NoReply { why: "no answer within ${c.limit_ms} ms", late: true } }
+        let n = std.sys.Poll.wait(mut c.ready, mut events, .Some(c.deadline - now)) catch { e => fail NoReply { why: "waiting failed: ${e.kind}" } }
+        if n > 0 { break }
+    }
     let n = std.sys.Net.recv_upto(c.fd, mut c.rx, RECV_CHUNK) catch { e => fail NoReply { why: "receive failed: ${e.kind}" } }
     n > 0
 }
 
-priv fn Conn.receive(mut c: Conn) -> Reply needs { std.sys.Net } fails { NoReply } {
+priv fn Conn.receive(mut c: Conn) -> Reply needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
     c.rx.clear()
     loop {
         let head_end = std.bytes.find(c.rx, 0, c.rx.len(), "\r\n\r\n")
@@ -124,7 +161,7 @@ priv fn Conn.receive(mut c: Conn) -> Reply needs { std.sys.Net } fails { NoReply
 
 priv fn cut_short() -> NoReply { NoReply { why: "the reply was cut short" } }
 
-priv fn Conn.receive_body(mut c: Conn, head: http.ReplyHead) -> Reply needs { std.sys.Net } fails { NoReply } {
+priv fn Conn.receive_body(mut c: Conn, head: http.ReplyHead) -> Reply needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
     let retry = header_value(head.headers, "retry-after")
     let reply = Reply {
         status: head.status

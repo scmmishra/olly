@@ -25,7 +25,7 @@ Run each engine and profile on a machine of its own, as root. `clickhouse_vm.sh`
 
 ```sh
 # Run this once, and use the same number on every machine
-echo $(( ($(date +%s) - 600 - 3 * 86400) * 1000000000 ))
+echo $(( ($(date +%s) / 86400 - 3) * 86400 * 1000000000 ))
 
 export START_TS=<that number> LOG_ROWS=100000000 SPAN_ROWS=100000000 BACKGROUND_ROWS_PER_SEC=115000,half
 
@@ -63,20 +63,22 @@ benchmark/equivalence.py --profile tuned --server build/olly --tool build/ollybe
 
 | State | What happens |
 |---|---|
-| Cold | Before every single query: stop the server, drop the page cache, start the server, wait until it has loaded its tables. 5 samples per query. The p95 is the worst of them |
-| Hot | 30 rounds. A round runs every query once |
-| Under load, common rate | Rounds for 300 s, while logs arrive at the same rate in both engines |
-| Under load, half of own peak | The same, at half of the engine's own direct insert rate. This is the rule of the spec |
+| Cold | Before every single query: stop the server, drop the page cache, start the server, which answers only when its tables are loaded. 10 samples per query. The p95 is the worst of them |
+| Hot | 5 rounds to warm up, then 30 measured rounds. A round runs every query once |
+| Under load, common rate | 5 rounds to warm up, then 30 rounds while logs arrive at the same rate in both engines. Round `i` starts `i` x 20 s after the first one, or at once if the engine is late |
+| Under load, half of own peak | The same, at 52% of the engine's own peak log rate, so that at least half is reached. This is the rule of the spec |
 
-- The logs that arrive under load are later than the time range of the queries. So every query reads the same rows in every state. The runners count the rows in the range after each state.
-- A background load below 95% of the wanted rate is a problem, and `compare.py` then refuses to score.
-- A query has 60 s. ClickHouse queries that do not stop by themselves are cancelled. A query that timed out 3 times in a state is not run again in that state, and its quantiles count as incomplete.
+- Every engine runs the same rounds with the same parameters. `compare.py` refuses a state in which the rounds differ.
+- The data end at midnight UTC, and the logs that arrive under load have the present time. So every query reads the same rows in every state. The later rows are in another day partition of ClickHouse, which never merges with the queried ones. Olly's segments usually cover at most an hour.
+- Both phases under load start with exactly the loaded rows. Olly gets back a copy of its data folder. ClickHouse drops the later partitions. The runners check the row counts before and after.
+- The rate is measured while the queries run. Below 95% of the common rate, or below 50% of the own peak, the runner records a problem, and `compare.py` refuses the run.
+- A query has 60 s. A client waits 5 s longer. ClickHouse queries that do not stop by themselves are then cancelled. After 3 timeouts of a query in a state, both runners leave out its other rounds, and its quantiles count as incomplete. `/trace/{id}` of Olly has no time limit of its own, so there only the client's limit holds.
 - Latency is the HTTP round trip with the whole answer read. Olly's includes the waits after a busy reply. Quantiles use the nearest rank.
 - A query with fewer than 5 samples in a state is marked `(few)`.
 
 **Memory.** RSS once per second, and `VmHWM`, the highest RSS that the kernel saw. `VmHWM` is set back at the start of each phase. The score uses `VmHWM`.
 
-**Disk.** Olly: `du` of the data folder. ClickHouse: the active parts of the data tables. The report also shows `du` of the whole ClickHouse folder.
+**Disk.** Olly: the segment files of a signal, and `du` of the data folder for both signals. ClickHouse: the active parts of the data tables. The report also shows `du` of the whole ClickHouse folder. It is measured before the background rows are prepared. The score uses the logs alone, and logs and spans together.
 
 **Score.** `compare.py` judges the states that the spec names, at p95:
 
@@ -86,56 +88,55 @@ benchmark/equivalence.py --profile tuned --server build/olly --tool build/ollybe
 | 3D full-text search | cold, both states under load |
 | 3G memory | both states under load |
 
-An item passes when every query reaches the target in every state that counts. A query with a timeout or an error on either side does not pass. The other states are shown for information. `compare.py` refuses to score when the runs differ in corpus, start time, sizes, rounds or rates, when a phase or a query is missing, when a runner recorded a problem, or when the number of results of any run differs.
+An item passes when every query reaches the target in every state that counts. A query with a timeout or an error on either side does not pass. The other states are shown for information. `compare.py` refuses the runs when they differ in corpus, start time, sizes, rounds, rates or number of CPUs, when the two ClickHouse profiles differ in server settings or fsync, when a phase, a query or a round is missing, when a runner recorded a problem, or when the number of results of any round differs.
+
+A verdict needs the `tuned` profile and at least 100M logs and 100M spans. Smaller runs give the same tables as a diagnostic, without a verdict.
 
 ## The two profiles
 
-Both profiles use the query settings of ClickHouse as they come, with a time limit of 60 s. The query cache is off, which is the default. The query condition cache is on, which is also the default. Both lower the log level to `information` and turn off `trace_log`, `text_log` and `processors_profile_log`. With the package's settings the server used more CPU, and a stop took minutes.
+Both profiles use the query settings of ClickHouse as they come, with a time limit of 60 s. The query cache is off, which is the default. The query condition cache is on, which is also the default. It helps ClickHouse when a condition repeats. The server settings of both are those in `clickhouse-config.xml`, and `clickhouse_vm.sh` removes any other file next to it. They let the server answer only after its tables are loaded (`async_load_databases` off), lower the log level to `information` and turn off `trace_log`, `text_log` and `processors_profile_log`. With the package's settings the server used more CPU, and a stop took minutes.
 
 **`stock`** is the schema that the collector's ClickHouse exporter creates, unchanged. It has 8 text indexes on logs and 7 secondary indexes on spans.
 
-**`tuned`** is `tuned-schema.sql`: one schema for the whole workload, without knowledge of the parameters of the queries. It keeps the sort key, the partitions, the codecs and the index settings of the exporter. The differences, measured with 10M logs and 10M spans:
+**`tuned`** is `tuned-schema.sql`: one schema for the whole workload, without knowledge of the parameters of the queries. It keeps the sort key of the logs, the partitions, the materialized columns and the codecs of the exporter. We loaded each variant with 10M logs and 10M spans. Times are medians of 7 hot runs in ms.
 
-| Difference | Why |
-|---|---|
-| The log attributes, resource attributes and scope attributes of logs are `JSON` columns, with one subcolumn per key | Olly also stores each key as a column. `distinct_users_by_service` went from 441 to 156 ms and `rare_attribute_newest_100` from 137 to 91 ms. These columns take 6.2 bytes per row less. It costs time when whole rows are returned: `rare_token` went from 21 to 38 ms |
-| The attributes of spans stay `Map` | No query of the suite filters on them. As `JSON` they took 6 bytes per row less, but `spans_by_trace_id` went from 15 to 27 ms |
-| A projection with counts by service, severity and minute on logs | Olly keeps such counts too. It takes 0.02 bytes per row. `count_by_severity` went from 71 to 9 ms and `count_by_service_minute_all` from 127 to 31 ms |
-| No such projection on spans | The span query needs the average and the p99 of the duration. Counts do not help it |
+| Difference from `stock` | Kept | Measured |
+|---|---|---|
+| Binary ids: `FixedString(16)` and `FixedString(8)` instead of hex text. The span id of spans has no codec | yes | Part of 58.8 instead of 92.0 bytes per span. Olly stores binary ids too |
+| Spans sorted by `(TraceId, Timestamp)`, without any index | yes | `spans_by_trace_id` 9 instead of 17 ms. 58.8 bytes per span |
+| Spans in the exporter's order, with a projection of row offsets by `TraceId` | no | 21 ms, 72.9 bytes per span with `ZSTD(1)` |
+| Spans in the exporter's order, with a bloom filter on `TraceId` | no | 20 ms |
+| Bloom filter instead of a text index on the `TraceId` of logs | yes | 0.1 instead of 2.2 bytes per row. `trace_endpoint` 13 instead of 21 ms, together with the span order |
+| Counts by service, severity and minute as a projection on logs | yes | 0.02 bytes per row. `count_by_severity` 11 instead of 72 ms, `count_by_service_minute_all` 36 instead of 136 ms. Olly keeps such counts too |
+| `ZSTD(1)` instead of `ZSTD(3)` | no | 4% more bytes for logs and 9% for spans, and `rare_attribute_newest_100` took 125 instead of 102 ms |
+| `set` index on `SeverityNumber` | no | No query got faster |
+| Attributes as `JSON` columns | no | In an earlier version. Fewer bytes and a faster `distinct_users_by_service` (156 ms), but most queries that return rows were 1.4 to 2.5 times slower than `stock` |
 
-Secondary indexes. The sizes are of the `stock` tables, in bytes per row:
+Indexes of `stock` that `tuned` leaves out, in bytes per row:
 
-| Index | Bytes per row | Kept | Queries that use it |
-|---|---|---|---|
-| logs `idx_lower_body` | 31.0 | yes | `rare_phrase`, `rare_token`, `request_id` |
-| logs `idx_trace_id` | 2.2 | yes | `trace_endpoint` |
-| logs `idx_log_attr_value`, `idx_log_attr_key` | 8.8, 1.6 | no | `rare_attribute_newest_100` with a `Map`: 138 ms with them, 146 ms without. The `JSON` subcolumn needs no index |
-| logs `idx_res_attr_value`, `idx_res_attr_key` | 1.8, 0.5 | no | `pod_newest_100` with a `Map`: 16 ms with them, 25 ms without. 23 ms with `JSON` |
-| logs `idx_scope_attr_value`, `idx_scope_attr_key` | 0, 0 | no | none. The columns are empty |
-| spans `idx_trace_id` | 6.2 | yes | `spans_by_trace_id`, `trace_endpoint` |
-| spans `idx_span_attr_items`, `idx_span_attr_key` | 13.7, 0.5 | no | none |
-| spans `idx_res_attr_items`, `idx_res_attr_key` | 3.6, 0.5 | no | none |
-| spans `idx_duration`, `idx_lower_span_name` | 0, 0 | no | none |
-| the table `otel_traces_trace_id_ts` with its materialized view | 2.9 | no | none. The text index alone is faster (see below) |
+| Index | Bytes per row | Why it is left out |
+|---|---|---|
+| logs `idx_log_attr_value`, `idx_log_attr_key` | 8.8, 1.6 | `rare_attribute_newest_100` took 138 ms with them and 146 ms without. A value that is on 1 of 1,000 rows is in most granules |
+| logs `idx_res_attr_key`, `idx_scope_attr_key`, `idx_scope_attr_value` | 0.5, 0, 0 | No query uses them |
+| spans `idx_trace_id` | 6.2 | The sort key does its work |
+| spans `idx_span_attr_items`, `idx_span_attr_key`, `idx_res_attr_items`, `idx_res_attr_key` | 13.7, 0.5, 3.6, 0.5 | No query uses them |
+| spans `idx_duration`, `idx_lower_span_name` | 0, 0 | No query uses them |
+| the table `otel_traces_trace_id_ts` with its materialized view | 2.9 per span | The sort key does its work |
 
-The server settings are the same as for `stock`. `mlock_executable` stays on, as the package has it: the RSS after a start was 697 MB with it and 698 MB without, and the cold times did not change.
-
-We did not try other codecs, sort keys or partitions. The trace and span ids are random, so their columns cannot get much smaller.
+`tuned` keeps `idx_lower_body` (31.0 bytes per row) and `idx_res_attr_value` (1.8). Without the second one `pod_newest_100` took 27 instead of 15 ms. We did not evaluate cheaper indexes on the body. Turning `mlock_executable` off changed neither the RSS nor the cold times, so it stays on.
 
 ## The SQL of each query
 
-Each query has one fixed form per profile. We chose it on 10M logs and 10M spans, with a warm page cache and the query condition cache off. Times are the median and the slowest of 6 parameter sets, in ms. The timings of single queries vary by several ms. **Bold** is the chosen form.
+Each query has one fixed form per profile. We chose it on 10M logs and 10M spans, with a warm page cache and the query condition cache off. Times are the median and the slowest of 6 parameter sets, in ms. The `tuned` column is from an earlier version of that profile, with `JSON` attributes on logs. It chose the same forms. The timings of single queries vary by several ms. **Bold** is the chosen form.
 
 | Query | Form | stock | tuned |
 |---|---|---|---|
-| `pod_newest_100` | **stock: materialized column and `has(mapValues(...))`** | 16, 25 | - |
+| `pod_newest_100` | **materialized column and `has(mapValues(...))`** | 16, 25 | - |
 | | materialized column alone | 25, 34 | - |
 | | `ResourceAttributes['...']` | 24, 34 | - |
-| | **tuned: JSON path** | - | 23, 35 |
-| `rare_attribute_newest_100` | **stock: `LogAttributes['...']`**, uses the key and value indexes | 138, 164 | - |
+| `rare_attribute_newest_100` | **`LogAttributes['...']`** | 138, 164 | - |
 | | with `has(mapValues(...))` as well | 134, 161 | - |
 | | without indexes | 146, 171 | - |
-| | **tuned: JSON path** | - | 91, 127 |
 | `substring_in_token_newest_100` | **`positionCaseInsensitive(Body, x) > 0`** | 27, 49 | 20, 22 |
 | | `Body ILIKE` | 27, 44 | 20, 29 |
 | | `lower(Body) LIKE`, by the text index | 177, 194 | 195, 210 |
@@ -149,7 +150,7 @@ Each query has one fixed form per profile. We chose it on 10M logs and 10M spans
 | `count_common_substring` | **`positionCaseInsensitive(Body, x) > 0`** | 507, 540 | 513, 542 |
 | | `lower(Body) LIKE`, by the text index | 254, 320 | 236, 282 |
 | | `lower(Body) LIKE` without indexes | 487, 489 | 486, 489 |
-| `spans_by_trace_id` | **text index on the trace id** | 13, 20 | 27, 36 with `JSON`, 15, 22 with `Map` |
+| `spans_by_trace_id` | **condition on `TraceId`**, by the text index or the sort key | 13, 20 | 9, 11 in the final schema |
 | | lookup table, two subqueries | 19, 26 | - |
 | | lookup table, one `WITH` tuple | 16, 22 | - |
 | `count_by_service_minute_1h` | **rows** | 18, 22 | 19, 19 |
@@ -158,10 +159,8 @@ Each query has one fixed form per profile. We chose it on 10M logs and 10M spans
 | | **tuned: whole minutes from the projection, partial minutes from the rows** | - | 31, 33 |
 | `count_by_severity` | the same two forms | 71, 72 | 9, 9 |
 | `error_count_by_service` | the same two forms | 52, 54 | 9, 9 |
-| `distinct_users_by_service` | **stock: `uniqCombinedIf` over the map** | 441, 444 | - |
+| `distinct_users_by_service` | **`uniqCombinedIf` over the map** | 441, 444 | - |
 | | `uniqIf` over the map | 457, 462 | - |
-| | **tuned: `uniqCombined` of the JSON path** | - | 157, 166 |
-| | `uniq` of the JSON path | - | 177, 182 |
 | `span_duration_by_service` | **`quantileBFloat16`** | 89, 91 | 89, 90 |
 | | `quantileDD(0.01)` | 114, 118 | 113, 114 |
 | | `quantileTDigest` | 141, 142 | 140, 140 |
@@ -175,27 +174,24 @@ Each query has one fixed form per profile. We chose it on 10M logs and 10M spans
 
 ## The hard corpus
 
-`CORPUS=hard` keeps the services, the pods and the queries, and changes the rows: 2,480 message shapes instead of 62, opaque user ids of 22 letters and digits, 32-digit ids and 64-digit digests in bodies, JSON and multi-line bodies, half of the addresses IPv6, all 24 severities, more than 255 pairs of service and severity, and 5% of the rows up to 5 minutes late. It is meant to show how much the result depends on the data. Both ClickHouse profiles agree with Olly on it at 1M logs, but no full benchmark has run with it yet.
+`CORPUS=hard` keeps the services, the pods and the queries, and changes the rows: 2,480 message shapes instead of 62, opaque user ids of 22 letters and digits, 32-digit ids and 64-digit digests in bodies, JSON and multi-line bodies, half of the addresses IPv6, all 24 severities, more than 255 pairs of service and severity, and 5% of the rows up to 5 minutes late. It is a check of how much the result depends on the data.
 
-## Results at 10M logs and 10M spans
-
-`results/10m-run3-summary.md` and the two `10m-run3-*-comparison.md` files. All three runs used one machine, one after the other. That run differs from the current scripts in two ways. The `tuned` profile had `mlock_executable` off. And a cold query ran as soon as ClickHouse answered, before it had loaded its tables, which made the cold times of ClickHouse higher.
-
-## Known differences in fairness
+@@RESULTS@@## Known differences in fairness
 
 In favour of Olly:
 
 - The corpus is made by Olly's own tool. The standard corpus has few message shapes, which suits Olly's templates.
 - Olly accepts OTLP itself. ClickHouse needs a collector for that, on the same 4 cores.
-- We know Olly well. We tuned ClickHouse for a few hours, and an expert may do better. We did not try other sort keys.
+- We know Olly well. We tuned ClickHouse for a few hours, and an expert may do better. We tried no other sort key for logs and no cheaper index on the body.
 - The projection serves whole minutes only through SQL that splits the range. A user has to write that SQL.
 
 In favour of ClickHouse:
 
 - The rows of a direct insert are in ClickHouse's own format before the measurement. Olly decodes OTLP during the measurement, and the load generator makes the rows on the same cores.
-- Olly syncs its log to disk before it acknowledges a batch. ClickHouse does not sync an insert. `RUN_ARGS=--fsync` is meant to turn that on. We have not run it yet, so its cost is not known.
+- Olly syncs its log to disk before it acknowledges a batch. ClickHouse does not sync an insert. `RUN_ARGS=--fsync` turns that on, but we have not measured it.
 - The background rows of ClickHouse are ready-made files in inserts of about 100,000 rows. Olly gets OTLP batches of 5,000 rows, which `ollybench` makes during the queries.
 - Three system log tables are off.
+- The spans of `tuned` are sorted by trace. That is ideal for the queries of this suite. A search for the recent spans of a service would have to read whole days.
 - The queries know that the inner words of a phrase are whole words, and use the index for them.
 
 Neither:

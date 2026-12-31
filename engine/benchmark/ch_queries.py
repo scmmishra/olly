@@ -10,7 +10,7 @@ import subprocess
 import threading
 import urllib.parse
 
-from chlib import TABLES, Failed, literal
+from chlib import ID_BYTES, TABLES, Failed, literal
 
 SECOND = 10**9
 MINUTE = 60 * SECOND
@@ -121,6 +121,15 @@ class Writer:
         """The SQL of a request. Answers are JSONCompactEachRow."""
         return self.question(asked) + "\nFORMAT JSONCompactEachRow"
 
+    def column(self, name):
+        """SQL that gives a result column. A binary id becomes hex text again, and a missing one an empty string."""
+        if not self.tuned or name not in ID_BYTES:
+            return name
+        return f"if({name} = toFixedString('', {ID_BYTES[name]}), '', lower(hex({name})))"
+
+    def trace_is(self, trace):
+        return f"TraceId = {literal(trace)}" if not self.tuned else f"TraceId = toFixedString(unhex({literal(trace)}), 16)"
+
     def attribute(self, signal, name):
         """The column with the attributes, and the key in it."""
         if name.startswith("resource."):
@@ -128,13 +137,11 @@ class Writer:
         return ("LogAttributes" if signal == "logs" else "SpanAttributes"), name
 
     def field(self, signal, name):
-        """SQL for a column or an attribute. A missing attribute is an empty string in a map, and NULL in JSON."""
+        """SQL for a column or an attribute. A missing attribute is an empty string."""
         bare = name.removeprefix("attr:")
         if bare == name and name in FIELDS[signal]:
             return FIELDS[signal][name]
         column, key = self.attribute(signal, bare)
-        if self.tuned and signal == "logs":
-            return f"{column}.{'.'.join(f'`{part}`' for part in key.split('.'))}.:String"
         if signal == "logs" and column == "ResourceAttributes" and key in MATERIALIZED:
             return f"`__otel_materialized_{key}`"
         return f"{column}[{literal(key)}]"
@@ -169,7 +176,7 @@ class Writer:
             # Within 1% of the exact value, as docs/SEMANTICS.md asks of Olly: at most 0.73% off at 10M spans.
             return f"quantileBFloat16({agg['q']})({column})"
         if func == "count_distinct":
-            return f"ifNull(uniqCombined({column}), 0)" if self.tuned else f"uniqCombinedIf({column}, {column} != '')"
+            return f"uniqCombinedIf({column}, {column} != '')"
         raise Failed(f"no SQL for the aggregate {agg}")
 
     def key(self, signal, g):
@@ -185,13 +192,13 @@ class Writer:
         q = asked.body
         signal, table = q["signal"], TABLES[q["signal"]]
         if signal == "traces" and "eq" in q.get("filter", {}) and q["filter"]["eq"][0] == "trace_id":
-            return self.spans_of(q["filter"]["eq"][1], q["start"], q["end"], q["limit"], ", ".join(RESULT_COLUMNS["traces"]))
+            return self.spans_of(q["filter"]["eq"][1], q["start"], q["end"], q["limit"], ", ".join(map(self.column, RESULT_COLUMNS["traces"])))
         where = time_range(signal, q["start"], q["end"])
         condition = self.condition(signal, q["filter"]) if q.get("filter") else "1"
         if not q.get("aggs"):
             way = "ASC" if q.get("order") == "asc" else "DESC"
             by = f"toStartOfFiveMinutes(Timestamp) {way}, Timestamp {way}" if signal == "logs" else f"Timestamp {way}"
-            return f"SELECT {', '.join(RESULT_COLUMNS[signal])} FROM {table} WHERE {where} AND {condition} ORDER BY {by} LIMIT {q['limit']}"
+            return f"SELECT {', '.join(map(self.column, RESULT_COLUMNS[signal]))} FROM {table} WHERE {where} AND {condition} ORDER BY {by} LIMIT {q['limit']}"
         keys = [self.key(signal, g) for g in q.get("group_by", [])]
         aggs = [self.aggregate(signal, a) for a in q["aggs"]]
         if not keys:
@@ -211,20 +218,19 @@ class Writer:
         return f"SELECT {names}, sum(n) FROM ({rows}) GROUP BY {names} ORDER BY {names}"
 
     def spans_of(self, trace, start, end, limit, columns):
-        """The spans of a trace, by the text index on the trace id."""
-        return f"SELECT {columns} FROM otel_traces WHERE TraceId = {literal(trace)} AND {time_range('traces', start, end)} ORDER BY Timestamp LIMIT {limit}"
+        """The spans of a trace, by the index on the trace id."""
+        return f"SELECT {columns} FROM otel_traces WHERE {self.trace_is(trace)} AND {time_range('traces', start, end)} ORDER BY Timestamp LIMIT {limit}"
 
     def trace_endpoint(self, asked):
         """The spans and the logs of a trace in one request."""
         url = urllib.parse.urlsplit(asked.path)
         args = dict(urllib.parse.parse_qsl(url.query))
         trace, start, end = url.path.rsplit("/", 1)[1], int(args["start"]), int(args["end"])
-        # Both halves need the same types, so the attributes are JSON text in the tuned profile.
-        attributes = "toJSONString(ResourceAttributes), toJSONString({0})" if self.tuned else "ResourceAttributes, {0}"
+        ids, parent = f"{self.column('TraceId')}, {self.column('SpanId')}", self.column("ParentSpanId")
         spans = self.spans_of(trace, start, end, 10_000,
-                              "'span' AS Kind, Timestamp, TraceId, SpanId, ParentSpanId, toString(SpanName), toString(SpanKind), ServiceName, Duration,"
-                              " toString(StatusCode), StatusMessage, ScopeName, toString(ScopeVersion), " + attributes.format("SpanAttributes"))
-        logs = ("SELECT 'log', Timestamp, TraceId, SpanId, '', toString(SeverityText), toString(SeverityNumber), ServiceName, 0, '', Body, ScopeName,"
-                f" toString(ScopeVersion), {attributes.format('LogAttributes')} FROM otel_logs WHERE TraceId = {literal(trace)}"
+                              f"'span' AS Kind, Timestamp, {ids}, {parent}, toString(SpanName), toString(SpanKind), ServiceName, Duration,"
+                              " toString(StatusCode), StatusMessage, ScopeName, toString(ScopeVersion), ResourceAttributes, SpanAttributes")
+        logs = (f"SELECT 'log', Timestamp, {ids}, '', toString(SeverityText), toString(SeverityNumber), ServiceName, 0, '', Body, ScopeName,"
+                f" toString(ScopeVersion), ResourceAttributes, LogAttributes FROM otel_logs WHERE {self.trace_is(trace)}"
                 f" AND {time_range('logs', start, end)} ORDER BY toStartOfFiveMinutes(Timestamp), Timestamp LIMIT 10000")
         return f"({spans})\nUNION ALL\n({logs})"

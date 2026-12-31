@@ -32,9 +32,9 @@ COLUMNS = {
                "ScopeName", "ScopeVersion", "SpanAttributes", "Duration", "StatusCode", "StatusMessage"],
 }
 MAP_TYPE = "Map(LowCardinality(String), String)"
-# `stock` is the schema of the exporter. `tuned` is tuned-schema.sql, where these attributes are JSON columns.
+# `stock` is the schema of the exporter. `tuned` is tuned-schema.sql, where ids are binary, of these sizes.
 PROFILES = ["stock", "tuned"]
-JSON_COLUMNS = {("logs", "ResourceAttributes"), ("logs", "ScopeAttributes"), ("logs", "LogAttributes")}
+ID_BYTES = {"TraceId": 16, "SpanId": 8, "ParentSpanId": 8}
 TYPES = {"Timestamp": "DateTime64(9)", "TraceFlags": "UInt8", "SeverityNumber": "UInt8", "Duration": "UInt64",
          "ResourceAttributes": MAP_TYPE, "ScopeAttributes": MAP_TYPE, "LogAttributes": MAP_TYPE, "SpanAttributes": MAP_TYPE,
          "SeverityText": "LowCardinality(String)", "ServiceName": "LowCardinality(String)", "SpanName": "LowCardinality(String)",
@@ -43,6 +43,10 @@ TYPES = {"Timestamp": "DateTime64(9)", "TraceFlags": "UInt8", "SeverityNumber": 
 
 sys.path.insert(0, os.path.join(HERE, "..", "bench"))
 from measure import QUERY_SECONDS, Failed, say  # noqa: E402
+
+
+# The error code of a query that passed `max_execution_time`.
+TIMEOUT_EXCEEDED = 159
 
 
 class TimedOut(Failed):
@@ -73,12 +77,16 @@ class Client:
         except (OSError, http.client.HTTPException) as e:
             self.conn.close()
             raise Failed(f"ClickHouse did not answer: {e!r}") from None
-        # An error after the first bytes of the answer comes with status 200 and the message at the end.
-        if b"TIMEOUT_EXCEEDED" in data[-4000:]:
+        # An error before the first bytes of the answer has a header with its code. A later one is in the body, between two
+        # marks with a random tag that another header gives. A row cannot hold that tag.
+        code, tag = reply.getheader("X-ClickHouse-Exception-Code"), reply.getheader("X-ClickHouse-Exception-Tag")
+        broken = data.rfind(b"__exception__\r\n" + tag.encode()) if tag else -1
+        if reply.status == 200 and code is None and broken < 0:
+            return data
+        message = data[max(broken, 0):][:1500].decode(errors="replace").strip()
+        if code == str(TIMEOUT_EXCEEDED) or f"Code: {TIMEOUT_EXCEEDED}." in message:
             raise TimedOut("ClickHouse stopped the query at its time limit")
-        if reply.status != 200 or b"DB::Exception" in data[-4000:]:
-            raise Failed(f"ClickHouse: HTTP {reply.status}: {data[-1500:].decode(errors='replace').strip()}")
-        return data
+        raise Failed(f"ClickHouse: HTTP {reply.status}, code {code}: {message}")
 
     def run(self, sql):
         return self.post(self.path, sql.encode())
@@ -289,21 +297,18 @@ def staged_type(column):
     return "Array(Tuple(LowCardinality(String), String, Bool))" if TYPES.get(column) == MAP_TYPE else TYPES.get(column, "String")
 
 
-def is_json(signal, column, profile):
-    return profile == "tuned" and (signal, column) in JSON_COLUMNS
+def stored_type(column, profile):
+    if profile == "tuned" and column in ID_BYTES:
+        return f"FixedString({ID_BYTES[column]})"
+    return TYPES.get(column, "String")
 
 
-def stored_type(signal, column, profile):
-    return "JSON" if is_json(signal, column, profile) else TYPES.get(column, "String")
-
-
-def stored_value(signal, column, profile):
+def stored_value(column, profile):
     """SQL that turns a staged column into the type of the table of a profile."""
+    if profile == "tuned" and column in ID_BYTES:
+        return f"toFixedString(unhex({column}), {ID_BYTES[column]}) AS {column}"
     if TYPES.get(column) != MAP_TYPE:
         return column
-    if is_json(signal, column, profile):
-        members = f"arrayMap(a -> concat(toJSONString(a.1), ':', if(a.3, toJSONString(a.2), a.2)), {column})"
-        return f"CAST(concat('{{', arrayStringConcat({members}, ','), '}}'), 'JSON') AS {column}"
     # The exporter writes the float 12.0 as `12`.
     return f"CAST(arrayMap(a -> (a.1, if(a.3, a.2, replaceRegexpOne(a.2, '[.]0$', ''))), {column}), '{MAP_TYPE}') AS {column}"
 
@@ -341,11 +346,18 @@ def stage(corpus, signal, name, file_rows, profile):
     return files
 
 
+def with_rows(files):
+    """Pairs of path and rows. A file holds one time slice, so the numbers of rows differ a little."""
+    folder = os.path.relpath(os.path.dirname(files[0]), USER_FILES)
+    counts = dict(rows(f"SELECT _file, count() FROM file('{folder}/*.native.lz4', Native) GROUP BY _file"))
+    return [(f, int(counts[os.path.basename(f)])) for f in files]
+
+
 def export(signal, corpus, name, first, count, file_rows, profile):
     """Writes the staging table to files, one per time slice."""
     slices = max(1, round(count / file_rows))
     per_row = corpus.span_seconds * 10**9 / corpus.size(signal)
-    columns = ", ".join(stored_value(signal, c, profile) for c in COLUMNS[signal])
+    columns = ", ".join(stored_value(c, profile) for c in COLUMNS[signal])
     edges = [corpus.start_ts + int((first + count * i / slices) * per_row) for i in range(slices + 1)]
 
     def write(i):
@@ -391,7 +403,7 @@ def insert_statement(database, signal, profile, shifted=False):
     target = f"INSERT INTO {database}.{TABLES[signal]} ({cols})"
     if not shifted:
         return f"{target} FORMAT Native"
-    structure = ", ".join(f"{c} {stored_type(signal, c, profile)}" for c in COLUMNS[signal])
+    structure = ", ".join(f"{c} {stored_type(c, profile)}" for c in COLUMNS[signal])
     rest = ", ".join(COLUMNS[signal][1:])
     return f"{target} SELECT Timestamp + toIntervalNanosecond({{shift:Int64}}), {rest} FROM input('{structure}') FORMAT Native"
 

@@ -62,7 +62,8 @@ priv fn push_severity(mut out: std.bytes.Bytes, n: u8) {
 }
 
 /// Makes the body of a line more varied. The clause depends only on the template and the variant.
-priv fn harden_body(g: Gen, t: u64, mut r: std.rand.Rng, mut row: Row) {
+/// The rare token, if the line has it, goes before the wrapping, so that a JSON body stays valid.
+priv fn harden_body(g: Gen, t: u64, rare: bool, mut r: std.rand.Rng, mut row: Row) {
     let variant = pick(mut r, VARIANTS)
     row.template = t * VARIANTS + variant
     let clause = rng_of(g.seed, SALT_VARIANT, row.template)
@@ -80,6 +81,7 @@ priv fn harden_body(g: Gen, t: u64, mut r: std.rand.Rng, mut row: Row) {
         body.push_str(" sha256:")
         for _ in 0..4 { push_hex16(mut body, r.next()) }
     }
+    if rare { push_rare_token(mut body) }
     row.body.clear()
     let shape = pick(mut r, 100)
     if shape < 15 {

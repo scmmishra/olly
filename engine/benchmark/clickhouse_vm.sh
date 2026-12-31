@@ -20,12 +20,13 @@
 #   OLLY_WORK   folder for the clone and the results   default $HOME/olly-bench
 #   OLLY_REPO, OLLY_REF, BLOOD_VERSION                 as there
 #   START_TS    start of the data, unix nanoseconds. Take config.start_ts of the Olly result to get
-#               exactly the same rows                  default: the data end 10 minutes ago
+#               exactly the same rows                  default: the data end at the last midnight UTC
 #   MACHINE     description of the machine for the report
 #   CORPUS      standard or hard                       default standard
 #   BACKGROUND_ROWS_PER_SEC  logs per second that arrive during the queries under load. `half` is half of the
 #               engine's own peak. `115000,half` measures both, which compare.py needs   default half
-#   LOAD_SECONDS  length of each phase under load      default 300
+#   LOAD_ROUNDS, LOAD_INTERVAL  rounds of all queries in each phase under load, and seconds from the start of
+#               one round to the next                  default 30 and 20
 #   CH_PROFILE  stock or tuned, see README.md          default stock
 #   CLICKHOUSE_VERSION, OTELCOL_VERSION                default 26.12.13.5 and 0.167.0
 #   ONLY_INSTALL=1   install and build, then stop
@@ -44,7 +45,8 @@ OLLY_REF=${OLLY_REF:-main}
 START_TS=${START_TS:-0}
 CORPUS=${CORPUS:-standard}
 BACKGROUND_ROWS_PER_SEC=${BACKGROUND_ROWS_PER_SEC:-half}
-LOAD_SECONDS=${LOAD_SECONDS:-300}
+LOAD_ROUNDS=${LOAD_ROUNDS:-30}
+LOAD_INTERVAL=${LOAD_INTERVAL:-20}
 CH_PROFILE=${CH_PROFILE:-stock}
 export BLOOD_VERSION=${BLOOD_VERSION:-0.0.28}
 CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:-26.12.13.5}
@@ -104,6 +106,8 @@ say "building ollybench in $ENGINE at ${COMMIT:-an unknown commit}"
 (cd "$ENGINE" && blood build olly.bench.main -o build/ollybench)
 
 say "starting ClickHouse"
+# Only our settings, whatever an earlier use of the machine left. Both profiles get the same.
+rm -f /etc/clickhouse-server/config.d/*
 cp "$HERE/clickhouse-config.xml" /etc/clickhouse-server/config.d/olly-bench.xml
 systemctl restart clickhouse-server
 for _ in $(seq 100); do clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 && break; sleep 0.2; done
@@ -126,7 +130,7 @@ status=0
 # shellcheck disable=SC2086
 python3 "$HERE/ch_run.py" --profile "$CH_PROFILE" --commit "$COMMIT" --tool "$ENGINE/build/ollybench" --results-dir "$OLLY_WORK/results" --name "$NAME" --machine "$MACHINE" \
     --log-rows "$LOG_ROWS" --span-rows "$SPAN_ROWS" --days "$DAYS" --seed "$SEED" --start-ts "$START_TS" \
-    --corpus "$CORPUS" --background-rates "$BACKGROUND_ROWS_PER_SEC" --load-seconds "$LOAD_SECONDS" ${RUN_ARGS:-} || status=$?
+    --corpus "$CORPUS" --background-rates "$BACKGROUND_ROWS_PER_SEC" --load-rounds "$LOAD_ROUNDS" --load-interval "$LOAD_INTERVAL" ${RUN_ARGS:-} || status=$?
 
 if [ -f "$OLLY_WORK/results/$NAME.md" ]; then say "report"; cat "$OLLY_WORK/results/$NAME.md"; fi
 [ "$status" = 0 ] || die "the benchmark reported problems, see above"

@@ -28,25 +28,26 @@ from chlib import COLLECTOR_DB, DB, TABLES
 from measure import Failed, Sampler, mb, say, table
 
 DATA_DIR = "/var/lib/clickhouse"
-# A query that timed out this often in a state is not run again in that state.
-MAX_TIMEOUTS = 3
 # The background load repeats this many seconds of logs, moved in time, so that staging them stays short.
 BACKGROUND_LOOP = 60
-# The rounds of a phase under load are prepared before it starts. This is more than the fastest profile reaches on a small corpus.
-ROUNDS_PER_SECOND = 5
 # The collector gets a stream that is long enough for this rate.
 COLLECTOR_MAX_ROWS_PER_SECOND = 1_000_000
 
 
 class Background(threading.Thread):
-    """Inserts staged log files at a fixed rate until it is stopped. Every pass moves the timestamps one loop on."""
+    """Inserts staged log files at a fixed rate until it is stopped. Every pass moves the timestamps one loop on.
 
-    def __init__(self, statement, files, file_rows, shift, rate, conns):
+    `files` holds the path and the rows of each file.
+    """
+
+    def __init__(self, statement, files, shift, rate, conns):
         super().__init__(daemon=True)
-        self.statement, self.files, self.file_rows, self.shift, self.rate, self.conns = statement, files, file_rows, shift, rate, conns
+        self.statement, self.files, self.shift, self.rate, self.conns = statement, files, shift, rate, conns
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.next = 0
+        # Rows of all files that a thread has taken so far.
+        self.taken = 0
         self.error = None
 
     def run(self):
@@ -56,20 +57,21 @@ class Background(threading.Thread):
             t.start()
         for t in threads:
             t.join()
-        self.seconds = time.monotonic() - self.started
 
     def send(self):
         try:
             while not self.stopped.is_set():
                 with self.lock:
-                    k = self.next
+                    loop, i = divmod(self.next, len(self.files))
+                    path, rows = self.files[i]
+                    due = self.started + self.taken / self.rate
                     self.next += 1
-                wait = self.started + k * self.file_rows / self.rate - time.monotonic()
+                    self.taken += rows
+                wait = due - time.monotonic()
                 if wait > 0 and self.stopped.wait(wait):
                     return
-                loop, i = divmod(k, len(self.files))
                 client = chlib.Client(DB, {"param_shift": self.shift + loop * BACKGROUND_LOOP * 10**9})
-                client.insert_file(self.statement, self.files[i])
+                client.insert_file(self.statement, path)
                 client.close()
         except Exception as e:  # noqa: BLE001 - reported by finish()
             self.error = e
@@ -80,7 +82,6 @@ class Background(threading.Thread):
         self.join(600)
         if self.error:
             raise Failed(f"the background load failed: {self.error}")
-        return round(self.seconds, 3)
 
 
 class Benchmark:
@@ -90,8 +91,6 @@ class Benchmark:
         self.base = os.path.join(opts.results_dir, opts.name)
         self.results = {}
         self.problems = []
-        # What the reader must know, but what is not a fault of the run.
-        self.notes = []
         self.config = measure.run_config(opts)
         c = self.config
         self.corpus = chlib.Corpus(opts.tool, c["seed"], c["log_rows"], c["span_rows"], c["start_ts"], c["span_seconds"], c["corpus_profile"])
@@ -196,11 +195,12 @@ class Benchmark:
         o, c = self.opts, self.corpus
         self.background = {}
         for state, rate in o.rates.items():
-            rate = rate or int(self.results["load_logs"]["client"]["rows_per_sec"] / 2)
-            n = max(1, round(rate * BACKGROUND_LOOP / o.background_file_rows)) * o.background_file_rows
-            say(f"staging {n:,} logs for the background load at {rate:,} rows/s")
+            wanted = measure.background_rate(rate, self.results["load_logs"]["client"]["rows_per_sec"])
+            n = max(1, round(wanted * BACKGROUND_LOOP / o.background_file_rows)) * o.background_file_rows
+            say(f"staging {n:,} logs for the background load at {wanted:,} rows/s")
             stream = chlib.Corpus(c.tool, c.seed + 1, n, n, c.start_ts, BACKGROUND_LOOP, c.kind)
-            self.background[state] = rate, chlib.stage(stream, "logs", state, o.background_file_rows, o.profile)
+            files = chlib.stage(stream, "logs", state, o.background_file_rows, o.profile)
+            self.background[state] = wanted, chlib.with_rows(files)
 
     def tables(self):
         """Bytes of the active parts, per table, and of each secondary index and projection."""
@@ -219,16 +219,14 @@ class Benchmark:
         return found
 
     def restart(self):
-        """Restarts the server with an empty page cache. Returns the seconds until it is ready."""
+        """Restarts the server with an empty page cache. Returns the seconds until it is ready, with its tables loaded."""
         chlib.systemctl("stop", "clickhouse-server")
-        subprocess.run(["sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
+        measure.drop_page_cache()
         # systemd refuses a service that starts too often, and here that is on purpose.
         chlib.systemctl("reset-failed", "clickhouse-server")
         started = time.monotonic()
         chlib.systemctl("start", "clickhouse-server")
         chlib.wait_ready()
-        # The server answers before it has loaded its tables. Olly is ready only after it has read its own segments.
-        chlib.value(f"SELECT sum(total_rows) FROM system.tables WHERE database = '{DB}'")
         return round(time.monotonic() - started, 3)
 
     def measure_disk(self):
@@ -256,29 +254,24 @@ class Benchmark:
                 self.problem(f"the queried range holds {in_range:,} {signal} rows instead of {c.size(signal):,}")
         return found
 
-    def queries(self, rounds, seconds=None):
-        """Runs rounds of queries, until the time is up when there is a limit."""
-        found, skipped = {}, {}
+    def queries(self, rounds, interval=0):
+        """Runs every round. Round `i` starts `i * interval` seconds after the first one, or at once when it is late."""
+        found = {}
         client = chlib.QueryClient()
         client.value("SELECT 1")
         with Sampler(chlib.server_pid()) as sampler:
             started = time.monotonic()
-            for asked in (a for one_round in rounds for a in one_round):
-                if seconds and time.monotonic() - started >= seconds:
-                    break
-                q = found.setdefault(asked.name, {"suite": asked.suite, "name": asked.name, "samples": []})
-                if sum(s[3] == "timeout" for s in q["samples"]) >= MAX_TIMEOUTS:
-                    skipped[asked.name] = skipped.get(asked.name, 0) + 1
-                    continue
-                q["samples"].append(self.measure(client, asked))
-            else:
-                if seconds:
-                    self.problem(f"the prepared rounds ran out after {time.monotonic() - started:.0f} of {seconds:.0f} s")
+            for i, one_round in enumerate(rounds):
+                time.sleep(max(0, started + i * interval - time.monotonic()))
+                for asked in one_round:
+                    q = found.setdefault(asked.name, {"suite": asked.suite, "name": asked.name, "samples": []})
+                    if sum(s[3] == "timeout" for s in q["samples"]) >= measure.MAX_TIMEOUTS:
+                        q["samples"].append([asked.run, 0, 0, "left out"])
+                    else:
+                        q["samples"].append(self.measure(client, asked))
+            seconds = time.monotonic() - started
         client.close()
-        for name, n in skipped.items():
-            self.notes.append(f"{name}: {n} runs left out after {MAX_TIMEOUTS} timeouts")
-        return {"client": {"concurrency": 1, "seconds": round(time.monotonic() - started, 3), "queries": [measure.summarize(q, skipped.get(q["name"], 0)) for q in found.values()]},
-                "server": sampler.report()}
+        return {"client": {"concurrency": 1, "seconds": round(seconds, 3), "queries": [measure.summarize(q) for q in found.values()]}, "server": sampler.report()}
 
     def measure(self, client, asked):
         """One sample: run number, ms, results, state."""
@@ -299,7 +292,7 @@ class Benchmark:
         o = self.opts
         say(f"every query {o.cold_samples} times, each after a restart with an empty page cache")
         found = []
-        for one_round in ch_queries.ask(self.corpus, o.cold_samples, measure.first_run(o, "cold")):
+        for one_round in ch_queries.ask(self.corpus, o.cold_samples, measure.first_run("cold")):
             for asked in one_round:
                 self.restart()
                 found.append(self.queries([[asked]]))
@@ -308,30 +301,45 @@ class Benchmark:
     def hot(self):
         o = self.opts
         say(f"{o.runs} rounds of all queries, hot")
-        self.queries(ch_queries.ask(self.corpus, 1, 0))
-        self.save("hot", {**self.queries(ch_queries.ask(self.corpus, o.runs, measure.first_run(o, "hot"))), "rows_held": self.held()})
+        self.queries(ch_queries.ask(self.corpus, o.warmup_rounds, 0))
+        self.save("hot", {**self.queries(ch_queries.ask(self.corpus, o.runs, measure.first_run("hot"))), "rows_held": self.held()})
 
-    def under_load(self, state):
+    def drop_later_rows(self):
+        """Removes the rows of an earlier phase under load. They are in partitions of their own, after the queried days."""
+        end = time.strftime("%Y-%m-%d", time.gmtime(self.corpus.start_ts // 10**9 + self.corpus.span_seconds))
+        parts = f"SELECT DISTINCT partition FROM system.parts WHERE active AND database = '{DB}' AND table = 'otel_logs' AND partition >= '{end}'"
+        for (partition,) in chlib.rows(parts):
+            chlib.sql(f"ALTER TABLE {DB}.otel_logs DROP PARTITION '{partition}'")
+
+    def log_rows(self):
+        return chlib.value(f"SELECT count() FROM {DB}.otel_logs")
+
+    def under_load(self, state, rate):
         o = self.opts
-        rate, files = self.background[state]
-        rounds = ch_queries.ask(self.corpus, int(o.load_seconds * ROUNDS_PER_SECOND), measure.first_run(o, state))
-        before = chlib.value(f"SELECT count() FROM {DB}.otel_logs")
-        say(f"queries for {o.load_seconds:.0f} s with {rate:,} logs/s in the background")
+        wanted, files = self.background[state]
+        rounds = ch_queries.ask(self.corpus, o.load_rounds, measure.first_run(state))
+        self.drop_later_rows()
+        before = self.held()
+        measure.check_start(before, self.problem)
+        self.queries(ch_queries.ask(self.corpus, o.warmup_rounds, 0))
+        say(f"{o.load_rounds} rounds, one every {o.load_interval} s, with {wanted:,} logs/s in the background")
         # The staged rows move to the present, which is after the queried range.
         shift = measure.background_start(self.config) * 10**9 - self.corpus.start_ts
-        background = Background(chlib.insert_statement(DB, "logs", o.profile, shifted=True), files, o.background_file_rows, shift, rate, o.conns)
+        background = Background(chlib.insert_statement(DB, "logs", o.profile, shifted=True), files, shift, wanted, o.conns)
         background.start()
         try:
             time.sleep(o.background_warmup)
-            found = self.queries(rounds, o.load_seconds)
+            first, started = self.log_rows(), time.monotonic()
+            found = self.queries(rounds, o.load_interval)
+            last, seconds = self.log_rows(), time.monotonic() - started
         finally:
-            seconds = background.finish()
+            background.finish()
         chlib.wait_for_merges(DB)
-        found["rows_held"] = self.held()
-        added = found["rows_held"]["logs"]["rows"] - before
-        found["background"] = {"rows_acked": added, "seconds": seconds, "rows_per_sec": round(added / seconds, 1)}
-        found["background_target_rows_per_sec"] = rate
-        measure.check_rate(found, rate, self.problem)
+        found["rows_held_before"], found["rows_held"] = before, self.held()
+        found["background"] = {"rows_acked": found["rows_held"]["logs"]["rows"] - before["logs"]["rows"], "seconds": round(seconds, 3),
+                               "rows_per_sec": round((last - first) / seconds, 1)}
+        found["background_target_rows_per_sec"] = wanted
+        measure.check_rate(found, rate, self.results["load_logs"]["client"]["rows_per_sec"], self.problem)
         self.save(state, found)
 
     def clean(self):
@@ -349,23 +357,22 @@ class Benchmark:
             self.create()
             self.load("traces")
             self.load("logs")
+            self.measure_disk()
             if "load" in o.states:
                 self.stage_background()
-            self.measure_disk()
             if "cold" in o.states:
                 self.cold()
             if "hot" in o.states:
                 self.hot()
             if "load" in o.states:
-                for state in o.rates:
-                    self.under_load(state)
+                for state, rate in o.rates.items():
+                    self.under_load(state, rate)
             if not o.keep_data:
                 self.clean()
         except Exception as e:
             self.problems.append(f"the run stopped early: {e}")
             raise
         finally:
-            self.save("notes", self.notes)
             self.save("problems", self.problems)
 
 
@@ -388,7 +395,7 @@ def summary(r):
            f"- Server settings that the package or this benchmark set: {shown_settings(c['changed_server_settings'])}.",
            "- Durability: " + ("inserts are synced to disk (`fsync_after_insert`, `fsync_part_directory`).\n" if c["fsync"] else
                                "ClickHouse does not sync an insert to disk before it acknowledges it. This is its default.\n")]
-    out += measure.list_section("Problems", r.get("problems")) + measure.list_section("Notes", r.get("notes"))
+    out += measure.list_section("Problems", r.get("problems"))
     loads = [(s, r["load_" + s]) for s in ("traces", "logs") if "load_" + s in r]
     if loads:
         out += ["## Ingest, direct insert\n",

@@ -59,6 +59,8 @@ struct LoadShared {
 
 /// A batch is given up after this many 429 and 503 replies.
 priv const MAX_RETRIES: u64 = 300
+/// A batch without an answer after this time is lost.
+priv const ACK_LIMIT_MS: u64 = 300_000
 /// A connection stops the run after this many requests in a row without any reply.
 priv const MAX_DEAD_REQUESTS: u64 = 5
 
@@ -68,7 +70,7 @@ pub struct LoadReport {
 }
 
 /// Sends the rows and reports. SIGINT and SIGTERM end the run early, but the report still comes.
-pub fn run_load(g: Gen, p: LoadPlan) -> LoadReport needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError } {
+pub fn run_load(g: Gen, p: LoadPlan) -> LoadReport needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError } {
     let shared = LoadShared { next_batch: std.sync.Atomic.new(0), stop: std.sync.Atomic.new(false), error_printed: std.sync.Atomic.new(false) }
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail ToolError { msg: "cannot watch signals: ${e.kind}" } }
     defer signals.close() ?? ()
@@ -133,10 +135,10 @@ priv fn report_error(shared: LoadShared, msg: str) needs { std.sys.Stdio } {
 }
 
 /// The work of one connection: takes batches until there are none left.
-priv fn send_batches(g: Gen, p: LoadPlan, shared: LoadShared, start: u64) -> Tally needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+priv fn send_batches(g: Gen, p: LoadPlan, shared: LoadShared, start: u64) -> Tally needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     let t = Tally {}
-    let conn = Conn.open(p.target) catch {
-        NoReply { why } => {
+    let conn = Conn.open(p.target, ACK_LIMIT_MS) catch {
+        NoReply { why, .. } => {
             report_error(shared, why)
             t.failed_batches += 1
             return t
@@ -217,11 +219,11 @@ priv fn request_headers(p: LoadPlan) -> str {
 /// would make the row counts wrong.
 priv fn send_one(
     p: LoadPlan, shared: LoadShared, mut conn: Conn, headers: str, wire: [u8], rows: u64, mut t: Tally,
-) -> bool needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     for _ in 0..MAX_RETRIES {
         let sent = std.perf.now_ns()
         let reply = conn.request("POST", request_path(p), headers, wire) catch {
-            NoReply { why } => {
+            NoReply { why, .. } => {
                 report_error(shared, why)
                 t.failed_batches += 1
                 // When this fails, the next request fails too, and that one is counted.

@@ -4,7 +4,8 @@
     benchmark/compare.py olly.json --stock stock.json --tuned tuned.json --name 100m
 
 It writes results/<name>-<profile>-comparison.md for each ClickHouse profile and results/<name>-summary.md for both.
-It refuses to score runs that cannot be compared: it says why and exits with 1.
+It refuses runs that cannot be compared: it says why and exits with 1. A Gate 3 verdict needs the tuned profile and at
+least 100M logs and 100M spans. Smaller runs give the same tables as a diagnostic.
 """
 
 import argparse
@@ -16,6 +17,15 @@ import sys
 from chlib import HERE
 from measure import FEW_SAMPLES, STATES, mb, table
 
+# The queries of the suite. A result that lacks one is refused.
+QUERIES = {
+    "triage": ["service_newest_100", "service_errors_newest_100", "service_30m_newest_100", "pod_newest_100", "rare_attribute_newest_100"],
+    "search": ["substring_in_token_newest_100", "rare_phrase", "rare_token", "request_id", "count_common_substring"],
+    "trace": ["spans_by_trace_id", "trace_endpoint"],
+    "agg": ["count_by_service_minute_1h", "count_by_service_minute_all", "count_by_severity", "span_duration_by_service", "distinct_users_by_service",
+            "error_count_by_service"],
+}
+FORMAL_ROWS = 100_000_000
 LOADED = ("under_load", "under_load_half")
 ITEMS = [
     # item, suite, states that count, the times Olly must be faster, the most ms Olly may take
@@ -24,7 +34,7 @@ ITEMS = [
     ("3E trace lookup", "trace", ("hot", *LOADED), 5, 20),
     ("3F aggregation", "agg", ("hot", *LOADED), 0.85, None),
 ]
-SAME_CONFIG = ["corpus_profile", "seed", "log_rows", "span_rows", "span_seconds", "start_ts", "cold_samples", "runs", "load_seconds", "background_rates"]
+SAME_CONFIG = ["corpus_profile", "seed", "log_rows", "span_rows", "span_seconds", "start_ts", "cold_samples", "runs", "warmup_rounds", "load_rounds", "load_interval", "background_rates"]
 NEEDED = ["load_traces", "load_logs", "restart", *STATES]
 
 
@@ -38,6 +48,14 @@ def reasons_to_refuse(olly, ch, stock):
     """Everything that makes a score of these two runs worthless."""
     a, b = olly["config"], ch["config"]
     out = [f"{k} differs: Olly {a.get(k)}, ClickHouse {b.get(k)}" for k in SAME_CONFIG if a.get(k) != b.get(k)]
+    if a["machine"]["cpus"] != b["machine"]["cpus"]:
+        out.append(f"the machines differ: {a['machine']['cpus']} and {b['machine']['cpus']} CPUs")
+    base = stock["config"]
+    if base["fsync"] != b["fsync"]:
+        out.append("the two ClickHouse profiles differ in fsync")
+    # The memory limit follows from the size of the machine, to the byte.
+    out += [f"the server setting {k} differs between the two ClickHouse profiles" for k in sorted(base["changed_server_settings"].keys() | b["changed_server_settings"].keys())
+            if k != "max_server_memory_usage" and base["changed_server_settings"].get(k) != b["changed_server_settings"].get(k)]
     for name, result in (("Olly", olly), ("ClickHouse", ch)):
         out += [f"the {name} run has no {k}" for k in NEEDED if k not in result]
         out += [f"problem in the {name} run: {p}" for p in result.get("problems", ["it did not finish"])]
@@ -47,9 +65,20 @@ def reasons_to_refuse(olly, ch, stock):
         return out
     if olly["under_load"]["background_target_rows_per_sec"] != ch["under_load"]["background_target_rows_per_sec"]:
         out.append("the common background rate differs")
-    every = {n for r in (olly, ch) for s in STATES for n in queries(r, s)}
-    for name, result in (("Olly", olly), ("ClickHouse", ch)):
-        out += [f"the {name} run has no {n}, {STATES[s]}" for s in STATES for n in sorted(every - queries(result, s).keys())]
+    for state, label in STATES.items():
+        ours, theirs = queries(olly, state), queries(ch, state)
+        rounds = a["cold_samples"] if state == "cold" else a["runs"] if state == "hot" else a["load_rounds"]
+        for suite, names in QUERIES.items():
+            for n in names:
+                for engine, q in (("Olly", ours.get(n)), ("ClickHouse", theirs.get(n))):
+                    if q is None or q["suite"] != suite:
+                        out.append(f"the {engine} run has no {n}, {label}")
+                    elif len(q["samples"]) != rounds:
+                        out.append(f"the {engine} run has {len(q['samples'])} of {rounds} rounds of {n}, {label}")
+                if n in ours and n in theirs and {s[0] for s in ours[n]["samples"]} != {s[0] for s in theirs[n]["samples"]}:
+                    out.append(f"the two runs did not measure the same rounds of {n}, {label}")
+    for phase in ("load_traces", "load_logs", *STATES):
+        out += [f"the {n} run has no highest RSS for {phase}" for n, r in (("Olly", olly), ("ClickHouse", ch)) if not r[phase]["server"].get("high_water_bytes")]
     return out + different_answers(olly, ch)
 
 
@@ -94,7 +123,8 @@ def judge(a, b, target, most_ms):
     bad = [f"Olly: {x}" for x in flaws(a)] + [f"ClickHouse: {x}" for x in flaws(b)]
     if any(q["skipped"] or q["errors"] or "p95_ms" not in q for q in (a, b)):
         return None, f"**FAIL** ({', '.join(bad)})"
-    ratio = b["p95_ms"] / max(a["p95_ms"], 0.001)
+    # Clocks have limits, so a time below a microsecond counts as one.
+    ratio = max(b["p95_ms"], 0.001) / max(a["p95_ms"], 0.001)
     if bad:
         return ratio, f"**FAIL** ({', '.join(bad)})"
     return ratio, verdict(ratio >= target and (most_ms is None or a["p95_ms"] < most_ms))
@@ -103,7 +133,7 @@ def judge(a, b, target, most_ms):
 def gate_row(item, state, goal, results, ratios):
     passed = sum(r == "pass" for r in results)
     mean = times(math.exp(sum(map(math.log, ratios)) / len(ratios))) if ratios else "-"
-    return [item, state, goal, mean, times(min(ratios)) if ratios else "-", f"{passed} of {len(results)}", verdict(passed == len(results))]
+    return [item, state, goal, mean, times(min(ratios)) if ratios else "-", f"{passed} of {len(results)}", verdict(bool(results) and passed == len(results))]
 
 
 def latency_item(olly, ch, item, suite, counting, target, most_ms):
@@ -134,7 +164,7 @@ def ingest(olly, ch, stock):
         ours, through, direct = olly["load_" + signal], stock["collector"][signal], ch["load_" + signal]
         rate, cpu = ours["client"]["rows_per_sec"], ours["server_cpu_us_per_row"]
         faster, share = rate / through["rows_per_sec"], cpu / through["cpu_us_per_row"]
-        rows.append([signal, "OTLP through the collector, stock schema", f"{rate:,.0f}", f"{through['rows_per_sec']:,.0f}", faster, cpu, through["cpu_us_per_row"],
+        rows.append([signal, "OTLP through the collector, stock schema (the exporter cannot write another)", f"{rate:,.0f}", f"{through['rows_per_sec']:,.0f}", faster, cpu, through["cpu_us_per_row"],
                      f"{share:.0%}", "2.5x rows/s, or 40% of the CPU per row", verdict(faster >= 2.5 or share <= 0.4)])
         faster = rate / direct["client"]["rows_per_sec"]
         rows.append([signal, f"direct Native insert, {ch['config']['profile']} schema", f"{rate:,.0f}", f"{direct['client']['rows_per_sec']:,.0f}", faster, cpu,
@@ -152,18 +182,18 @@ def ingest(olly, ch, stock):
 
 def disk(olly, ch):
     x, y = olly["restart"], ch["restart"]
-    rows = [["everything", x["disk_bytes"], y["disk_bytes"], x["disk_bytes_per_row"], y["disk_bytes_per_row"]]]
-    for signal in ("logs", "traces"):
-        p, q = x["signals"][signal], y["signals"][signal]
-        rows.append([signal, p["segment_bytes"], q["segment_bytes"], p["segment_bytes_per_row"], q["segment_bytes_per_row"]])
+    p, q = x["signals"]["logs"], y["signals"]["logs"]
+    rows = [["logs", p["segment_bytes"], q["segment_bytes"], p["segment_bytes_per_row"], q["segment_bytes_per_row"]],
+            ["logs and spans", x["disk_bytes"], y["disk_bytes"], x["disk_bytes_per_row"], y["disk_bytes_per_row"]]]
+    p, q = x["signals"]["traces"], y["signals"]["traces"]
+    alone = ["spans", p["segment_bytes"], q["segment_bytes"], p["segment_bytes_per_row"], q["segment_bytes_per_row"]]
     plain = sum(t["bytes"] - t["secondary_index_bytes"] for t in y["tables"].values())
-    share = rows[0][1] / rows[0][2]
-    gate = [["3B disk", "after the load", "at most 50% of ClickHouse", f"{share:.0%}", "-", "-", verdict(share <= 0.5)]]
-    return gate, [], ["## 3B disk\n", "Target: at most 50% of ClickHouse.\n",
+    gate = [["3B disk", n, "at most 50% of ClickHouse", f"{a / b:.0%}", "-", "-", verdict(a / b <= 0.5)] for n, a, b, _, _ in rows]
+    return gate, [], ["## 3B disk\n", "Target: at most 50% of ClickHouse. The spec names structured log corpora, so the logs count alone, and also with the spans.\n",
                       table(["data", "Olly MB", "ClickHouse MB", "Olly bytes/row", "ClickHouse bytes/row", "Olly / ClickHouse"],
-                            [[n, mb(a), mb(b), c, d, f"{a / b:.0%}"] for n, a, b, c, d in rows]),
-                      f"Olly: its whole data folder. ClickHouse: the active parts of the data tables. Its whole data folder, with the system tables, holds {mb(y['data_folder_bytes'])} MB. "
-                      f"Without its secondary indexes ClickHouse uses {mb(plain)} MB.\n"]
+                            [[n, mb(a), mb(b), c, d, f"{a / b:.0%}"] for n, a, b, c, d in rows + [alone]]),
+                      f"Olly: the segment files of a signal, and for both signals its whole data folder. ClickHouse: the active parts of the data tables. "
+                      f"`du` of its whole data folder, with the system tables, gives {mb(y['data_folder_bytes'])} MB. Without its secondary indexes ClickHouse uses {mb(plain)} MB.\n"]
 
 
 def memory(olly, ch):
@@ -193,12 +223,12 @@ def background(olly, ch):
         for engine, result in (("Olly", olly), ("ClickHouse", ch)):
             x = result[state]
             rows.append([STATES[state], engine, f"{x['background_target_rows_per_sec']:,}", f"{x['background']['rows_per_sec']:,.0f}", f"{x['background']['rows_acked']:,}",
-                         f"{x['client']['seconds']:,.0f}", f"{x['rows_held']['logs']['rows']:,}", f"{x['rows_held']['logs']['rows_in_range']:,}"])
-    return ["## Background load\n", table(["state", "engine", "rows/s wanted", "rows/s reached", "rows added", "seconds of queries", "logs held at the end", "logs in the queried range"], rows)]
+                         f"{x['client']['seconds']:,.0f}", f"{x['rows_held_before']['logs']['rows']:,}", f"{x['rows_held']['logs']['rows']:,}", f"{x['rows_held']['logs']['rows_in_range']:,}"])
+    return ["## Background load\n", table(["state", "engine", "rows/s wanted", "rows/s reached", "rows added", "seconds of queries", "logs held at the start", "logs held at the end", "logs in the queried range"], rows)]
 
 
 def every_query(olly, ch):
-    out = ["## Every query, in ms\n", "O is Olly and C is ClickHouse. The p95 of the 5 cold samples is the worst one.\n"]
+    out = ["## Every query, in ms\n", "O is Olly and C is ClickHouse. With fewer than 20 samples, as in the cold state, the p95 is the slowest one.\n"]
     for state, label in STATES.items():
         ours, theirs = queries(olly, state), queries(ch, state)
         rows = []
@@ -225,18 +255,31 @@ RULE = ("The rule is strict: every query must reach the target at p95 in every s
         "The ratios say how many times faster Olly is. The disk and memory rows show Olly's share of ClickHouse.\n")
 
 
-def comparison(olly, ch, parts, o):
+def formal(olly, runs):
+    c = olly["config"]
+    return any(ch["config"]["profile"] == "tuned" for ch in runs) and min(c["log_rows"], c["span_rows"]) >= FORMAL_ROWS
+
+
+def gate_section(head, rows, is_formal):
+    title = ["## Gate 3\n"] if is_formal else ["## Diagnostic, not a Gate 3 verdict\n", "A verdict needs the tuned profile and at least 100M logs and 100M spans.\n"]
+    return title + [table(head, rows), RULE]
+
+
+def without_verdicts(text):
+    """The report of a diagnostic run says only whether the numbers reach the target."""
+    return text.replace("**FAIL**", "not reached").replace("| pass |", "| reached |").replace("**all that count**", "all that count")
+
+
+def comparison(olly, ch, parts, is_formal, o):
     out = [f"# Olly and ClickHouse, profile {ch['config']['profile']}: {o.name}\n"] + header(olly, [ch]) + [f"- {o.machines}", "- See README.md for the method and the known differences in fairness.\n"]
     for _, _, detail in parts:
         out += detail
     gate, info = [row for g, _, _ in parts for row in g], [row for _, i, _ in parts for row in i]
-    head = ["## Gate 3\n", table(GATE_HEAD, gate), RULE, "The other states, for information:\n", table(GATE_HEAD, info)]
-    split = len(out) - sum(len(d) for _, _, d in parts)
-    notes = [f"- {n}" for n in ch.get("notes", [])]
-    return "\n".join(out[:split] + (["Notes of the ClickHouse run:\n"] + notes + [""] if notes else []) + out[split:] + head + background(olly, ch) + every_query(olly, ch))
+    head = gate_section(GATE_HEAD, gate, is_formal) + ["The other states, for information:\n", table(GATE_HEAD, info)]
+    return "\n".join(out + head + background(olly, ch) + every_query(olly, ch))
 
 
-def summary(olly, runs, scored, o):
+def summary(olly, runs, scored, is_formal, o):
     profiles = [ch["config"]["profile"] for ch in runs]
     out = [f"# Olly and ClickHouse: {o.name}\n"] + header(olly, runs) + [f"- {o.machines}\n"]
     for item, suite, *_ in ITEMS:
@@ -255,7 +298,7 @@ def summary(olly, runs, scored, o):
     rows = []
     for lines in zip(*([row for g, _, _ in parts for row in g] for parts in scored)):
         rows.append(lines[0][:3] + [x for line in lines for x in (f"{line[3]}, lowest {line[4]}" if line[4] != "-" else line[3], line[5], line[6])])
-    out += ["## Gate 3\n", table(["item", "state", "target"] + [f"{p}: {x}" for p in profiles for x in ("measured", "passed", "result")], rows), RULE]
+    out += gate_section(["item", "state", "target"] + [f"{p}: {x}" for p in profiles for x in ("measured", "passed", "result")], rows, is_formal)
     return "\n".join(out)
 
 
@@ -285,14 +328,15 @@ def main():
             for reason in reasons:
                 print(f"compare.py: not scored, profile {profile}: {reason}", file=sys.stderr)
         return 1
+    is_formal = formal(olly, runs)
     scored = [score(olly, ch, stock) for ch in runs]
     os.makedirs(o.results_dir, exist_ok=True)
-    texts = {f"{o.name}-{ch['config']['profile']}-comparison.md": comparison(olly, ch, parts, o) for ch, parts in zip(runs, scored)}
-    texts[f"{o.name}-summary.md"] = summary(olly, runs, scored, o)
+    texts = {f"{o.name}-{ch['config']['profile']}-comparison.md": comparison(olly, ch, parts, is_formal, o) for ch, parts in zip(runs, scored)}
+    texts[f"{o.name}-summary.md"] = summary(olly, runs, scored, is_formal, o)
     for name, text in texts.items():
         path = os.path.join(o.results_dir, name)
         with open(path, "w") as f:
-            f.write(text)
+            f.write(text if is_formal else without_verdicts(text))
         print(path)
     return 0
 

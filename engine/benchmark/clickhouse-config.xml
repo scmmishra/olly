@@ -9,6 +9,9 @@
     <text_log remove="1"/>
     <processors_profile_log remove="1"/>
 
+    <!-- The server answers only after it has loaded its tables. Olly also reads its segments before it is ready. -->
+    <async_load_databases>false</async_load_databases>
+
     <!-- Lets `ollybench load` post OTLP/JSON to ClickHouse, which fills the staging tables. Not used in a measured step.
          An attribute is staged as (key, text of the value, whether it is a string). -->
     <http_handlers>

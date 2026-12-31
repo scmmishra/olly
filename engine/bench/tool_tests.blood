@@ -118,7 +118,7 @@ test "server addresses" {
 
 /// Accepts connections one after the other and answers request `k` with `replies[k]`. A reply that
 /// starts with `!` is sent without the mark, and the connection is closed after it.
-priv fn scripted_server(listener: std.os.Fd, replies: [str]) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn scripted_server(listener: std.os.Fd, replies: [str]) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let k: u64 = 0
     while k < replies.len() {
         let fd = std.sys.Net.accept(listener)?
@@ -137,7 +137,7 @@ priv fn scripted_server(listener: std.os.Fd, replies: [str]) needs { std.sys.Net
 }
 
 /// Reads one request with a Content-Length. Returns false when the client closed the connection.
-priv fn read_request(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn read_request(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
     loop {
         let end = std.bytes.find(rx, 0, rx.len(), "\r\n\r\n")
@@ -150,16 +150,16 @@ priv fn read_request(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sy
     }
 }
 
-priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn listen() -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
 }
 
-priv fn target_of(listener: std.os.Fd) -> Target needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn target_of(listener: std.os.Fd) -> Target needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     Target { addr: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?) }
 }
 
-priv fn check_framings(t: Target) needs { std.sys.Net } fails { NoReply } {
-    let c = Conn.open(t)?
+priv fn check_framings(t: Target) needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
+    let c = Conn.open(t, 5000)?
     defer c.close()
     let big: Vec<u8> = Vec.filled(3_000_000, 'x')
     let a = c.request("POST", "/v1/logs", "Content-Type: x\r\n", big)?
@@ -173,8 +173,8 @@ priv fn check_framings(t: Target) needs { std.sys.Net } fails { NoReply } {
     assert c.request("GET", "/x", "", "")?.status == 204
 }
 
-priv fn check_lost(t: Target, times: u64) needs { std.sys.Net } fails { NoReply } {
-    let c = Conn.open(t)?
+priv fn check_lost(t: Target, times: u64) needs { std.sys.Net, std.sys.Poll } fails { NoReply } {
+    let c = Conn.open(t, 5000)?
     defer c.close()
     for _ in 0..times {
         assert (try c.request("GET", "/", "", "")).is_err()
@@ -221,6 +221,18 @@ priv fn plan(t: Target) -> LoadPlan {
     LoadPlan {
         target: t, signal: olly.core.Signal.Logs, format: Format.Proto, encoding: Encoding.Gzip, first_row: 0, rows: 250, batch: 100, conns: 1, rate: 0,
         max_seconds: 0,
+    }
+}
+
+test "a server that does not answer in time is late" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        // Nothing accepts, but the kernel completes the connection.
+        let c = Conn.open(target_of(listener)?, 50)?
+        defer c.close()
+        let got = try c.request("GET", "/", "", "")
+        assert got is .Err(NoReply { late: true, .. })
     }
 }
 

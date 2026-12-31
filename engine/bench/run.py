@@ -8,7 +8,8 @@ Steps: load spans, load logs, measure the disk, and then the queries in up to fo
 
 - cold: a restart with an empty page cache before every single query,
 - hot: rounds of all queries,
-- under load: rounds for a fixed time while logs arrive, once per rate in --background-rates.
+- under load: rounds on a fixed schedule while logs arrive, once per rate in --background-rates. Each time the server starts
+  with a copy of the data as they were after the load.
 
 The logs that arrive under load are later than the time range of the queries, so every query reads the same rows in
 every state. `benchmark/ch_run.py` measures ClickHouse by the same rules, which are in `measure.py`.
@@ -145,6 +146,7 @@ class Benchmark:
         self.results = {}
         self.server = Server(opts, self.base + ".server.log")
         self.problems = []
+        self.copy = opts.data_dir.rstrip("/") + ".loaded"
 
     # ---- bookkeeping ----
 
@@ -224,6 +226,8 @@ class Benchmark:
         opts = self.opts
         if os.path.isdir(opts.data_dir) and os.listdir(opts.data_dir):
             raise Failed(f"{opts.data_dir} is not empty")
+        if os.path.exists(self.copy):
+            raise Failed(f"{self.copy} exists. An earlier run left it")
         os.makedirs(opts.data_dir, exist_ok=True)
         self.config = {
             "engine": "olly", **measure.run_config(opts), "commit": opts.commit,
@@ -288,8 +292,25 @@ class Benchmark:
         stopped = self.server.stop()
         if not stopped["ok"]:
             self.problem(f"the server did not stop cleanly: {stopped}")
-        purged = self.purge()
-        return {"stop": stopped, "page_cache_dropped": purged, "seconds_until_ready": self.server.start()}
+        measure.drop_page_cache()
+        return {"stop": stopped, "page_cache_dropped": True, "seconds_until_ready": self.server.start()}
+
+    def keep_copy(self):
+        """Copies the loaded data, so that every phase under load can start from them."""
+        self.server.stop()
+        self.copy_data(self.opts.data_dir, self.copy)
+        self.server.start()
+
+    def restore_copy(self):
+        self.server.stop()
+        shutil.rmtree(self.opts.data_dir)
+        self.copy_data(self.copy, self.opts.data_dir)
+        self.server.start()
+        self.server.settle()
+
+    @staticmethod
+    def copy_data(source, target):
+        subprocess.run(["cp", "-Rp", source, target], check=True)
 
     def measure_disk(self):
         restarted = self.restart()
@@ -300,18 +321,7 @@ class Benchmark:
         signals = {sig: {"rows": n, "segment_bytes": segment_bytes(self.opts.data_dir, sig)} for sig, n in acked.items()}
         for one in signals.values():
             one["segment_bytes_per_row"] = round(one["segment_bytes"] / max(one["rows"], 1), 2)
-        if not restarted["page_cache_dropped"]:
-            self.problem("the page cache was not dropped, which needs root. Cold means a cold process only")
         self.save("restart", {**restarted, "disk_bytes": size, "rows": rows, "disk_bytes_per_row": round(size / rows, 2), "signals": signals, "stats": stats})
-
-    def purge(self):
-        cmd = ["purge"] if sys.platform == "darwin" else ["sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]
-        if os.geteuid() != 0:
-            cmd = ["sudo", "-n"] + cmd
-        try:
-            return subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            return False
 
     def query(self, first_run, *options):
         args = ["query", "--url", self.server.url, "--first-run", first_run, "--timeout-ms", measure.QUERY_SECONDS * 1000, "--rows", self.config["log_rows"], *options]
@@ -326,28 +336,35 @@ class Benchmark:
         for k in range(o.cold_samples):
             for name in names:
                 self.restart()
-                found.append(self.query(measure.first_run(o, "cold") + k, "--runs", 1, "--only", name))
+                found.append(self.query(measure.first_run("cold") + k, "--runs", 1, "--only", name))
         self.save("cold", {**measure.join_cold(found), "rows_held": self.held()})
 
     def hot(self):
         say(f"{self.opts.runs} rounds of all queries, hot")
-        self.query(0, "--runs", 1)
-        self.save("hot", {**self.query(measure.first_run(self.opts, "hot"), "--runs", self.opts.runs), "rows_held": self.held()})
+        self.query(0, "--runs", self.opts.warmup_rounds)
+        self.save("hot", {**self.query(measure.first_run("hot"), "--runs", self.opts.runs), "rows_held": self.held()})
 
     def under_load(self, state, rate):
         o = self.opts
-        rate = rate or int(self.results["load_logs"]["client"]["rows_per_sec"] / 2)
+        peak = self.results["load_logs"]["client"]["rows_per_sec"]
+        wanted = measure.background_rate(rate, peak)
+        self.restore_copy()
+        before = self.held()
+        measure.check_start(before, self.problem)
+        self.query(0, "--runs", o.warmup_rounds)
         # Rows with the current time, as a live system would send them, from another seed. They lie after the queried range.
-        args = ["load", "--url", self.server.url, "--signal", "logs", "--rows", rate * BACKGROUND_SECONDS, "--rate", rate, "--batch", o.batch,
+        args = ["load", "--url", self.server.url, "--signal", "logs", "--rows", wanted * BACKGROUND_SECONDS, "--rate", wanted, "--batch", o.batch,
                 "--conns", o.conns, "--format", o.format, "--encoding", o.encoding, "--corpus", o.corpus_profile, "--seed", self.config["seed"] + 1,
                 "--start-ts", measure.background_start(self.config) * 10**9, "--span-seconds", BACKGROUND_SECONDS]
-        say(f"queries for {o.load_seconds:.0f} s with {rate:,} logs/s in the background")
+        say(f"{o.load_rounds} rounds, one every {o.load_interval} s, with {wanted:,} logs/s in the background")
         background = subprocess.Popen(self.tool(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             time.sleep(o.background_warmup)
             if background.poll() is not None:
                 raise Failed(f"the background load ended early: {background.stderr.read().strip()}")
-            found = self.query(measure.first_run(o, state), "--seconds", int(o.load_seconds))
+            first, started = self.server.stats()["ingest_rows_logs"], time.monotonic()
+            found = self.query(measure.first_run(state), "--runs", o.load_rounds, "--interval", o.load_interval)
+            last, seconds = self.server.stats()["ingest_rows_logs"], time.monotonic() - started
             if background.poll() is not None:
                 self.problem("the background load ended before the queries did")
             else:
@@ -357,11 +374,12 @@ class Benchmark:
             if background.poll() is None:
                 background.kill()
                 background.wait()
-        found["background"] = self.read_tool("background load", background.returncode, out, err)
-        found["background_target_rows_per_sec"] = rate
-        measure.check_rate(found, rate, self.problem)
+        report = self.read_tool("background load", background.returncode, out, err)
+        found["background"] = {"rows_acked": report["rows_acked"], "seconds": round(seconds, 3), "rows_per_sec": round((last - first) / seconds, 1), "client": report}
+        found["background_target_rows_per_sec"] = wanted
+        measure.check_rate(found, rate, peak, self.problem)
         self.server.settle()
-        found["rows_held"] = self.held()
+        found["rows_held_before"], found["rows_held"] = before, self.held()
         self.save(state, found)
 
     def run(self):
@@ -372,6 +390,8 @@ class Benchmark:
             self.load("traces", self.config["span_rows"])
             self.load("logs", self.config["log_rows"])
             self.measure_disk()
+            if "load" in self.opts.states:
+                self.keep_copy()
             if "cold" in self.opts.states:
                 self.cold()
             if "hot" in self.opts.states:
@@ -387,6 +407,7 @@ class Benchmark:
             raise
         finally:
             self.server.kill()
+            shutil.rmtree(self.copy, ignore_errors=True)
             self.save("problems", self.problems)
 
 

@@ -92,16 +92,7 @@ def plain(v):
     return str(v)
 
 
-def flat(attrs, prefix=""):
-    """The nested objects of a JSON column as one level of dotted keys."""
-    out = {}
-    for k, v in attrs.items():
-        out.update(flat(v, f"{prefix}{k}.") if isinstance(v, dict) else {prefix + k: plain(v)})
-    return out
-
-
 def attributes(resource, scope_name, scope_version, own):
-    resource, own = (flat(json.loads(a) if isinstance(a, str) else a) for a in (resource, own))
     out = {f"resource.{k}": v for k, v in resource.items() if k != "service.name"}
     out.update({"scope.name": scope_name, "scope.version": scope_version})
     out.update(own)
@@ -209,6 +200,10 @@ def run(o):
         with chlib.Collector(chlib.COLLECTOR_DB, log):
             for signal, n in sizes.items():
                 corpus.load("http://" + chlib.OTLP_ENDPOINT, signal, 0, n)
+            # The collector acknowledges a batch before ClickHouse has it.
+            deadline = time.monotonic() + 120
+            while any(checksum(chlib.COLLECTOR_DB, signal)[0] < n for signal, n in sizes.items()) and time.monotonic() < deadline:
+                time.sleep(0.5)
         out += ["## The two ClickHouse load paths\n", "| signal | rows, direct | rows, collector | same content |", "|---|---|---|---|"]
         for signal, n in sizes.items():
             direct, through = checksum(chlib.DB, signal), checksum(chlib.COLLECTOR_DB, signal)

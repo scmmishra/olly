@@ -115,13 +115,14 @@ priv fn fill_log(g: Gen, i: u64, mut row: Row) {
         row.body.push_str(RARE_PHRASE)
     } else {
         expand(g, TEMPLATES[t].text, v, mut r, mut row.body, mut row.request_id)
-        if g.cfg.hard { harden_body(g, t, mut r, mut row) }
-        if rare is .Token {
-            row.body.push_str(" core=")
-            row.body.push_str(RARE_TOKEN)
-        }
+        if g.cfg.hard { harden_body(g, t, rare is .Token, mut r, mut row) } else if rare is .Token { push_rare_token(mut row.body) }
     }
     log_attrs(mut row, TEMPLATES[t].shape, svc, v, g.cfg.hard, mut r)
+}
+
+priv fn push_rare_token(mut body: std.bytes.Bytes) {
+    body.push_str(" core=")
+    body.push_str(RARE_TOKEN)
 }
 
 priv fn put_user(mut row: Row, key: u8, user: u64, hard: bool) {

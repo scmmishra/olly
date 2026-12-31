@@ -6,8 +6,8 @@ pub struct QueryPlan {
     pub target: Target
     /// Rounds to run. Round `k` uses the parameters of run number `first_run + k`.
     pub runs: u64
-    /// When not 0, rounds go on until this time has passed, and `runs` does not count.
-    pub seconds: u64
+    /// Round `k` starts `k * interval` seconds after the first one, or at once when that time has passed.
+    pub interval: u64
     pub first_run: u64
     pub concurrency: u64
 }
@@ -27,11 +27,17 @@ priv struct Sample {
     timed_out: bool = false
     /// The answer lacks rows that must be there.
     wrong: bool = false
+    /// Not sent, because the query timed out too often before.
+    left_out: bool = false
 }
 
 priv const MAX_BUSY: u64 = 60
 /// The status of a query that passed its deadline.
 priv const HTTP_TIMEOUT: u16 = 408
+/// After this many timeouts, a worker leaves out the rest of the runs of a query.
+priv const MAX_TIMEOUTS: u64 = 3
+/// How much longer than the time limit of the query the client waits for an answer.
+priv const GRACE_MS: u64 = 5000
 
 pub struct QueryReport {
     pub json: str
@@ -62,7 +68,7 @@ pub fn list_queries() -> str {
 }
 
 /// Runs the chosen queries and reports latencies per query.
-pub fn run_queries(c: Corpus, chosen: [u64], p: QueryPlan) -> QueryReport needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_queries(c: Corpus, chosen: [u64], p: QueryPlan) -> QueryReport needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let printed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let start = std.perf.now_ns()
@@ -77,7 +83,7 @@ pub fn run_queries(c: Corpus, chosen: [u64], p: QueryPlan) -> QueryReport needs 
                 if s.query == q { samples.push(s) }
             }
         }
-        for s in samples { ok = ok && !s.failed && !s.wrong }
+        for s in samples { ok = ok && !s.failed && !s.wrong && !s.left_out }
         if list.len() > 0 { list.push(",") }
         list.push(query_json(q, samples))
     }
@@ -94,7 +100,7 @@ priv fn query_json(q: u64, samples: [Sample]) -> str {
     let list = ""
     for s in samples {
         busy += s.busy
-        let state = if s.timed_out { "timeout" } else if s.failed { "error" } else if s.wrong { "wrong" } else { "ok" }
+        let state = if s.left_out { "left out" } else if s.timed_out { "timeout" } else if s.failed { "error" } else if s.wrong { "wrong" } else { "ok" }
         if list.len() > 0 { list.push(",") }
         let us = s.ns / 1000
         list.push("[${s.run},${us.to_f64() / 1000.0},${s.results},\"$state\"]")
@@ -113,10 +119,10 @@ priv fn print_first(printed: std.sync.Atomic<bool>, msg: str) needs { std.sys.St
 
 priv fn query_worker(
     c: Corpus, chosen: [u64], p: QueryPlan, next: std.sync.Atomic<u64>, printed: std.sync.Atomic<bool>, start: u64,
-) -> Vec<Sample> needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+) -> Vec<Sample> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     let out: Vec<Sample> = []
-    let conn = Conn.open(p.target) catch {
-        NoReply { why } => {
+    let conn = Conn.open(p.target, c.timeout_ms + GRACE_MS) catch {
+        NoReply { why, .. } => {
             print_first(printed, why)
             // Every query this worker would have taken in the first round fails.
             loop {
@@ -126,29 +132,39 @@ priv fn query_worker(
             }
         }
     }
+    let timeouts: Vec<u64> = Vec.filled(QUERIES.len(), 0)
     loop {
         let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
         let round = k / chosen.len()
-        if p.seconds == 0 && round >= p.runs { break }
-        if p.seconds > 0 && seconds_since(start) >= p.seconds.to_f64() { break }
+        if round >= p.runs { break }
         let q = chosen[k % chosen.len()]
         let run = p.first_run + round
+        if timeouts[q] >= MAX_TIMEOUTS {
+            out.push(Sample { query: q, run, left_out: true })
+            continue
+        }
+        let early = (round * p.interval).to_f64() - seconds_since(start)
+        if early > 0.0 { std.tasks.sleep(std.time.nanos((early * 1e9).to_u64())) catch { _ => break } }
         let (_, req) = c.query(QUERIES[q].kind, run)
-        out.push(run_one(q, run, req, mut conn, printed))
+        let s = run_one(q, run, req, mut conn, printed)
+        if s.timed_out { timeouts[q] += 1 }
+        out.push(s)
     }
     conn.close()
     out
 }
 
-priv fn run_one(q: u64, run: u64, req: Request, mut conn: Conn, printed: std.sync.Atomic<bool>) -> Sample needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_one(q: u64, run: u64, req: Request, mut conn: Conn, printed: std.sync.Atomic<bool>) -> Sample needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     let s = Sample { query: q, run, failed: true }
     let name = QUERIES[q].name
     let headers = if req.method == "POST" { "Content-Type: application/json\r\n" } else { "" }
     let sent = std.perf.now_ns()
     while s.busy <= MAX_BUSY {
         let reply = conn.request(req.method, req.path, headers, req.body) catch {
-            NoReply { why } => {
+            NoReply { why, late } => {
                 print_first(printed, "$name: $why")
+                s.timed_out = late
+                s.ns = std.perf.now_ns() - sent
                 // When this fails, the next request fails too, and that one is counted.
                 conn.reopen() catch { NoReply { .. } => () }
                 return s

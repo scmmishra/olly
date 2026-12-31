@@ -1,0 +1,86 @@
+<!-- Goes to /etc/clickhouse-server/config.d/. -->
+<clickhouse>
+    <!-- The package logs at level `trace` and records stack traces, log lines and plan steps in system tables.
+         That costs CPU, and writing trace_log at shutdown took minutes. Off, in favour of ClickHouse. -->
+    <logger>
+        <level>information</level>
+    </logger>
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <processors_profile_log remove="1"/>
+
+    <!-- Lets `ollybench load` post OTLP/JSON to ClickHouse, which fills the staging tables. Not used in a measured step. -->
+    <http_handlers>
+        <rule>
+            <url>/v1/logs</url>
+            <methods>POST</methods>
+            <handler>
+                <type>predefined_query_handler</type>
+                <query>
+INSERT INTO stage.logs
+SELECT
+    fromUnixTimestamp64Nano(toInt64(r.timeUnixNano)), r.traceId, r.spanId, toUInt8(0), r.severityText, r.severityNumber,
+    resource['service.name'], r.body.stringValue, '', resource, '', scope.name, scope.version, map(),
+    CAST(arrayMap(a -> (a.key, concat(a.value.stringValue, a.value.intValue, a.value.boolValue,
+        if(a.value.doubleValue = '', '', toString(toFloat64OrZero(a.value.doubleValue))))), r.attributes), 'Map(LowCardinality(String), String)')
+FROM (
+    SELECT resource, tupleElement(s, 'scope') AS scope, arrayJoin(tupleElement(s, 'logRecords')) AS r
+    FROM (
+        SELECT CAST(arrayMap(a -> (a.key, a.value.stringValue), tupleElement(g, 'resource').attributes), 'Map(LowCardinality(String), String)') AS resource,
+            arrayJoin(tupleElement(g, 'scopeLogs')) AS s
+        FROM (
+            SELECT arrayJoin(resourceLogs) AS g
+            FROM input('resourceLogs Array(Tuple(
+                resource Tuple(attributes Array(Tuple(key String, value Tuple(stringValue String)))),
+                scopeLogs Array(Tuple(
+                    scope Tuple(name String, version String),
+                    logRecords Array(Tuple(timeUnixNano String, severityNumber UInt8, severityText String, traceId String, spanId String,
+                        body Tuple(stringValue String),
+                        attributes Array(Tuple(key String, value Tuple(stringValue String, intValue String, boolValue String, doubleValue String)))))))))')
+        )
+    )
+)
+FORMAT JSONEachRow
+                </query>
+            </handler>
+        </rule>
+        <rule>
+            <url>/v1/traces</url>
+            <methods>POST</methods>
+            <handler>
+                <type>predefined_query_handler</type>
+                <query>
+INSERT INTO stage.traces
+SELECT
+    fromUnixTimestamp64Nano(toInt64(r.startTimeUnixNano)), r.traceId, r.spanId, r.parentSpanId, '', r.name,
+    ['Unspecified', 'Internal', 'Server', 'Client', 'Producer', 'Consumer'][r.kind + 1],
+    resource['service.name'], resource, scope.name, scope.version,
+    CAST(arrayMap(a -> (a.key, concat(a.value.stringValue, a.value.intValue, a.value.boolValue,
+        if(a.value.doubleValue = '', '', toString(toFloat64OrZero(a.value.doubleValue))))), r.attributes), 'Map(LowCardinality(String), String)'),
+    toUInt64(r.endTimeUnixNano) - toUInt64(r.startTimeUnixNano),
+    ['Unset', 'Ok', 'Error'][r.status.code + 1], r.status.message
+FROM (
+    SELECT resource, tupleElement(s, 'scope') AS scope, arrayJoin(tupleElement(s, 'spans')) AS r
+    FROM (
+        SELECT CAST(arrayMap(a -> (a.key, a.value.stringValue), tupleElement(g, 'resource').attributes), 'Map(LowCardinality(String), String)') AS resource,
+            arrayJoin(tupleElement(g, 'scopeSpans')) AS s
+        FROM (
+            SELECT arrayJoin(resourceSpans) AS g
+            FROM input('resourceSpans Array(Tuple(
+                resource Tuple(attributes Array(Tuple(key String, value Tuple(stringValue String)))),
+                scopeSpans Array(Tuple(
+                    scope Tuple(name String, version String),
+                    spans Array(Tuple(traceId String, spanId String, parentSpanId String, name String, kind UInt8,
+                        startTimeUnixNano String, endTimeUnixNano String,
+                        attributes Array(Tuple(key String, value Tuple(stringValue String, intValue String, boolValue String, doubleValue String))),
+                        status Tuple(message String, code UInt8)))))))')
+        )
+    )
+)
+FORMAT JSONEachRow
+                </query>
+            </handler>
+        </rule>
+        <defaults/>
+    </http_handlers>
+</clickhouse>

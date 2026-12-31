@@ -1,0 +1,40 @@
+# OTLP over HTTP in, ClickHouse out. The exporter creates the tables, so the schema is the official one.
+# CH_DATABASE is the target database, OTLP_ENDPOINT the address to listen on.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: ${env:OTLP_ENDPOINT}
+        max_request_body_size: 67108864
+
+exporters:
+  clickhouse:
+    endpoint: tcp://127.0.0.1:9000?dial_timeout=10s
+    database: ${env:CH_DATABASE}
+    create_schema: true
+    compress: lz4
+    async_insert: true
+    timeout: 60s
+    sending_queue:
+      enabled: true
+      num_consumers: 10
+      queue_size: 200
+      # Without this the exporter drops data when ClickHouse is slower than the sender.
+      block_on_overflow: true
+      batch:
+        flush_timeout: 1s
+        min_size: 50000
+
+service:
+  telemetry:
+    metrics:
+      level: none
+    logs:
+      level: warn
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [clickhouse]
+    traces:
+      receivers: [otlp]
+      exporters: [clickhouse]

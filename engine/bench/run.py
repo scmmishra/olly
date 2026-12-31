@@ -73,6 +73,26 @@ def disk_bytes(path):
     return int(out.split()[0]) * 1024
 
 
+def process_usage(pid):
+    """RSS in bytes and CPU seconds of a process, or None when it is gone.
+
+    Linux `ps` prints CPU time in whole seconds, so there the numbers come from /proc.
+    """
+    if sys.platform == "linux":
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except OSError:
+            return None
+        ticks = os.sysconf("SC_CLK_TCK")
+        # After the command name: field 11 is utime, 12 is stime, 21 is the RSS in pages.
+        return int(fields[21]) * os.sysconf("SC_PAGE_SIZE"), (int(fields[11]) + int(fields[12])) / ticks
+    out = subprocess.run(["ps", "-o", "rss=,cputime=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    if len(out) != 2:
+        return None
+    return int(out[0]) * 1024, cpu_seconds(out[1])
+
+
 class Sampler:
     """Reads the RSS and CPU time of the server, and its /stats, once per second, for one phase."""
 
@@ -86,10 +106,10 @@ class Sampler:
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def sample(self):
-        out = subprocess.run(["ps", "-o", "rss=,cputime=", "-p", str(self.server.proc.pid)], capture_output=True, text=True).stdout.split()
-        if len(out) == 2:
-            self.rss.append(int(out[0]) * 1024)
-            self.cpu.append(cpu_seconds(out[1]))
+        usage = process_usage(self.server.proc.pid)
+        if usage:
+            self.rss.append(usage[0])
+            self.cpu.append(usage[1])
         try:
             self.last_stats = self.server.stats()
         except (OSError, ValueError):

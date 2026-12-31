@@ -18,8 +18,8 @@
 #   OLLY_REF    branch, tag or commit to benchmark     default main
 #   BLOOD_VERSION  Blood release to install            default 0.0.28
 #
-# As root on Linux it drops the page cache before the cold run. It needs git, curl and python3, and
-# installs them with apt-get when it runs as root and they are missing.
+# As root on Linux it drops the page cache before the cold run. It needs git, curl, python3, clang
+# and lld, and installs them with apt-get when it runs as root and they are missing.
 set -euo pipefail
 
 LOG_ROWS=${LOG_ROWS:-10000000}
@@ -36,9 +36,10 @@ say() { printf '\n== %s\n' "$*"; }
 die() { printf 'bench_vm: %s\n' "$*" >&2; exit 1; }
 
 need_tools() {
+    # Blood compiles through Clang 16 or newer and links with lld. The package of `ld.lld` is `lld`.
     local missing=()
-    for tool in git curl python3; do
-        command -v "$tool" >/dev/null || missing+=("$tool")
+    for tool in git curl python3 clang ld.lld; do
+        command -v "$tool" >/dev/null || missing+=("${tool#ld.}")
     done
     [ ${#missing[@]} -eq 0 ] && return
     if [ "$(id -u)" = 0 ] && command -v apt-get >/dev/null; then

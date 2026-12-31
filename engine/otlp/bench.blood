@@ -1,0 +1,76 @@
+namespace olly.otlp
+
+// `blood bench otlp`. Each step decodes one batch of 1000 log records with 10 attributes each:
+// 2 on the resource, 1 on the scope and 7 on the record.
+
+priv const BENCH_NOW: i64 = 1_767_139_200_000_000_000
+
+priv fn bench_logs() -> Vec<olly.core.Record> {
+    let rs: Vec<olly.core.Record> = []
+    let r = std.rand.seeded(7)
+    for i in 0..1000 {
+        let user = r.below(100_000)
+        rs.push(olly.core.Record {
+            ts: BENCH_NOW + i.to_i64()
+            num1: 9
+            trace_id: std.bytes.of_str("${1_000_000_000_000_000 + r.below(1_000_000_000)}")
+            span_id: std.bytes.of_str("${10_000_000 + r.below(80_000_000)}")
+            service: "checkout-${i / 100}"
+            name: "INFO"
+            body: "request for user $user finished in ${r.below(900)} ms with status 200"
+            attrs: [
+                olly.core.Attr { key: "resource.host.name", val: .Str("ip-10-0-0-${i / 100}") }
+                olly.core.Attr { key: "resource.k8s.namespace", val: .Str("production") }
+                olly.core.Attr { key: "scope.name", val: .Str("http.server") }
+                olly.core.Attr { key: "http.method", val: .Str("GET") }
+                olly.core.Attr { key: "http.status_code", val: .Int(200) }
+                olly.core.Attr { key: "http.route", val: .Str("/api/v1/users/:id/orders") }
+                olly.core.Attr { key: "user.id", val: .Str("user-$user") }
+                olly.core.Attr { key: "duration_ms", val: .Float(r.unit() * 900.0) }
+                olly.core.Attr { key: "cache.hit", val: .Bool(user % 2 == 0) }
+                olly.core.Attr { key: "retry.count", val: .Int(r.below(3).to_i64()) }
+            ]
+        })
+    }
+    rs
+}
+
+priv fn bench_limits() -> Limits { Limits { now_ns: BENCH_NOW, lookback_ns: 3_600_000_000_000 } }
+
+/// Rows accepted, or 0 when the payload fails.
+priv fn rows_of(r: Result<Decoded, BadPayload>) -> u64 {
+    if r is .Ok(d) { d.accepted } else { 0 }
+}
+
+pub fn bench_decode_logs_proto(mut b: std.perf.Bencher) -> u64 {
+    let d = std.bytes.Bytes.new()
+    encode_logs_proto(bench_logs(), mut d)
+    let rows: u64 = 0
+    while b.step() {
+        let rb = olly.core.RowBuilder.new()
+        rows += rows_of(try decode_logs_proto(d, bench_limits(), mut rb))
+    }
+    rows
+}
+
+pub fn bench_decode_logs_json(mut b: std.perf.Bencher) -> u64 {
+    let d = std.bytes.Bytes.new()
+    encode_logs_json(bench_logs(), mut d)
+    let rows: u64 = 0
+    while b.step() {
+        let rb = olly.core.RowBuilder.new()
+        rows += rows_of(try decode_logs_json(d, bench_limits(), mut rb))
+    }
+    rows
+}
+
+pub fn bench_decode_ndjson(mut b: std.perf.Bencher) -> u64 {
+    let d = std.bytes.Bytes.new()
+    encode_ndjson(bench_logs(), mut d)
+    let rows: u64 = 0
+    while b.step() {
+        let rb = olly.core.RowBuilder.new()
+        rows += rows_of(try decode_ndjson(d, bench_limits(), mut rb))
+    }
+    rows
+}

@@ -1,0 +1,227 @@
+namespace olly.server
+
+// Ingest: decompress, decode, store, answer in the format of the request.
+
+/// Largest request body as sent, before decompression.
+pub const MAX_BODY: u64 = 67_108_864
+/// Largest request body after decompression.
+pub const MAX_DECODED: u64 = 268_435_456
+
+/// Where a request goes: `/v1/ndjson` always carries logs.
+@derive(Copy, Eq)
+pub enum IngestRoute {
+    Logs
+    Traces
+    Ndjson
+}
+
+/// Why a request was refused. `code` is the name used in JSON errors of this server,
+/// `grpc` the `google.rpc.Code` number used in OTLP errors.
+priv struct Refusal {
+    status: u16
+    code: str
+    grpc: i32
+    msg: str
+    /// Rows the decoder had already rejected.
+    rejected: u64 = 0
+}
+
+priv const GRPC_INVALID: i32 = 3
+priv const GRPC_EXHAUSTED: i32 = 8
+priv const GRPC_UNAVAILABLE: i32 = 14
+
+pub fn IngestRoute.signal(r: IngestRoute) -> olly.core.Signal {
+    if r is .Traces { olly.core.Signal.Traces } else { olly.core.Signal.Logs }
+}
+
+/// Handles one ingest request.
+priv fn ingest(route: IngestRoute, req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
+    let bytes = req.body_bytes().len()
+    let Some(format) = request_format(route, req) else {
+        let r = refuse(415, "unsupported_media_type", GRPC_INVALID, "Content-Type must be application/x-protobuf or application/json")
+        return refused(route, Format.Json, bytes, r)
+    }
+    if State.stopping() { return refused(route, format, bytes, closing()) }
+    try {
+        let done = store(route, format, req)?
+        State.count_ingest(route.signal(), format, bytes, 200, done.rejected)
+        accepted_response(route, format, done)
+    } catch {
+        r => refused(route, format, bytes, r)
+    }
+}
+
+/// Decides from the head alone whether an ingest request can be turned away before its body is read.
+priv fn ingest_gate(route: IngestRoute, req: http.Request) -> Option<http.Response> needs { State } {
+    let format = request_format(route, req) ?? Format.Json
+    if State.stopping() { return .Some(refused(route, format, 0, closing())) }
+    let incoming = std.num.parse_u64(req.header("content-length") ?? "0") ?? 0
+    if State.over_memory(incoming) {
+        return .Some(refused(route, format, 0, refuse(429, "busy", GRPC_EXHAUSTED, "memory ceiling reached, retry later")))
+    }
+    .None
+}
+
+priv fn store(route: IngestRoute, format: Format, req: http.Request) -> olly.otlp.Decoded needs { olly.engine.Engine, State, std.sys.Clock } fails { Refusal } {
+    let rb = olly.core.RowBuilder.new()
+    let encoding = std.text.ascii_lower_str(req.header("content-encoding") ?? "identity")
+    let done = match encoding.trim() {
+        "identity" | "" => decode(route, format, req.body_bytes(), mut rb)?
+        "gzip" | "x-gzip" => decode(route, format, gunzip(req.body_bytes())?, mut rb)?
+        "zstd" => decode(route, format, unzstd(req.body_bytes())?, mut rb)?
+        _ => fail refuse(415, "unsupported_encoding", GRPC_INVALID, "Content-Encoding must be gzip, zstd or identity")
+    }
+    if done.accepted > 0 {
+        let _ = olly.engine.Engine.ingest(route.signal(), rb.finish()) catch { e => fail engine_refusal(e, done.rejected) }
+    }
+    done
+}
+
+priv fn decode(route: IngestRoute, format: Format, body: [u8], mut rb: olly.core.RowBuilder) -> olly.otlp.Decoded needs { State, std.sys.Clock } fails { Refusal } {
+    let lim = olly.otlp.Limits { now_ns: std.sys.Clock.wall().ns, lookback_ns: State.lookback_ns() }
+    try {
+        match route {
+            .Ndjson => olly.otlp.decode_ndjson(body, lim, mut rb)?
+            .Logs => if format is .Proto { olly.otlp.decode_logs_proto(body, lim, mut rb)? } else { olly.otlp.decode_logs_json(body, lim, mut rb)? }
+            .Traces => if format is .Proto { olly.otlp.decode_traces_proto(body, lim, mut rb)? } else { olly.otlp.decode_traces_json(body, lim, mut rb)? }
+        }
+    } catch {
+        olly.otlp.BadPayload { msg } => fail refuse(400, "bad_payload", GRPC_INVALID, msg)
+    }
+}
+
+priv fn gunzip(body: [u8]) -> Vec<u8> fails { Refusal } {
+    std.compress.gzip.decompress(body, MAX_DECODED) catch {
+        std.compress.gzip.Error.OutputTooLarge => fail too_large()
+        e => fail refuse(400, "bad_payload", GRPC_INVALID, "bad gzip body: ${std.text.show(e)}")
+    }
+}
+
+priv fn unzstd(body: [u8]) -> Vec<u8> fails { Refusal } {
+    std.compress.zstd.decompress(body, MAX_DECODED) catch {
+        std.compress.zstd.Error.OutputTooLarge => fail too_large()
+        e => fail refuse(400, "bad_payload", GRPC_INVALID, "bad zstd body: ${std.text.show(e)}")
+    }
+}
+
+priv fn refuse(status: u16, code: str, grpc: i32, msg: str) -> Refusal {
+    Refusal { status, code: code.clone(), grpc, msg: msg.clone() }
+}
+
+priv fn too_large() -> Refusal {
+    refuse(413, "too_large", GRPC_INVALID, "the decompressed body is larger than $MAX_DECODED bytes")
+}
+
+priv fn closing() -> Refusal { refuse(503, "closed", GRPC_UNAVAILABLE, "the server is shutting down") }
+
+priv fn engine_refusal(e: olly.engine.IngestError, rejected: u64) -> Refusal {
+    let r = match e {
+        .Busy(msg) => refuse(429, "busy", GRPC_EXHAUSTED, msg)
+        .DiskFull(msg) => refuse(507, "disk_full", GRPC_EXHAUSTED, msg)
+        .Io(msg) => refuse(503, "io", GRPC_UNAVAILABLE, msg)
+        .Closed => closing()
+    }
+    Refusal { rejected, ..r }
+}
+
+/// The format named by `Content-Type`. NDJSON has a route of its own, so its type is not checked.
+priv fn request_format(route: IngestRoute, req: http.Request) -> Option<Format> {
+    if route is .Ndjson { return .Some(Format.Ndjson) }
+    let full = req.header("content-type") ?? ""
+    let end = full.find(";") ?? full.len()
+    let media = std.text.ascii_lower_str(full[..end].clone())
+    match media.trim() {
+        "application/x-protobuf" => .Some(Format.Proto)
+        "application/json" => .Some(Format.Json)
+        _ => .None
+    }
+}
+
+// ---- answers ----
+
+/// 200 with the OTLP export response, or the NDJSON summary.
+priv fn accepted_response(route: IngestRoute, format: Format, done: olly.otlp.Decoded) -> http.Response {
+    match format {
+        .Proto => proto_response(200, partial_success_proto(done))
+        .Json => json_response(200, partial_success_json(route, done))
+        .Ndjson => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"accepted\":")
+            out.push_u64(done.accepted)
+            out.push_str(",\"rejected\":")
+            out.push_u64(done.rejected)
+            out.push_str(",\"error\":")
+            std.json.push_str(mut out, done.reason)
+            out.push_byte('}')
+            json_response(200, move out)
+        }
+    }
+}
+
+/// `Export{Logs,Trace}ServiceResponse { partial_success = 1 { rejected = 1, error_message = 2 } }`.
+/// Both signals use the same field numbers. Full success is the empty message.
+priv fn partial_success_proto(done: olly.otlp.Decoded) -> std.bytes.Bytes {
+    let w = proto.Writer.new()
+    if done.rejected > 0 {
+        let at = w.begin_message(1)
+        w.int64(1, done.rejected.to_i64())
+        w.string(2, done.reason)
+        w.end_message(1, at)
+    }
+    proto.Writer.finish_bytes(move w)
+}
+
+/// OTLP/JSON uses lowerCamelCase names and writes 64-bit integers as strings.
+priv fn partial_success_json(route: IngestRoute, done: olly.otlp.Decoded) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if done.rejected == 0 {
+        out.push_str("{}")
+        return out
+    }
+    out.push_str("{\"partialSuccess\":{\"")
+    out.push_str(if route is .Traces { "rejectedSpans" } else { "rejectedLogRecords" })
+    out.push_str("\":\"")
+    out.push_u64(done.rejected)
+    out.push_str("\",\"errorMessage\":")
+    std.json.push_str(mut out, done.reason)
+    out.push_str("}}")
+    out
+}
+
+/// Counts a refused request and renders it: `google.rpc.Status` for OTLP, the API error for NDJSON.
+priv fn refused(route: IngestRoute, format: Format, bytes: u64, r: Refusal) -> http.Response needs { State } {
+    State.count_ingest(route.signal(), format, bytes, r.status, r.rejected)
+    let answer = match format {
+        .Proto => {
+            let w = proto.Writer.new()
+            w.int32(1, r.grpc)
+            w.string(2, r.msg)
+            proto_response(r.status, proto.Writer.finish_bytes(move w))
+        }
+        .Json => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"code\":")
+            out.push_i64(r.grpc.to_i64())
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, r.msg)
+            out.push_byte('}')
+            json_response(r.status, move out)
+        }
+        .Ndjson => error_response(r.status, r.code, r.msg)
+    }
+    if r.status == 429 { answer.with_header("Retry-After", "1") } else { answer }
+}
+
+priv fn proto_response(status: u16, move body: std.bytes.Bytes) -> http.Response {
+    http.Response.bytes(status, std.bytes.Bytes.into_vec(move body)).with_content_type("application/x-protobuf")
+}
+
+priv fn json_response(status: u16, move body: std.bytes.Bytes) -> http.Response {
+    http.Response.bytes(status, std.bytes.Bytes.into_vec(move body)).with_content_type("application/json")
+}
+
+priv fn error_response(status: u16, code: str, msg: str) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    olly.api.error_json(code, msg, mut out)
+    json_response(status, move out)
+}

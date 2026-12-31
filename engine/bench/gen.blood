@@ -1,0 +1,309 @@
+namespace olly.bench
+
+// Row `i` of a stream is a pure function of the seed, the config and `i`. `log_record` and
+// `span_record` give it as a `Record`. The load path fills a reusable `Row` with `Gen.fill` instead,
+// which does not allocate, and writes that. Both go through the same code.
+
+/// The shape of one stream. The same values must be given to load it and to query it.
+@derive(Copy, Eq)
+pub struct GenConfig {
+    /// Rows in the whole stream. Row `i` lies at about `i / rows` of the time range.
+    pub rows: u64
+    /// Rows are in `[start_ts, start_ts + span_ns)`.
+    pub start_ts: i64
+    pub span_ns: i64
+    /// Rows of the span stream with the same seed and time range. Log lines take their trace ids from it.
+    pub span_rows: u64
+}
+
+pub const SECOND_NS: i64 = 1_000_000_000
+
+/// Rows that arrive late are up to this much behind their neighbours.
+pub const MAX_LATE_NS: i64 = 3 * SECOND_NS
+
+// Independent random streams, one per purpose.
+priv const SALT_LOG: u64 = 0x6c6f_6773_0001
+priv const SALT_BLOCK: u64 = 0x626c_6f63_0002
+priv const SALT_RARE: u64 = 0x7261_7265_0003
+priv const SALT_POD: u64 = 0x706f_6473_0004
+priv const SALT_SLOT: u64 = 0x736c_6f74_0005
+priv const SALT_PAIR: u64 = 0x7061_6972_0006
+priv const SALT_TRACE: u64 = 0x7472_6163_0007
+priv const SALT_TRACE_HI: u64 = 0x7472_6163_0008
+priv const SALT_TRACE_LO: u64 = 0x7472_6163_0009
+priv const SALT_SPAN_ID: u64 = 0x7370_616e_000a
+priv const SALT_SPAN: u64 = 0x7370_616e_000b
+priv const SALT_TRACE_POD: u64 = 0x7472_706f_000c
+
+/// Random word `k` of the stream `salt`.
+@inline
+@overflow(wrap)
+priv fn word(seed: u64, salt: u64, k: u64) -> u64 {
+    std.rand.splitmix_word(std.rand.splitmix_mix(seed ^ salt), k)
+}
+
+@inline
+priv fn rng_of(seed: u64, salt: u64, k: u64) -> std.rand.Rng { std.rand.seeded(word(seed, salt, k)) }
+
+/// A number below `n`, for `n` up to 2^32. Faster than `Rng.below` and only very slightly uneven.
+@inline
+@overflow(wrap)
+priv fn pick(mut r: std.rand.Rng, n: u64) -> u64 { ((r.next() >> 32) * n) >> 32 }
+
+/// The resource a row belongs to.
+priv struct Pod {
+    svc: u64
+    name: str
+    node: str
+    version: str
+    environment: str
+}
+
+/// A generator for one seed and config. It holds no state that changes, only prepared tables.
+pub struct Gen {
+    pub seed: u64
+    pub cfg: GenConfig
+    pods: Vec<Pod>
+    /// First pod of each service, and one more entry for the end.
+    first_pod: Vec<u64>
+    /// First template of each service, and one more entry for the end.
+    first_template: Vec<u64>
+    /// Sum of the template weights of each service.
+    template_weight: Vec<u64>
+    /// Encoded OTLP `Resource` body of each pod, and `InstrumentationScope` body of each service.
+    resources: Vec<Vec<u8>>
+    scopes: Vec<Vec<u8>>
+}
+
+/// One attribute of a `Row`. `key` indexes `KEYS`. A string is `text[at..at + len]` of the row.
+@derive(Copy)
+priv struct Slot {
+    key: u8
+    /// A type tag of `olly.core`.
+    tag: u8
+    at: u32 = 0
+    len: u32 = 0
+    /// Int bits, float bits, or 0 and 1 for a bool.
+    bits: u64 = 0
+}
+
+/// One generated row in reusable buffers.
+pub struct Row {
+    pub ts: i64 = 0
+    pub dur: i64 = 0
+    pub num1: u8 = 0
+    pub num2: u8 = 0
+    pub has_trace: bool = false
+    pub trace_hi: u64 = 0
+    pub trace_lo: u64 = 0
+    pub span_id: u64 = 0
+    /// 0 when the row has no parent.
+    pub parent_id: u64 = 0
+    /// Index of the row's pod.
+    pub pod: u64 = 0
+    pub name: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+    /// The last request id written into the body.
+    pub request_id: Option<u64> = .None
+    /// Index of the message template of a log line.
+    pub template: u64 = 0
+    text: std.bytes.Bytes
+    slots: Vec<Slot>
+}
+
+pub fn Row.new() -> Row {
+    Row { name: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), slots: [] }
+}
+
+pub fn Gen.new(seed: u64, cfg: GenConfig) -> Gen {
+    let g = Gen {
+        seed, cfg, pods: [], first_pod: [], first_template: [], template_weight: Vec.filled(SERVICE_COUNT, 0), resources: [], scopes: [],
+    }
+    for s in 0..SERVICE_COUNT {
+        g.first_pod.push(g.pods.len())
+        for k in 0..SERVICES[s].pods { g.pods.push(new_pod(seed, s, k)) }
+        while g.first_template.len() <= s { g.first_template.push(TEMPLATES.len()) }
+        g.scopes.push(scope_proto(s))
+    }
+    g.first_pod.push(g.pods.len())
+    g.first_template.push(TEMPLATES.len())
+    for i in 0..TEMPLATES.len() {
+        let s = TEMPLATES[i].svc
+        if i < g.first_template[s] { g.first_template[s] = i }
+        g.template_weight[s] += TEMPLATES[i].weight
+    }
+    for i in 0..g.pods.len() { g.resources.push(resource_proto(g.pods[i])) }
+    g
+}
+
+priv fn suffix(mut r: std.rand.Rng, len: u64) -> str {
+    // The alphabet Kubernetes uses for generated names.
+    let letters = "bcdfghjklmnpqrstvwxz2456789"
+    let out = std.bytes.Bytes.new()
+    for _ in 0..len { out.push_byte(letters.byte(pick(mut r, letters.len()))) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv const NODES: u64 = 40
+/// One pod in this many runs in the staging environment.
+priv const STAGING_ONE_IN: u64 = 10
+
+priv fn new_pod(seed: u64, svc: u64, k: u64) -> Pod {
+    let r = rng_of(seed, SALT_POD, svc * 1000 + k)
+    // Two or three versions run side by side, one replica set each.
+    let release = k % (2 + svc % 2)
+    let set = rng_of(seed, SALT_POD, 1_000_000 + svc * 10 + release)
+    let node = rng_of(seed, SALT_POD, 2_000_000 + pick(mut r, NODES))
+    let name = SERVICES[svc].name
+    Pod {
+        svc
+        name: "$name-${suffix(mut set, 10)}-${suffix(mut r, 5)}"
+        node: "gke-prod-pool-${1 + pick(mut node, 4)}-${suffix(mut node, 8)}-${suffix(mut node, 4)}"
+        version: "${1 + svc % 3}.${4 + svc}.$release"
+        environment: if k % STAGING_ONE_IN == STAGING_ONE_IN - 1 { "staging" } else { "production" }
+    }
+}
+
+/// Resource attributes in the order they are sent, without the `resource.` prefix.
+priv fn resource_attrs(p: Pod) -> [(str, str); 8] {
+    let s = SERVICES[p.svc]
+    [
+        ("k8s.namespace.name", s.ns.clone()),
+        ("k8s.pod.name", p.name.clone()),
+        ("k8s.node.name", p.node.clone()),
+        ("k8s.container.name", s.name.clone()),
+        ("host.name", p.name.clone()),
+        ("service.version", p.version.clone()),
+        ("deployment.environment", p.environment.clone()),
+        ("telemetry.sdk.language", s.lang.clone()),
+    ]
+}
+
+pub fn Gen.service(g: Gen, row: Row) -> str { SERVICES[g.pods[row.pod].svc].name.clone() }
+
+pub fn Gen.pod_name(g: Gen, row: Row) -> str { g.pods[row.pod].name.clone() }
+
+/// Start of row `i` when nothing is late. `within` in `[0, 1)` places it between its neighbours.
+@inline
+@overflow(wrap)
+priv fn slot_ts(g: Gen, i: u64, within: f64) -> i64 {
+    // f64 has 53 bits, so the error is below a microsecond. The product cannot overflow.
+    let at = (i.to_f64() + within) * (g.cfg.span_ns.to_f64() / g.cfg.rows.to_f64())
+    clamp_ts(g, g.cfg.start_ts + at.to_i64())
+}
+
+@inline
+@overflow(wrap)
+priv fn clamp_ts(g: Gen, ts: i64) -> i64 {
+    std.num.max(g.cfg.start_ts, std.num.min(ts, g.cfg.start_ts + g.cfg.span_ns - 1))
+}
+
+/// Gives the row the id of trace number `t`. Both streams use the same ids.
+@inline
+priv fn set_trace(g: Gen, mut row: Row, t: u64) {
+    row.has_trace = true
+    row.trace_hi = word(g.seed, SALT_TRACE_HI, t)
+    row.trace_lo = word(g.seed, SALT_TRACE_LO, t)
+}
+
+/// The 16 bytes of the id of trace number `t`.
+pub fn trace_id(seed: u64, t: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(word(seed, SALT_TRACE_HI, t))
+    b.push_u64_be(word(seed, SALT_TRACE_LO, t))
+    b.into_vec()
+}
+
+/// Fills `row` with row `i` of the stream of `sig`.
+pub fn Gen.fill(g: Gen, sig: olly.core.Signal, i: u64, mut row: Row) {
+    row.name.clear()
+    row.body.clear()
+    row.text.clear()
+    row.slots.clear()
+    row.request_id = .None
+    match sig {
+        .Logs => fill_log(g, i, mut row)
+        .Traces => fill_span(g, i, mut row)
+    }
+}
+
+/// Log line `i`. Builds a `Gen` for the one row, so use `Gen.record` for many.
+pub fn log_record(seed: u64, i: u64, cfg: GenConfig) -> olly.core.Record { Gen.new(seed, cfg).record(olly.core.Signal.Logs, i) }
+
+/// Span `i`. Builds a `Gen` for the one row, so use `Gen.record` for many.
+pub fn span_record(seed: u64, i: u64, cfg: GenConfig) -> olly.core.Record { Gen.new(seed, cfg).record(olly.core.Signal.Traces, i) }
+
+pub fn Gen.record(g: Gen, sig: olly.core.Signal, i: u64) -> olly.core.Record {
+    let row = Row.new()
+    g.fill(sig, i, mut row)
+    g.to_record(row)
+}
+
+priv fn id_bytes(words: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u64_be(w) }
+    b.into_vec()
+}
+
+/// The row as a `Record`, with `seq` 0. Resource and scope attributes always come first and in the same order.
+pub fn Gen.to_record(g: Gen, row: Row) -> olly.core.Record {
+    let pod = g.pods[row.pod]
+    let s = SERVICES[pod.svc]
+    let rec = olly.core.Record {
+        ts: row.ts, dur: row.dur, num1: row.num1, num2: row.num2,
+        service: s.name.clone(), name: std.text.from_utf8_lossy(row.name), body: std.text.from_utf8_lossy(row.body),
+    }
+    if row.has_trace {
+        rec.trace_id = id_bytes([row.trace_hi, row.trace_lo])
+        rec.span_id = id_bytes([row.span_id])
+        if row.parent_id != 0 { rec.parent_id = id_bytes([row.parent_id]) }
+    }
+    let res = resource_attrs(pod)
+    for i in 0..res.len() {
+        rec.attrs.push(olly.core.Attr { key: "resource.${res[i].0}", val: .Str(res[i].1.clone()) })
+    }
+    rec.attrs.push(olly.core.Attr { key: "scope.name", val: .Str(s.scope.clone()) })
+    rec.attrs.push(olly.core.Attr { key: "scope.version", val: .Str(s.scope_version.clone()) })
+    for a in row.slots {
+        rec.attrs.push(olly.core.Attr { key: KEYS[a.key.to_u64()].clone(), val: slot_value(row, a) })
+    }
+    rec
+}
+
+priv fn slot_value(row: Row, a: Slot) -> olly.core.Value {
+    match a.tag {
+        olly.core.T_INT => olly.core.Value.Int(a.bits.to_i64())
+        olly.core.T_FLOAT => olly.core.Value.Float(std.f64.from_bits(a.bits))
+        olly.core.T_BOOL => olly.core.Value.Bool(a.bits == 1)
+        _ => olly.core.Value.Str(std.text.from_utf8_lossy(slot_text(row, a)))
+    }
+}
+
+@inline
+priv fn slot_text(row: Row, a: Slot) -> [u8] from { row } {
+    row.text.view_range(a.at.to_u64(), a.at.to_u64() + a.len.to_u64())
+}
+
+// Setters of attributes. For a computed string, append to `row.text` first and then call `end_text`.
+
+@inline
+priv fn put_int(mut row: Row, key: u8, v: u64) { row.slots.push(Slot { key, tag: olly.core.T_INT, bits: v }) }
+
+@inline
+priv fn put_float(mut row: Row, key: u8, v: f64) { row.slots.push(Slot { key, tag: olly.core.T_FLOAT, bits: v.to_bits() }) }
+
+@inline
+priv fn put_bool(mut row: Row, key: u8, v: bool) { row.slots.push(Slot { key, tag: olly.core.T_BOOL, bits: if v { 1 } else { 0 } }) }
+
+@inline
+priv fn put_text(mut row: Row, key: u8, v: str) {
+    let at = row.text.len()
+    row.text.push_str(v)
+    end_text(mut row, key, at)
+}
+
+/// Adds the text appended since `at` as a string attribute.
+@inline
+priv fn end_text(mut row: Row, key: u8, at: u64) {
+    row.slots.push(Slot { key, tag: olly.core.T_STR, at: at.to_u32(), len: (row.text.len() - at).to_u32() })
+}

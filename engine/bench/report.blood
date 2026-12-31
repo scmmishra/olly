@@ -1,0 +1,70 @@
+namespace olly.bench
+
+/// Builds one JSON object, member by member.
+pub struct JsonOut {
+    out: std.bytes.Bytes
+}
+
+pub fn JsonOut.new() -> JsonOut {
+    let o = JsonOut { out: std.bytes.Bytes.new() }
+    o.out.push_byte('{')
+    o
+}
+
+fn JsonOut.key(mut o: JsonOut, key: str) {
+    if o.out.len() > 1 { o.out.push_byte(',') }
+    std.json.push_str(mut o.out, key)
+    o.out.push_byte(':')
+}
+
+pub fn JsonOut.text(mut o: JsonOut, key: str, v: str) {
+    o.key(key)
+    std.json.push_str(mut o.out, v)
+}
+
+pub fn JsonOut.int(mut o: JsonOut, key: str, v: u64) {
+    o.key(key)
+    o.out.push_u64(v)
+}
+
+/// A number with three decimals.
+pub fn JsonOut.num(mut o: JsonOut, key: str, v: f64) {
+    o.key(key)
+    if !v.is_finite() || v < 0.0 || v > 1e15 {
+        o.out.push_str("null")
+        return
+    }
+    let thousandths = std.f64.round(v * 1000.0).to_u64()
+    o.out.push_u64(thousandths / 1000)
+    o.out.push_byte('.')
+    push_digits(mut o.out, thousandths % 1000, 3)
+}
+
+/// A member whose value is JSON text already.
+pub fn JsonOut.raw(mut o: JsonOut, key: str, json: str) {
+    o.key(key)
+    o.out.push_str(json)
+}
+
+pub fn JsonOut.finish(mut o: JsonOut) -> str {
+    o.out.push_byte('}')
+    std.text.from_utf8_lossy(o.out)
+}
+
+priv fn seconds_since(start_ns: u64) -> f64 { (std.perf.now_ns() - start_ns).to_f64() / 1e9 }
+
+/// The value at quantile `q` of a sorted list, by nearest rank. 0 when the list is empty.
+priv fn quantile_ns(sorted: [u64], q: f64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    let rank = std.f64.ceil(q * sorted.len().to_f64()).to_u64()
+    sorted[std.num.clamp(rank, 1, sorted.len()) - 1]
+}
+
+/// Adds p50, p95, p99 and max of latencies in nanoseconds, as milliseconds.
+priv fn put_latency(mut o: JsonOut, mut ns: Vec<u64>) {
+    ns.sort_unstable()
+    o.num("p50_ms", quantile_ns(ns, 0.5).to_f64() / 1e6)
+    o.num("p95_ms", quantile_ns(ns, 0.95).to_f64() / 1e6)
+    o.num("p99_ms", quantile_ns(ns, 0.99).to_f64() / 1e6)
+    o.num("max_ms", quantile_ns(ns, 1.0).to_f64() / 1e6)
+}

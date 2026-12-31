@@ -1,0 +1,275 @@
+namespace olly.bench
+
+// The `ollybench` binary: `blood build olly.bench.main -o /tmp/ollybench`.
+
+priv const USAGE: str = """
+ollybench: load generator and query driver for Olly Engine
+
+  ollybench load       send generated rows to a server
+  ollybench query      run query suites and report latencies
+  ollybench describe   print statistics of the generated corpus
+  ollybench sample     print some generated log lines or spans as text
+  ollybench gen-speed  measure the generator without a server
+
+Run `ollybench <command> --help` for the flags. Every command but `sample` prints one JSON object.
+`load` and `query` exit with 1 when a request failed or an answer was wrong.
+"""
+
+/// Why a command stopped. The message goes to stderr and the exit code is not 0.
+pub struct ToolError {
+    pub msg: str
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try { run(args[0], args.slice(1, args.len()))? } catch {
+            ToolError { msg } => {
+                std.sys.Stdio.eprintln("ollybench: $msg")
+                1
+            }
+            u => cli.report(u)
+        }
+    }
+}
+
+priv fn run(command: str, args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError, cli.Usage } {
+    match command {
+        "describe" => run_describe(cli.parse<DescribeOpts>(args)?)?
+        "gen-speed" => run_gen_speed(cli.parse<GenSpeedOpts>(args)?)?
+        "load" => return run_load_command(cli.parse<LoadOpts>(args)?)?
+        "query" => return run_query_command(cli.parse<QueryOpts>(args)?)?
+        "sample" => run_sample(cli.parse<SampleOpts>(args)?)?
+        "help" | "--help" | "-h" => print_line(USAGE)?
+        _ => fail ToolError { msg: "unknown command '$command'. Run `ollybench help`" }
+    }
+    0
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { ToolError } {
+    std.sys.Stdio.write_out("$s\n") catch { e => fail ToolError { msg: "cannot write to stdout: ${e.kind}" } }
+}
+
+/// Default start of the data: 2025-12-31T00:00:00Z.
+priv const DEFAULT_START: str = "1767139200000000000"
+
+@derive(cli.Command)
+pub struct LoadOpts {
+    @cli.Command(help: "Server address, http://IP:PORT", default: "http://127.0.0.1:4318")
+    url: str
+    @cli.Command(help: "logs or traces", default: "logs")
+    signal: str
+    @cli.Command(help: "Rows to send")
+    rows: u64
+    @cli.Command(help: "Index of the first row to send", default: "0")
+    first_row: u64
+    @cli.Command(help: "Rows of the whole stream, which fill the time range. 0 means first-row + rows", default: "0")
+    total_rows: u64
+    @cli.Command(help: "Rows of the span stream that log lines take their trace ids from. 0 means the same as the logs", default: "0")
+    span_rows: u64
+    @cli.Command(help: "Rows per request", default: "5000")
+    batch: u64
+    @cli.Command(help: "Connections, one task each", default: "8")
+    conns: u64
+    @cli.Command(help: "Seed of the generator", default: "1")
+    seed: u64
+    @cli.Command(help: "Start of the time range in unix nanoseconds", default: "1767139200000000000")
+    start_ts: i64
+    @cli.Command(help: "Length of the time range", default: "259200")
+    span_seconds: u64
+    @cli.Command(help: "Rows per second over all connections. 0 means as fast as possible", default: "0")
+    rate: u64
+    @cli.Command(help: "Stop after this time. 0 means no limit", default: "0")
+    max_seconds: u64
+    @cli.Command(help: "proto, json or ndjson", default: "proto")
+    format: str
+    @cli.Command(help: "none, gzip or zstd", default: "none")
+    encoding: str
+}
+
+@derive(cli.Command)
+pub struct QueryOpts {
+    @cli.Command(help: "Server address, http://IP:PORT", default: "http://127.0.0.1:4318")
+    url: str
+    @cli.Command(help: "triage, search, trace, agg or all", default: "all")
+    suite: str
+    @cli.Command(help: "Runs of each query, each with other parameters", default: "20")
+    runs: u64
+    @cli.Command(help: "Number of the first run. Other numbers give other parameters", default: "0")
+    first_run: u64
+    @cli.Command(help: "Queries at the same time", default: "1")
+    concurrency: u64
+    @cli.Command(help: "Seed the data was loaded with", default: "1")
+    seed: u64
+    @cli.Command(help: "Rows of the log stream")
+    rows: u64
+    @cli.Command(help: "Rows of the span stream. 0 means the same as the logs", default: "0")
+    span_rows: u64
+    @cli.Command(help: "Start of the time range in unix nanoseconds", default: "1767139200000000000")
+    start_ts: i64
+    @cli.Command(help: "Length of the time range", default: "259200")
+    span_seconds: u64
+    @cli.Command(help: "Time limit sent with each query", default: "60000")
+    timeout_ms: u64
+    @cli.Command(help: "Extend whole-range queries this far past the time range, to cover rows of a running load", default: "0")
+    extra_seconds: u64
+}
+
+@derive(cli.Command)
+pub struct SampleOpts {
+    @cli.Command(help: "logs or traces", default: "logs")
+    signal: str
+    @cli.Command(help: "Rows to print", default: "20")
+    rows: u64
+    @cli.Command(help: "ndjson, or json for one OTLP request per line. Only json has every field of a span", default: "ndjson")
+    format: str
+    @cli.Command(help: "Rows of the whole stream they are the start of", default: "1000000")
+    total_rows: u64
+    @cli.Command(help: "Rows of the span stream that log lines take their trace ids from. 0 means the same as the logs", default: "0")
+    span_rows: u64
+    @cli.Command(help: "Seed of the generator", default: "1")
+    seed: u64
+}
+
+@derive(cli.Command)
+pub struct DescribeOpts {
+    @cli.Command(help: "Rows to generate", default: "100000")
+    rows: u64
+    @cli.Command(help: "Rows of the whole stream they are the start of. 0 means `rows`", default: "0")
+    total_rows: u64
+    @cli.Command(help: "Seed of the generator", default: "1")
+    seed: u64
+    @cli.Command(help: "Time range of the whole stream", default: "259200")
+    span_seconds: u64
+}
+
+@derive(cli.Command)
+pub struct GenSpeedOpts {
+    @cli.Command(help: "logs or traces", default: "logs")
+    signal: str
+    @cli.Command(help: "proto, json or ndjson", default: "proto")
+    format: str
+    @cli.Command(help: "Rows to generate", default: "4000000")
+    rows: u64
+    @cli.Command(help: "Rows per batch", default: "5000")
+    batch: u64
+    @cli.Command(help: "Tasks that generate at the same time", default: "8")
+    tasks: u64
+}
+
+priv fn stream_config(rows: u64, span_rows: u64, start_ts: i64, span_seconds: u64) -> GenConfig fails { ToolError } {
+    if rows == 0 { fail ToolError { msg: "the number of rows must be at least 1" } }
+    in_range("--span-seconds", span_seconds, MAX_SPAN_SECONDS)?
+    if start_ts < 0 || start_ts > MAX_START_SECONDS * SECOND_NS { fail ToolError { msg: "--start-ts must be unix nanoseconds" } }
+    GenConfig { rows, start_ts, span_ns: span_seconds.to_i64() * SECOND_NS, span_rows: if span_rows == 0 { rows } else { span_rows } }
+}
+
+priv fn parse_signal(s: str) -> olly.core.Signal fails { ToolError } {
+    olly.core.Signal.parse(s) ?? fail ToolError { msg: "--signal must be logs or traces, not '$s'" }
+}
+
+priv fn parse_format(s: str, sig: olly.core.Signal) -> Format fails { ToolError } {
+    let f = Format.parse(s) ?? fail ToolError { msg: "--format must be proto, json or ndjson, not '$s'" }
+    if f is .Ndjson && sig is .Traces { fail ToolError { msg: "ndjson holds logs only" } }
+    f
+}
+
+priv const MAX_TASKS: u64 = 64
+// Together these keep every timestamp inside the range of i64 nanoseconds, which ends in 2262.
+priv const MAX_SPAN_SECONDS: u64 = 1_000_000_000
+priv const MAX_START_SECONDS: i64 = 4_000_000_000
+
+/// Checks a count that sizes something.
+priv fn in_range(flag: str, v: u64, max: u64) fails { ToolError } {
+    if v == 0 || v > max { fail ToolError { msg: "$flag must be from 1 to $max" } }
+}
+
+priv fn run_describe(o: DescribeOpts) needs { std.sys.Stdio } fails { ToolError } {
+    let total = std.num.max(o.rows, o.total_rows)
+    in_range("--rows", o.rows, MAX_ROWS)?
+    let g = Gen.new(o.seed, stream_config(total, 0, std.num.parse_i64(DEFAULT_START) ?? 0, o.span_seconds)?)
+    let out = JsonOut.new()
+    out.raw("logs", describe(g, olly.core.Signal.Logs, o.rows))
+    out.raw("traces", describe(g, olly.core.Signal.Traces, o.rows))
+    print_line(out.finish())?
+}
+
+priv fn run_gen_speed(o: GenSpeedOpts) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { ToolError } {
+    let sig = parse_signal(o.signal)?
+    in_range("--tasks", o.tasks, MAX_TASKS)?
+    in_range("--batch", o.batch, MAX_BATCH)?
+    in_range("--rows", o.rows, MAX_ROWS)?
+    let g = Gen.new(1, stream_config(o.rows, 0, std.num.parse_i64(DEFAULT_START) ?? 0, 259_200)?)
+    print_line(gen_speed(g, sig, parse_format(o.format, sig)?, o.batch, o.tasks))?
+}
+
+priv const MAX_BATCH: u64 = 1_000_000
+priv const MAX_ROWS: u64 = 1_000_000_000_000
+priv const MAX_RUNS: u64 = 1_000_000
+
+priv const MAX_CONNS: u64 = 64
+
+priv fn run_load_command(o: LoadOpts) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError } {
+    let sig = parse_signal(o.signal)?
+    let encoding = Encoding.parse(o.encoding) ?? fail ToolError { msg: "--encoding must be none, gzip or zstd, not '${o.encoding}'" }
+    in_range("--rows", o.rows, MAX_ROWS)?
+    in_range("--batch", o.batch, MAX_BATCH)?
+    in_range("--conns", o.conns, MAX_CONNS)?
+    if o.first_row > MAX_ROWS { fail ToolError { msg: "--first-row must be at most $MAX_ROWS" } }
+    let end = o.first_row + o.rows
+    let total = if o.total_rows == 0 { end } else { o.total_rows }
+    if total < end || total > 2 * MAX_ROWS { fail ToolError { msg: "--total-rows must be at least first-row + rows" } }
+    let g = Gen.new(o.seed, stream_config(total, o.span_rows, o.start_ts, o.span_seconds)?)
+    let plan = LoadPlan {
+        target: Target.parse(o.url)?, signal: sig, format: parse_format(o.format, sig)?, encoding, first_row: o.first_row, rows: o.rows,
+        batch: o.batch, conns: o.conns, rate: o.rate, max_seconds: o.max_seconds,
+    }
+    let report = run_load(g, plan)?
+    print_line(report.json)?
+    if report.ok { 0 } else { 1 }
+}
+
+priv fn run_query_command(o: QueryOpts) -> u8 needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { ToolError } {
+    if !is_suite(o.suite) { fail ToolError { msg: "--suite must be triage, search, trace, agg or all, not '${o.suite}'" } }
+    in_range("--rows", o.rows, MAX_ROWS)?
+    in_range("--runs", o.runs, MAX_RUNS)?
+    in_range("--concurrency", o.concurrency, MAX_CONNS)?
+    let span_rows = if o.span_rows == 0 { o.rows } else { o.span_rows }
+    in_range("--span-rows", span_rows, MAX_ROWS)?
+    if o.extra_seconds > MAX_SPAN_SECONDS { fail ToolError { msg: "--extra-seconds must be at most $MAX_SPAN_SECONDS" } }
+    let corpus = Corpus {
+        logs: Gen.new(o.seed, stream_config(o.rows, span_rows, o.start_ts, o.span_seconds)?)
+        spans: Gen.new(o.seed, stream_config(span_rows, span_rows, o.start_ts, o.span_seconds)?)
+        timeout_ms: o.timeout_ms
+        extra_ns: o.extra_seconds.to_i64() * SECOND_NS
+    }
+    let plan = QueryPlan { target: Target.parse(o.url)?, runs: o.runs, first_run: o.first_run % MAX_ROWS, concurrency: o.concurrency }
+    let report = run_queries(corpus, o.suite, plan)
+    print_line(report.json)?
+    if report.ok { 0 } else { 1 }
+}
+
+priv fn run_sample(o: SampleOpts) needs { std.sys.Stdio } fails { ToolError } {
+    let sig = parse_signal(o.signal)?
+    let total = std.num.max(o.rows, o.total_rows)
+    in_range("--total-rows", total, MAX_ROWS)?
+    if o.span_rows > MAX_ROWS { fail ToolError { msg: "--span-rows must be at most $MAX_ROWS" } }
+    let f = Format.parse(o.format) ?? Format.Proto
+    if f is .Proto { fail ToolError { msg: "--format must be ndjson or json, not '${o.format}'" } }
+    let g = Gen.new(o.seed, stream_config(total, o.span_rows, std.num.parse_i64(DEFAULT_START) ?? 0, 259_200)?)
+    let e = Encoder.new()
+    let out = std.bytes.Bytes.new()
+    let first: u64 = 0
+    while first < o.rows {
+        let n = std.num.min(DESCRIBE_BATCH, o.rows - first)
+        out.clear()
+        g.encode(sig, f, first, n, mut e, mut out)
+        if f is .Json { out.push_byte('\n') }
+        std.sys.Stdio.write_out(out) catch { x => fail ToolError { msg: "cannot write to stdout: ${x.kind}" } }
+        first += n
+    }
+}

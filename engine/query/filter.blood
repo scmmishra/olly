@@ -1,0 +1,465 @@
+namespace olly.query
+
+// Filter evaluation over one row group.
+
+// ---- before the query runs ----
+
+/// Copies a filter with nested `And`s flattened and every `And` ordered cheapest child first.
+priv fn arrange(f: olly.core.Filter) -> olly.core.Filter {
+    match f {
+        .And(parts) => {
+            let flat: Vec<olly.core.Filter> = []
+            for p in parts {
+                let x = arrange(p)
+                match move x {
+                    .And(more) => flat.append_move(move more)
+                    other => flat.push(other)
+                }
+            }
+            flat.sort_by { a, b => cost(a).cmp(cost(b)) }
+            olly.core.Filter.And(flat)
+        }
+        .Or(parts) => olly.core.Filter.Or([arrange(p) for p in parts])
+        .Not(inner) => olly.core.Filter.Not(Box.new(arrange(inner.view())))
+        _ => f.clone()
+    }
+}
+
+/// Rough cost of evaluating a node on a row group.
+priv fn cost(f: olly.core.Filter) -> u64 {
+    match f {
+        .True => 0
+        .Cmp { field, .. } | .In { field, .. } => field_cost(field)
+        .Exists(field) => field_cost(field)
+        .IdEq { field, .. } => if field is .TraceId { 3 } else { 8 }
+        .Contains { field, .. } | .Prefix { field, .. } | .Token { field, .. } => field_cost(field) + 1
+        .Regex { field, .. } => field_cost(field) * 4
+        .And(parts) | .Or(parts) => {
+            let sum: u64 = 0
+            for p in parts { sum += cost(p) }
+            sum
+        }
+        .Not(inner) => cost(inner.view())
+    }
+}
+
+priv fn field_cost(f: olly.core.Field) -> u64 {
+    match f {
+        .Ts | .Num1 | .Num2 => 1
+        .Service | .Name => 2
+        .Dur => 3
+        .Attr(_) => 4
+        .TraceId => 4
+        .SpanId | .ParentId => 8
+        .Body => 20
+    }
+}
+
+// ---- footer statistics ----
+
+// What the footer says about a filter on one row group.
+priv const NONE: u8 = 0
+priv const SOME: u8 = 1
+priv const ALL: u8 = 2
+
+/// Decides `f` for the whole row group from the footer alone. `NONE` and `ALL` are certain.
+/// `trace` is the trace index of the segment, if it is loaded.
+priv fn verdict(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, trace: Option<view olly.seg.TraceIndex>) -> u8 {
+    match f {
+        .True => ALL
+        .And(parts) => {
+            let v = ALL
+            for p in parts { v = std.num.min(v, verdict(p, q, pats, seg, rg, trace)) }
+            v
+        }
+        .Or(parts) => {
+            let v = NONE
+            for p in parts { v = std.num.max(v, verdict(p, q, pats, seg, rg, trace)) }
+            v
+        }
+        .Not(inner) => ALL - verdict(inner.view(), q, pats, seg, rg, trace)
+        .IdEq { field, id } => {
+            if parts_of(seg, rg, q, field).len() == 0 { return NONE }
+            if field is .TraceId && trace is .Some(t) {
+                if !t.may_contain(rg, id) { return NONE }
+            }
+            SOME
+        }
+        .Cmp { field, .. } | .In { field, .. } | .Exists(field) | .Contains { field, .. } => leaf_verdict(f, field, q, pats, seg, rg)
+        .Prefix { field, .. } | .Token { field, .. } | .Regex { field, .. } => leaf_verdict(f, field, q, pats, seg, rg)
+    }
+}
+
+/// A row has a value in at most one column of the field, so the group is certain only when all columns agree.
+priv fn leaf_verdict(f: olly.core.Filter, field: olly.core.Field, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64) -> u8 {
+    let any = false
+    let every = true
+    let present: u64 = 0
+    for p in parts_of(seg, rg, q, field) {
+        let .Some(c) = seg.chunk(rg, p.col) else { continue }
+        let v = chunk_verdict(f, pats, p, c)
+        any = any || v != NONE
+        every = every && v == ALL
+        present += c.present.to_u64()
+    }
+    if !any { return NONE }
+    if every && present == seg.meta.groups[rg].rows { ALL } else { SOME }
+}
+
+/// Verdict over the rows that have a value in this chunk.
+priv fn chunk_verdict(f: olly.core.Filter, pats: olly.api.Patterns, p: Part, c: olly.seg.Chunk) -> u8 {
+    if f is .Exists(_) { return ALL }
+    if p.kind == K_TRACE || p.kind == K_ID { return NONE }
+    match f {
+        .Cmp { op, value, .. } => cmp_verdict(op, value, p, c)
+        .In { values, .. } => {
+            let v = NONE
+            for x in values { v = std.num.max(v, cmp_verdict(olly.core.Op.Eq, x, p, c)) }
+            v
+        }
+        _ => {
+            if p.kind == K_BODY { return SOME }
+            if p.kind != olly.core.T_STR { return NONE }
+            if c.enc != olly.seg.Enc.Const { return SOME }
+            if str_holds(f, pats, c.value) { ALL } else { NONE }
+        }
+    }
+}
+
+priv fn yes_no(b: bool) -> u8 { if b { ALL } else { NONE } }
+
+priv fn cmp_verdict(op: olly.core.Op, value: olly.core.Value, p: Part, c: olly.seg.Chunk) -> u8 {
+    match value {
+        .Str(v) => {
+            if p.kind != olly.core.T_STR && p.kind != K_BODY { return yes_no(op is .Ne) }
+            if c.enc == olly.seg.Enc.Const { return yes_no(olly.core.op_holds(op, std.bytes.cmp(c.value, v))) }
+            if c.may_equal(v) { return SOME }
+            match op {
+                .Eq => NONE
+                .Ne => ALL
+                _ => SOME
+            }
+        }
+        .Int(v) => {
+            if p.kind == olly.core.T_INT { return range_verdict(op, c.min_i64().cmp(v), c.max_i64().cmp(v)) }
+            if p.kind == olly.core.T_FLOAT { return float_verdict(op, c.min_f64(), c.max_f64(), v.to_f64()) }
+            yes_no(op is .Ne)
+        }
+        .Float(v) => {
+            // Rounding to f64 keeps the order, so the rounded bounds still bound the rounded values.
+            if p.kind == olly.core.T_INT { return float_verdict(op, c.min_i64().to_f64(), c.max_i64().to_f64(), v) }
+            if p.kind == olly.core.T_FLOAT { return float_verdict(op, c.min_f64(), c.max_f64(), v) }
+            yes_no(op is .Ne)
+        }
+        .Bool(_) => if p.kind == olly.core.T_BOOL { SOME } else { yes_no(op is .Ne) }
+    }
+}
+
+priv fn float_verdict(op: olly.core.Op, lo: f64, hi: f64, v: f64) -> u8 {
+    if v.is_nan() { return yes_no(op is .Ne) }
+    // The statistic of a chunk that may hold a NaN.
+    if lo == std.f64.NEG_INFINITY && hi == std.f64.INFINITY { return SOME }
+    range_verdict(op, f64_ord(lo, v), f64_ord(hi, v))
+}
+
+/// For two numbers that are not NaN.
+priv fn f64_ord(a: f64, b: f64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// `lo` and `hi` say how the smallest and the largest value compare with the constant.
+priv fn range_verdict(op: olly.core.Op, lo: Ordering, hi: Ordering) -> u8 {
+    match op {
+        .Eq => if lo is .Greater || hi is .Less { NONE } else if lo is .Equal && hi is .Equal { ALL } else { SOME }
+        .Ne => ALL - range_verdict(olly.core.Op.Eq, lo, hi)
+        // Ordering comparisons are monotonic: both ends agree exactly when every value does.
+        _ => {
+            let a = olly.core.op_holds(op, lo)
+            let b = olly.core.op_holds(op, hi)
+            if a != b { SOME } else { yes_no(a) }
+        }
+    }
+}
+
+// ---- evaluation ----
+
+/// Clears the bits of `sel` for the rows that fail `f`. Rows already cleared may be skipped.
+priv fn narrow(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if !any_bit(sel) { return }
+    match f {
+        .True => ()
+        .And(parts) => {
+            for p in parts { narrow(p, q, pats, seg, rg, mut s, mut sel)? }
+        }
+        .Or(parts) => {
+            let left = sel.clone()
+            for p in parts {
+                let part = left.clone()
+                narrow(p, q, pats, seg, rg, mut s, mut part)?
+                and_not_bits(mut left, part)
+            }
+            and_not_bits(mut sel, left)
+        }
+        .Not(inner) => {
+            let hit = sel.clone()
+            narrow(inner.view(), q, pats, seg, rg, mut s, mut hit)?
+            and_not_bits(mut sel, hit)
+        }
+        _ => narrow_leaf(f, q, pats, seg, rg, mut s, mut sel)?
+    }
+}
+
+priv fn leaf_field(f: olly.core.Filter) -> olly.core.Field {
+    match f {
+        .Cmp { field, .. } | .In { field, .. } | .IdEq { field, .. } | .Exists(field) => field
+        .Contains { field, .. } | .Prefix { field, .. } | .Token { field, .. } | .Regex { field, .. } => field
+        _ => olly.core.Field.Ts
+    }
+}
+
+priv fn narrow_leaf(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let rows = seg.meta.groups[rg].rows
+    let known = verdict(f, q, pats, seg, rg, .None)
+    if known == ALL { return }
+    let hits: Vec<u64> = []
+    clear_bits(mut hits, rows)
+    if known != NONE {
+        let tmp: Vec<u64> = []
+        for p in parts_of(seg, rg, q, leaf_field(f)) {
+            part_hits(f, pats, seg, rg, p, sel, mut s, mut tmp)?
+            or_bits(mut hits, tmp)
+        }
+    }
+    and_bits(mut sel, hits)
+}
+
+/// Sets `out` to the rows whose value in column `p` passes the leaf `f`. Rows outside `sel` may be wrong.
+priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, p: Part, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let rows = seg.meta.groups[rg].rows
+    let .Some(c) = seg.chunk(rg, p.col) else {
+        clear_bits(mut out, rows)
+        return
+    }
+    let known = if f is .IdEq { .. } { SOME } else { chunk_verdict(f, pats, p, c) }
+    if known == NONE {
+        clear_bits(mut out, rows)
+        return
+    }
+    if known == ALL {
+        present_bits(mut s, seg, rg, p, mut out)?
+        return
+    }
+    match p.kind {
+        olly.core.T_INT => {
+            let at = need_int(mut s, seg, rg, p.col)?
+            int_hits(f, s.ints[at].data.vals, mut out)
+            and_bits(mut out, s.ints[at].data.present)
+        }
+        olly.core.T_FLOAT => {
+            let at = need_float(mut s, seg, rg, p.col)?
+            float_hits(f, s.floats[at].data.vals, mut out)
+            and_bits(mut out, s.floats[at].data.present)
+        }
+        olly.core.T_BOOL => {
+            let at = need_bool(mut s, seg, rg, p.col)?
+            bool_hits(f, s.bools[at].data, rows, mut out)
+        }
+        olly.core.T_STR => {
+            let at = need_str(mut s, seg, rg, p.col)?
+            str_hits(f, pats, s.strs[at].data, rows, sel, mut out)
+        }
+        K_BODY => body_hits(f, pats, seg, rg, sel, mut s, mut out)?
+        K_TRACE => {
+            need_trace(mut s, seg, rg)?
+            trace_hits(f, s.trace, rows, mut out)
+        }
+        _ => {
+            let at = need_id(mut s, seg, rg, p.col)?
+            id_hits(f, s.ids[at].data, rows, mut out)
+        }
+    }
+}
+
+// One loop per operator, so each stays a plain loop.
+priv fn int_cmp_bits(op: olly.core.Op, xs: [i64], v: i64, mut out: Vec<u64>) {
+    match op {
+        .Eq => bits_where(xs.len(), mut out) { i => xs[i] == v }
+        .Ne => bits_where(xs.len(), mut out) { i => xs[i] != v }
+        .Lt => bits_where(xs.len(), mut out) { i => xs[i] < v }
+        .Le => bits_where(xs.len(), mut out) { i => xs[i] <= v }
+        .Gt => bits_where(xs.len(), mut out) { i => xs[i] > v }
+        .Ge => bits_where(xs.len(), mut out) { i => xs[i] >= v }
+    }
+}
+
+priv fn float_cmp_bits(op: olly.core.Op, xs: [f64], v: f64, mut out: Vec<u64>) {
+    match op {
+        .Eq => bits_where(xs.len(), mut out) { i => xs[i] == v }
+        .Ne => bits_where(xs.len(), mut out) { i => !(xs[i] == v) }
+        .Lt => bits_where(xs.len(), mut out) { i => xs[i] < v }
+        .Le => bits_where(xs.len(), mut out) { i => xs[i] <= v }
+        .Gt => bits_where(xs.len(), mut out) { i => xs[i] > v }
+        .Ge => bits_where(xs.len(), mut out) { i => xs[i] >= v }
+    }
+}
+
+priv fn int_hits(f: olly.core.Filter, xs: [i64], mut out: Vec<u64>) {
+    clear_bits(mut out, xs.len())
+    match f {
+        .Cmp { op, value, .. } => int_value_bits(op, xs, value, mut out)
+        .In { values, .. } => {
+            let one: Vec<u64> = []
+            for v in values {
+                int_value_bits(olly.core.Op.Eq, xs, v, mut one)
+                or_bits(mut out, one)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn int_value_bits(op: olly.core.Op, xs: [i64], v: olly.core.Value, mut out: Vec<u64>) {
+    match v {
+        .Int(k) => int_cmp_bits(op, xs, k, mut out)
+        .Float(k) => bits_where(xs.len(), mut out) { i => olly.core.f64_holds(op, xs[i].to_f64(), k) }
+        _ => if op is .Ne { set_all(mut out, xs.len()) } else { clear_bits(mut out, xs.len()) }
+    }
+}
+
+priv fn float_hits(f: olly.core.Filter, xs: [f64], mut out: Vec<u64>) {
+    clear_bits(mut out, xs.len())
+    match f {
+        .Cmp { op, value, .. } => float_value_bits(op, xs, value, mut out)
+        .In { values, .. } => {
+            let one: Vec<u64> = []
+            for v in values {
+                float_value_bits(olly.core.Op.Eq, xs, v, mut one)
+                or_bits(mut out, one)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn float_value_bits(op: olly.core.Op, xs: [f64], v: olly.core.Value, mut out: Vec<u64>) {
+    match v {
+        .Int(k) => float_cmp_bits(op, xs, k.to_f64(), mut out)
+        .Float(k) => float_cmp_bits(op, xs, k, mut out)
+        _ => if op is .Ne { set_all(mut out, xs.len()) } else { clear_bits(mut out, xs.len()) }
+    }
+}
+
+priv fn bool_hits(f: olly.core.Filter, c: olly.seg.BoolCol, rows: u64, mut out: Vec<u64>) {
+    clear_bits(mut out, rows)
+    match f {
+        .Cmp { op, value, .. } => or_bool(op, value, c, mut out)
+        .In { values, .. } => {
+            for v in values { or_bool(olly.core.Op.Eq, v, c, mut out) }
+        }
+        _ => ()
+    }
+}
+
+priv fn or_bool(op: olly.core.Op, v: olly.core.Value, c: olly.seg.BoolCol, mut out: Vec<u64>) {
+    for i in 0..out.len() {
+        out[i] |= match v {
+            .Bool(b) => {
+                let yes = c.present[i] & (if b { c.vals[i] } else { ~c.vals[i] })
+                match op {
+                    .Eq => yes
+                    .Ne => c.present[i] & ~yes
+                    _ => 0
+                }
+            }
+            _ => if op is .Ne { c.present[i] } else { 0 }
+        }
+    }
+}
+
+priv fn str_hits(f: olly.core.Filter, pats: olly.api.Patterns, c: olly.seg.StrCol, rows: u64, sel: [u64], mut out: Vec<u64>) {
+    if c.is_dict {
+        // The slot past the last entry stands for a missing value and stays 0.
+        let ok: Vec<u8> = Vec.filled(c.list.len() + 1, 0u8)
+        for e in 0..c.list.len() {
+            if str_holds(f, pats, c.list.entry(e)) { ok[e] = 1 }
+        }
+        let ids = c.ids.view_of()
+        bits_where(rows, mut out) { i => ok[ids[i].to_u64()] != 0 }
+        return
+    }
+    clear_bits(mut out, rows)
+    for w in 0..out.len() {
+        let left = sel[w] & c.present[w]
+        while left != 0 {
+            let i = w * 64 + left.trailing_zeros()
+            if str_holds(f, pats, c.list.entry(i)) { set_one(mut out, i) }
+            left &= left - 1
+        }
+    }
+}
+
+priv fn trace_hits(f: olly.core.Filter, c: olly.seg.TraceCol, rows: u64, mut out: Vec<u64>) {
+    clear_bits(mut out, rows)
+    let .IdEq { id, .. } = f else { return }
+    if id.len() != 16 { return }
+    for e in 0..c.dict_len() {
+        if c.dict.view_range(e * 16, e * 16 + 16).eq(id) {
+            let want = e.to_u32()
+            let ids = c.ids.view_of()
+            bits_where(rows, mut out) { i => ids[i] == want }
+            return
+        }
+    }
+}
+
+priv fn id_hits(f: olly.core.Filter, c: olly.seg.IdCol, rows: u64, mut out: Vec<u64>) {
+    clear_bits(mut out, rows)
+    let .IdEq { id, .. } = f else { return }
+    if id.len() != 8 { return }
+    let want = std.bytes.load_u64_le(id, 0)
+    let d = c.data.view_of()
+    bits_where(rows, mut out) { i => std.bytes.load_u64_le(d, i * 8) == want }
+    and_bits(mut out, c.present)
+}
+
+/// A string filter on template-encoded bodies. Reads the variables only when the templates do not decide.
+priv fn body_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let rows = seg.meta.groups[rg].rows
+    need_templates(mut s, seg, rg)?
+    let n = prepare(f)
+    let cls: Vec<u8> = []
+    let marks = false
+    for e in 0..s.body.templates.len() {
+        let t = s.body.templates.entry(e)
+        cls.push(classify(f, n, pats, t))
+        marks = marks || (cls[e] == NO_ROW && has_mark(t))
+    }
+    // The id of a row without a body.
+    cls.push(NO_ROW)
+    let in_vars = marks && !(n.vars is .None)
+    clear_bits(mut out, rows)
+    if !in_vars && !cls.any({ c => c != NO_ROW }) { return }
+    need_template_ids(mut s, seg, rg)?
+    let ids = s.body.ids.view_of()
+    bits_where(rows, mut out) { i => cls[ids[i].to_u64()] == EVERY_ROW }
+    if in_vars {
+        need_vars(mut s, seg, rg)?
+        var_hits(s.body, n, mut out)
+    }
+    if cls.any({ c => c == REBUILD }) { rebuild_hits(f, pats, seg, rg, cls, sel, mut s, mut out)? }
+}
+
+priv fn rebuild_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, cls: [u8], sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    need_vars(mut s, seg, rg)?
+    for w in 0..out.len() {
+        let left = sel[w]
+        while left != 0 {
+            let i = w * 64 + left.trailing_zeros()
+            left &= left - 1
+            if cls[s.body.ids[i].to_u64()] != REBUILD { continue }
+            s.bytes.clear()
+            s.body.append_row(i, mut s.bytes)
+            if str_holds(f, pats, s.bytes) { set_one(mut out, i) }
+        }
+    }
+}

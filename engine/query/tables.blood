@@ -1,0 +1,155 @@
+namespace olly.query
+
+// Hash tables for aggregation. All use open addressing with linear probing and keep at least half of
+// the slots free. Hashes of client data take a per-query seed.
+
+priv const NO_ENTRY: u32 = 0xFFFF_FFFF
+
+/// Power of two with room for `n` entries at half load.
+@overflow(wrap)
+priv fn slots_for(n: u64) -> u64 {
+    let k: u64 = 16
+    while k < n * 2 { k *= 2 }
+    k
+}
+
+priv fn fill_u32(mut v: Vec<u32>, n: u64, x: u32) {
+    if v.len() > n { v.truncate(n) }
+    for i in 0..v.len() { v[i] = x }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(x) }
+}
+
+/// Byte strings numbered in the order they were added.
+pub struct KeyTable {
+    seed: u64
+    data: Vec<u8> = []
+    /// End of each key in `data`.
+    ends: Vec<u64> = []
+    hashes: Vec<u64> = []
+    slots: Vec<u32> = []
+}
+
+priv fn key_table(seed: u64) -> KeyTable { KeyTable { seed } }
+
+@inline
+pub fn KeyTable.len(t: KeyTable) -> u64 { t.ends.len() }
+
+pub fn KeyTable.key(t: KeyTable, i: u64) -> [u8] from { t } {
+    t.data.view_range(if i == 0 { 0 } else { t.ends[i - 1] }, t.ends[i])
+}
+
+pub fn KeyTable.bytes(t: KeyTable) -> u64 { t.data.len() + t.ends.len() * 16 + t.slots.len() * 4 }
+
+pub fn KeyTable.reset(mut t: KeyTable) {
+    t.data.clear()
+    t.ends.clear()
+    t.hashes.clear()
+    t.slots.clear()
+}
+
+/// Number of `key`, adding it when it is new.
+@overflow(wrap)
+pub fn KeyTable.add(mut t: KeyTable, key: [u8]) -> u64 {
+    if t.slots.len() < (t.ends.len() + 1) * 2 { t.grow() }
+    let h = std.hash.wyhash(key, t.seed)
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    loop {
+        let e = t.slots[at]
+        if e == NO_ENTRY { break }
+        if t.hashes[e.to_u64()] == h && t.key(e.to_u64()).eq(key) { return e.to_u64() }
+        at = (at + 1) & mask
+    }
+    let n = t.ends.len()
+    t.slots[at] = n.to_u32()
+    t.data.push_bytes(key)
+    t.ends.push(t.data.len())
+    t.hashes.push(h)
+    n
+}
+
+@overflow(wrap)
+pub fn KeyTable.grow(mut t: KeyTable) {
+    let k = slots_for((t.ends.len() + 1) * 2)
+    fill_u32(mut t.slots, k, NO_ENTRY)
+    for i in 0..t.hashes.len() {
+        let at = t.hashes[i] & (k - 1)
+        while t.slots[at] != NO_ENTRY { at = (at + 1) & (k - 1) }
+        t.slots[at] = i.to_u32()
+    }
+}
+
+/// Numbers distinct u64 values from 0. Sized once per use.
+pub struct Numbering {
+    keys: Vec<u64> = []
+    slots: Vec<u32> = []
+    n: u64 = 0
+}
+
+/// Empties the table and makes room for `most` distinct values.
+pub fn Numbering.start(mut t: Numbering, most: u64) {
+    fill_u32(mut t.slots, slots_for(most), NO_ENTRY)
+    t.keys.clear()
+    t.n = 0
+}
+
+@inline
+@overflow(wrap)
+pub fn Numbering.add(mut t: Numbering, x: u64) -> u32 {
+    let mask = t.slots.len() - 1
+    let at = std.hash.mix64(x) & mask
+    loop {
+        let e = t.slots[at]
+        if e == NO_ENTRY {
+            let n = t.n.to_u32()
+            t.slots[at] = n
+            t.keys.push(x)
+            t.n += 1
+            return n
+        }
+        if t.keys[e.to_u64()] == x { return e }
+        at = (at + 1) & mask
+    }
+}
+
+/// A set of (group, value hash) pairs: the distinct values of every group in one table.
+pub struct PairSet {
+    /// Group + 1, or 0 for a free slot.
+    groups: Vec<u32> = []
+    hashes: Vec<u64> = []
+    n: u64 = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn pair_slot(group: u32, h: u64) -> u64 { std.hash.mix64(h + group.to_u64() * 0x9E37_79B9_7F4A_7C15) }
+
+@inline
+@overflow(wrap)
+pub fn PairSet.add(mut s: PairSet, group: u32, h: u64) {
+    if s.groups.len() < (s.n + 1) * 2 { s.grow() }
+    let mask = s.groups.len() - 1
+    let at = pair_slot(group, h) & mask
+    loop {
+        let g = s.groups[at]
+        if g == 0 { break }
+        if g == group + 1 && s.hashes[at] == h { return }
+        at = (at + 1) & mask
+    }
+    s.groups[at] = group + 1
+    s.hashes[at] = h
+    s.n += 1
+}
+
+pub fn PairSet.grow(mut s: PairSet) {
+    let k = slots_for(s.n + 1) * 2
+    let groups = std.mem.replace(mut s.groups, Vec.filled(k, 0u32))
+    let hashes = std.mem.replace(mut s.hashes, Vec.filled(k, 0u64))
+    s.n = 0
+    for i in 0..groups.len() {
+        if groups[i] != 0 { s.add(groups[i] - 1, hashes[i]) }
+    }
+}
+
+pub fn PairSet.bytes(s: PairSet) -> u64 { s.groups.len() * 12 }

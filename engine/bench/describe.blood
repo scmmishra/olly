@@ -1,0 +1,113 @@
+namespace olly.bench
+
+// `ollybench describe` and `ollybench gen-speed`.
+
+priv const DESCRIBE_BATCH: u64 = 5000
+/// zstd sees this much text at a time, about what a column store compresses together at most.
+priv const ZSTD_CHUNK: u64 = 8_388_608
+
+/// Sizes of text before and after zstd.
+@derive(Copy)
+priv struct Squeezed {
+    raw: u64 = 0
+    packed: u64 = 0
+}
+
+priv fn Squeezed.ratio(s: Squeezed) -> f64 { s.raw.to_f64() / std.num.max(s.packed, 1).to_f64() }
+
+/// Collects text and compresses it chunk by chunk.
+priv struct Squeezer {
+    pending: std.bytes.Bytes
+    sum: Squeezed
+}
+
+priv fn squeezer() -> Squeezer { Squeezer { pending: std.bytes.Bytes.new(), sum: Squeezed {} } }
+
+priv fn squeeze(mut s: Squeezer, flush: bool) {
+    if s.pending.len() == 0 || (!flush && s.pending.len() < ZSTD_CHUNK) { return }
+    s.sum.raw += s.pending.len()
+    s.sum.packed += std.compress.zstd.compress(s.pending).len()
+    s.pending.clear()
+}
+
+/// Corpus statistics of the first `rows` rows of a stream, as a JSON object.
+pub fn describe(g: Gen, sig: olly.core.Signal, rows: u64) -> str {
+    let e = Encoder.new()
+    let row = Row.new()
+    let body = std.bytes.Bytes.new()
+    let proto_bytes: u64 = 0
+    let json_bytes: u64 = 0
+    let text = squeezer()
+    let bodies = squeezer()
+    let templates: Set<u64> = Set.new()
+    let first: u64 = 0
+    while first < rows {
+        let n = std.num.min(DESCRIBE_BATCH, rows - first)
+        body.clear()
+        g.encode(sig, Format.Proto, first, n, mut e, mut body)
+        proto_bytes += body.len()
+        body.clear()
+        g.encode(sig, Format.Json, first, n, mut e, mut body)
+        json_bytes += body.len()
+        // Spans have no NDJSON form of their own on the wire, but the text is as good a sample.
+        g.encode(sig, Format.Ndjson, first, n, mut e, mut text.pending)
+        squeeze(mut text, false)
+        for i in first..first + n {
+            g.fill(sig, i, mut row)
+            templates.insert(row.template)
+            bodies.pending.push_bytes(row.body)
+            bodies.pending.push_byte('\n')
+        }
+        squeeze(mut bodies, false)
+        first += n
+    }
+    squeeze(mut text, true)
+    squeeze(mut bodies, true)
+    let o = JsonOut.new()
+    o.text("signal", sig.name())
+    o.int("rows", rows)
+    o.int("distinct_templates", templates.len())
+    o.num("otlp_proto_bytes_per_row", per(proto_bytes, rows))
+    o.num("otlp_json_bytes_per_row", per(json_bytes, rows))
+    o.num("ndjson_bytes_per_row", per(text.sum.raw, rows))
+    o.num("ndjson_zstd_ratio", text.sum.ratio())
+    o.num("ndjson_zstd_bytes_per_row", per(text.sum.packed, rows))
+    o.num("body_bytes_per_row", per(bodies.sum.raw, rows))
+    o.num("body_zstd_ratio", bodies.sum.ratio())
+    o.finish()
+}
+
+priv fn per(total: u64, n: u64) -> f64 { total.to_f64() / std.num.max(n, 1).to_f64() }
+
+/// Encodes batches on `tasks` tasks without sending them, and reports the speed as a JSON object.
+pub fn gen_speed(g: Gen, sig: olly.core.Signal, f: Format, batch: u64, tasks: u64) -> str needs { std.tasks.Tasks, std.sys.Process } {
+    let batches = g.cfg.rows / batch
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let cpu = cpu_seconds()
+    let start = std.perf.now_ns()
+    std.tasks.for_n_unordered(tasks, tasks) { _ =>
+        let e = Encoder.new()
+        let body = std.bytes.Bytes.new()
+        loop {
+            let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if k >= batches { break }
+            body.clear()
+            g.encode(sig, f, k * batch, batch, mut e, mut body)
+            let _ = bytes.fetch_add(body.len(), std.sync.Ordering.Relaxed)
+        }
+    }
+    let secs = seconds_since(start)
+    let used = cpu_since(cpu)
+    let rows = batches * batch
+    let o = JsonOut.new()
+    o.text("signal", sig.name())
+    o.text("format", f.name())
+    o.int("rows", rows)
+    o.int("tasks", tasks)
+    o.num("seconds", secs)
+    o.num("rows_per_sec", rows.to_f64() / secs)
+    o.num("mb_per_sec", bytes.load(std.sync.Ordering.Relaxed).to_f64() / 1e6 / secs)
+    if used is .Some(cpu_secs) { o.num("cpu_ns_per_row", cpu_secs * 1e9 / std.num.max(rows, 1).to_f64()) }
+    o.finish()
+}

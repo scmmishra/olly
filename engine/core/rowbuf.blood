@@ -1,0 +1,412 @@
+namespace olly.core
+
+// Row layout inside `RowBuf.data` (little-endian), starting at `offs[i]`:
+//   +0  ts: i64          +8  dur: i64
+//   +16 num1: u8         +17 num2: u8     +18 flags: u8    +19 reserved
+//   +20 n_attrs: u16     +22 service_len: u16   +24 name_len: u16
+//   +26 body_len: u32    +30 attrs_len: u32
+//   +34 [trace_id 16 bytes if F_TRACE][span_id 8 if F_SPAN][parent_id 8 if F_PARENT]
+//   then service bytes, name bytes, body bytes, then the attrs section.
+// One attr: key_id: u16, type: u8, then
+//   T_STR: len: u32 + bytes | T_INT: i64 | T_FLOAT: f64 bits | T_BOOL: u8
+pub const ROW_HEAD: u64 = 34
+
+/// An immutable batch of encoded rows. `keys[id]` names the attribute key of `key_id`.
+/// Row `i` has ingest sequence `base_seq + i`.
+pub struct RowBuf {
+    pub data: std.bytes.Bytes
+    pub offs: Vec<u32>
+    pub keys: Vec<str>
+    pub base_seq: u64 = 0
+    pub min_ts: i64 = 0
+    pub max_ts: i64 = 0
+}
+
+/// Where one attribute value lives inside a `RowBuf`.
+@derive(Copy)
+pub struct AttrRef {
+    pub key: u16
+    pub ty: u8
+    /// Offset of the payload (string bytes, or the 8/1 byte scalar).
+    pub at: u64
+    /// String byte length. 0 for scalars.
+    pub len: u64
+}
+
+/// Cursor over the attributes of one row.
+@derive(Copy)
+pub struct AttrCur {
+    pub at: u64
+    pub left: u64
+}
+
+pub fn RowBuf.new() -> RowBuf {
+    RowBuf { data: std.bytes.Bytes.new(), offs: [], keys: [] }
+}
+
+@inline
+pub fn RowBuf.len(b: RowBuf) -> u64 { b.offs.len() }
+
+@inline
+pub fn RowBuf.byte_len(b: RowBuf) -> u64 { b.data.len() + b.offs.len() * 4 }
+
+@inline
+pub fn RowBuf.off(b: RowBuf, i: u64) -> u64 { b.offs[i].to_u64() }
+
+@inline
+pub fn RowBuf.ts(b: RowBuf, i: u64) -> i64 { std.bytes.load_i64_le(b.data, b.off(i)) }
+
+@inline
+pub fn RowBuf.seq(b: RowBuf, i: u64) -> u64 { b.base_seq + i }
+
+@inline
+pub fn RowBuf.dur(b: RowBuf, i: u64) -> i64 { std.bytes.load_i64_le(b.data, b.off(i) + 8) }
+
+@inline
+pub fn RowBuf.num1(b: RowBuf, i: u64) -> u8 {
+    let d: [u8] = b.data
+    d[b.off(i) + 16]
+}
+
+@inline
+pub fn RowBuf.num2(b: RowBuf, i: u64) -> u8 {
+    let d: [u8] = b.data
+    d[b.off(i) + 17]
+}
+
+@inline
+pub fn RowBuf.flags(b: RowBuf, i: u64) -> u8 {
+    let d: [u8] = b.data
+    d[b.off(i) + 18]
+}
+
+@inline
+priv fn ids_len(flags: u8) -> u64 {
+    let n: u64 = 0
+    if flags & F_TRACE != 0 { n += 16 }
+    if flags & F_SPAN != 0 { n += 8 }
+    if flags & F_PARENT != 0 { n += 8 }
+    n
+}
+
+/// Trace id bytes: 16 bytes, or empty when the row has none.
+pub fn RowBuf.trace_id(b: RowBuf, i: u64) -> [u8] from { b } {
+    let at = b.off(i) + ROW_HEAD
+    if b.flags(i) & F_TRACE != 0 { b.data.view_range(at, at + 16) } else { b.data.view_range(at, at) }
+}
+
+pub fn RowBuf.span_id(b: RowBuf, i: u64) -> [u8] from { b } {
+    let f = b.flags(i)
+    let at = b.off(i) + ROW_HEAD + ids_len(f & F_TRACE)
+    if f & F_SPAN != 0 { b.data.view_range(at, at + 8) } else { b.data.view_range(at, at) }
+}
+
+pub fn RowBuf.parent_id(b: RowBuf, i: u64) -> [u8] from { b } {
+    let f = b.flags(i)
+    let at = b.off(i) + ROW_HEAD + ids_len(f & (F_TRACE | F_SPAN))
+    if f & F_PARENT != 0 { b.data.view_range(at, at + 8) } else { b.data.view_range(at, at) }
+}
+
+@inline
+priv fn RowBuf.strings_at(b: RowBuf, i: u64) -> u64 {
+    b.off(i) + ROW_HEAD + ids_len(b.flags(i))
+}
+
+@inline
+priv fn RowBuf.service_len(b: RowBuf, i: u64) -> u64 { std.bytes.load_u16_le(b.data, b.off(i) + 22).to_u64() }
+
+@inline
+priv fn RowBuf.name_len(b: RowBuf, i: u64) -> u64 { std.bytes.load_u16_le(b.data, b.off(i) + 24).to_u64() }
+
+@inline
+priv fn RowBuf.body_len(b: RowBuf, i: u64) -> u64 { std.bytes.load_u32_le(b.data, b.off(i) + 26).to_u64() }
+
+pub fn RowBuf.service(b: RowBuf, i: u64) -> [u8] from { b } {
+    let at = b.strings_at(i)
+    b.data.view_range(at, at + b.service_len(i))
+}
+
+pub fn RowBuf.name(b: RowBuf, i: u64) -> [u8] from { b } {
+    let at = b.strings_at(i) + b.service_len(i)
+    b.data.view_range(at, at + b.name_len(i))
+}
+
+pub fn RowBuf.body(b: RowBuf, i: u64) -> [u8] from { b } {
+    let at = b.strings_at(i) + b.service_len(i) + b.name_len(i)
+    b.data.view_range(at, at + b.body_len(i))
+}
+
+/// Starts a walk over the attributes of row `i`. Call `attr_next` until it answers `.None`.
+pub fn RowBuf.attrs(b: RowBuf, i: u64) -> AttrCur {
+    let at = b.strings_at(i) + b.service_len(i) + b.name_len(i) + b.body_len(i)
+    AttrCur { at, left: std.bytes.load_u16_le(b.data, b.off(i) + 20).to_u64() }
+}
+
+pub fn RowBuf.attr_next(b: RowBuf, mut c: AttrCur) -> Option<AttrRef> {
+    if c.left == 0 { return .None }
+    let d: [u8] = b.data
+    let key = std.bytes.load_u16_le(d, c.at)
+    let ty = d[c.at + 2]
+    let at = c.at + 3
+    let len: u64 = 0
+    if ty == T_STR {
+        len = std.bytes.load_u32_le(d, at).to_u64()
+        at += 4
+        c.at = at + len
+    } else if ty == T_BOOL {
+        c.at = at + 1
+    } else {
+        c.at = at + 8
+    }
+    c.left -= 1
+    .Some(AttrRef { key, ty, at, len })
+}
+
+/// First attribute of row `i` with this key id. A duplicated key keeps its first value.
+pub fn RowBuf.attr_find(b: RowBuf, i: u64, key: u16) -> Option<AttrRef> {
+    let c = b.attrs(i)
+    while b.attr_next(mut c) is .Some(a) {
+        if a.key == key { return .Some(a) }
+    }
+    .None
+}
+
+pub fn RowBuf.attr_str(b: RowBuf, a: AttrRef) -> [u8] from { b } { b.data.view_range(a.at, a.at + a.len) }
+
+@inline
+pub fn RowBuf.attr_int(b: RowBuf, a: AttrRef) -> i64 { std.bytes.load_i64_le(b.data, a.at) }
+
+@inline
+pub fn RowBuf.attr_f64(b: RowBuf, a: AttrRef) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(b.data, a.at)) }
+
+@inline
+pub fn RowBuf.attr_bool(b: RowBuf, a: AttrRef) -> bool {
+    let d: [u8] = b.data
+    d[a.at] != 0
+}
+
+pub fn RowBuf.attr_value(b: RowBuf, a: AttrRef) -> Value {
+    if a.ty == T_STR { return Value.Str(std.text.from_utf8_lossy(b.attr_str(a))) }
+    if a.ty == T_INT { return Value.Int(b.attr_int(a)) }
+    if a.ty == T_FLOAT { return Value.Float(b.attr_f64(a)) }
+    Value.Bool(b.attr_bool(a))
+}
+
+/// Key id of `key` in this batch, or `.None` when no row of the batch uses it.
+pub fn RowBuf.key_id(b: RowBuf, key: [u8]) -> Option<u16> {
+    for k in 0..b.keys.len() {
+        let name: [u8] = b.keys[k]
+        if name.eq(key) { return .Some(k.to_u16()) }
+    }
+    .None
+}
+
+/// Decodes row `i` into an owned `Record`. Duplicate attribute keys keep the first value.
+pub fn RowBuf.record(b: RowBuf, i: u64) -> Record {
+    let attrs: Vec<Attr> = []
+    let seen: Vec<u16> = []
+    let c = b.attrs(i)
+    while b.attr_next(mut c) is .Some(a) {
+        if !seen.contains(a.key) {
+            seen.push(a.key)
+            attrs.push(Attr { key: b.keys[a.key.to_u64()].clone(), val: b.attr_value(a) })
+        }
+    }
+    Record {
+        ts: b.ts(i)
+        seq: b.seq(i)
+        dur: b.dur(i)
+        num1: b.num1(i)
+        num2: b.num2(i)
+        trace_id: b.trace_id(i).to_vec()
+        span_id: b.span_id(i).to_vec()
+        parent_id: b.parent_id(i).to_vec()
+        service: std.text.from_utf8_lossy(b.service(i))
+        name: std.text.from_utf8_lossy(b.name(i))
+        body: std.text.from_utf8_lossy(b.body(i))
+        attrs
+    }
+}
+
+// ---- encoding ----
+
+pub fn put_attr_str(mut out: std.bytes.Bytes, key: u16, v: [u8]) {
+    out.push_u16_le(key)
+    out.push_byte(T_STR)
+    out.push_u32_le(v.len().to_u32())
+    out.push_bytes(v)
+}
+
+pub fn put_attr_int(mut out: std.bytes.Bytes, key: u16, v: i64) {
+    out.push_u16_le(key)
+    out.push_byte(T_INT)
+    out.push_u64_le(v.to_u64())
+}
+
+pub fn put_attr_f64(mut out: std.bytes.Bytes, key: u16, v: f64) {
+    out.push_u16_le(key)
+    out.push_byte(T_FLOAT)
+    out.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn put_attr_bool(mut out: std.bytes.Bytes, key: u16, v: bool) {
+    out.push_u16_le(key)
+    out.push_byte(T_BOOL)
+    out.push_byte(if v { 1 } else { 0 })
+}
+
+/// Builds a `RowBuf`. Per row: `begin`, then any `attr_*` calls, then `end`.
+pub struct RowBuilder {
+    pub buf: RowBuf
+    priv ids: Map<Vec<u8>, u16>
+    priv row_at: u64 = 0
+    priv attrs_at: u64 = 0
+    priv n_attrs: u64 = 0
+}
+
+/// Largest number of distinct attribute keys in one batch. Later keys share the last id.
+pub const MAX_KEYS: u64 = 65535
+
+pub fn RowBuilder.new() -> RowBuilder {
+    RowBuilder { buf: RowBuf.new(), ids: Map.new() }
+}
+
+/// Interns an attribute key and returns its id within this batch.
+/// `.None` when the batch already holds `MAX_KEYS` distinct keys and `key` is not one of them.
+pub fn RowBuilder.try_key(mut rb: RowBuilder, key: [u8]) -> Option<u16> {
+    if rb.ids.index_of_slice_opt(key) is .Some(at) {
+        return .Some(rb.ids.values_view()[at])
+    }
+    let n = rb.buf.keys.len()
+    if n >= MAX_KEYS { return .None }
+    rb.ids.insert(key.to_vec(), n.to_u16())
+    rb.buf.keys.push(std.text.from_utf8_lossy(key))
+    .Some(n.to_u16())
+}
+
+/// Like `try_key`, for callers that have checked the key count. Past `MAX_KEYS` it answers the last id,
+/// which belongs to another key, so untrusted input must go through `try_key`.
+pub fn RowBuilder.key(mut rb: RowBuilder, key: [u8]) -> u16 {
+    rb.try_key(key) ?? (MAX_KEYS - 1).to_u16()
+}
+
+/// A point to return to with `rewind`: the row count and byte length right now.
+@derive(Copy)
+pub struct Mark {
+    pub rows: u64
+    pub bytes: u64
+    pub min_ts: i64
+    pub max_ts: i64
+}
+
+pub fn RowBuilder.mark(rb: RowBuilder) -> Mark {
+    Mark { rows: rb.buf.offs.len(), bytes: rb.buf.data.len(), min_ts: rb.buf.min_ts, max_ts: rb.buf.max_ts }
+}
+
+/// Drops every row added since `m`. Keys interned since then stay in the key list, unused.
+pub fn RowBuilder.rewind(mut rb: RowBuilder, m: Mark) {
+    rb.buf.offs.truncate(m.rows)
+    rb.buf.data.truncate(m.bytes)
+    rb.buf.min_ts = m.min_ts
+    rb.buf.max_ts = m.max_ts
+}
+
+/// Length to keep of a `service` or `name` value: at most 65535 bytes, never splitting a UTF-8 character.
+priv fn cut_len(s: [u8]) -> u64 {
+    if s.len() <= 65535 { return s.len() }
+    let n: u64 = 65535
+    while n > 0 && s[n] >= 128 && s[n] < 192 { n -= 1 }
+    n
+}
+
+/// Starts a row. `trace` is 16 bytes or empty; `span` and `parent` are 8 bytes or empty.
+/// `service` and `name` are cut at 65535 bytes.
+pub fn RowBuilder.begin(
+    mut rb: RowBuilder, ts: i64, dur: i64, num1: u8, num2: u8,
+    trace: [u8], span: [u8], parent: [u8], service: [u8], name: [u8], body: [u8],
+) {
+    let at = rb.buf.data.len()
+    rb.row_at = at
+    rb.buf.offs.push(at.to_u32())
+    let flags: u8 = 0
+    if trace.len() == 16 { flags |= F_TRACE }
+    if span.len() == 8 { flags |= F_SPAN }
+    if parent.len() == 8 { flags |= F_PARENT }
+    let sl = cut_len(service)
+    let nl = cut_len(name)
+    rb.buf.data.push_u64_le(ts.to_u64())
+    rb.buf.data.push_u64_le(dur.to_u64())
+    rb.buf.data.push_byte(num1)
+    rb.buf.data.push_byte(num2)
+    rb.buf.data.push_byte(flags)
+    rb.buf.data.push_byte(0)
+    rb.buf.data.push_u16_le(0)
+    rb.buf.data.push_u16_le(sl.to_u16())
+    rb.buf.data.push_u16_le(nl.to_u16())
+    rb.buf.data.push_u32_le(body.len().to_u32())
+    rb.buf.data.push_u32_le(0)
+    if flags & F_TRACE != 0 { rb.buf.data.push_bytes(trace) }
+    if flags & F_SPAN != 0 { rb.buf.data.push_bytes(span) }
+    if flags & F_PARENT != 0 { rb.buf.data.push_bytes(parent) }
+    rb.buf.data.push_bytes(service[..sl])
+    rb.buf.data.push_bytes(name[..nl])
+    rb.buf.data.push_bytes(body)
+    rb.attrs_at = rb.buf.data.len()
+    rb.n_attrs = 0
+    if rb.buf.offs.len() == 1 || ts < rb.buf.min_ts { rb.buf.min_ts = ts }
+    if rb.buf.offs.len() == 1 || ts > rb.buf.max_ts { rb.buf.max_ts = ts }
+}
+
+pub fn RowBuilder.attr_str(mut rb: RowBuilder, key: u16, v: [u8]) {
+    put_attr_str(mut rb.buf.data, key, v)
+    rb.n_attrs += 1
+}
+
+pub fn RowBuilder.attr_int(mut rb: RowBuilder, key: u16, v: i64) {
+    put_attr_int(mut rb.buf.data, key, v)
+    rb.n_attrs += 1
+}
+
+pub fn RowBuilder.attr_f64(mut rb: RowBuilder, key: u16, v: f64) {
+    put_attr_f64(mut rb.buf.data, key, v)
+    rb.n_attrs += 1
+}
+
+pub fn RowBuilder.attr_bool(mut rb: RowBuilder, key: u16, v: bool) {
+    put_attr_bool(mut rb.buf.data, key, v)
+    rb.n_attrs += 1
+}
+
+/// Appends `n` attributes already encoded with the `put_attr_*` functions and this builder's key ids.
+/// Decoders use it to repeat resource and scope attributes on every row.
+pub fn RowBuilder.attrs_raw(mut rb: RowBuilder, n: u64, encoded: [u8]) {
+    rb.buf.data.push_bytes(encoded)
+    rb.n_attrs += n
+}
+
+pub fn RowBuilder.end(mut rb: RowBuilder) {
+    let n = std.num.min(rb.n_attrs, 65535)
+    rb.buf.data.put_u16_le(rb.row_at + 20, n.to_u16())
+    rb.buf.data.put_u32_le(rb.row_at + 30, (rb.buf.data.len() - rb.attrs_at).to_u32())
+}
+
+pub fn RowBuilder.len(rb: RowBuilder) -> u64 { rb.buf.offs.len() }
+
+pub fn RowBuilder.finish(move rb: RowBuilder) -> RowBuf { rb.buf }
+
+/// Appends a decoded record. For tests and tools; decoders write fields directly.
+/// An attribute whose key does not fit (`MAX_KEYS`) is left out.
+pub fn RowBuilder.push_record(mut rb: RowBuilder, r: Record) {
+    rb.begin(r.ts, r.dur, r.num1, r.num2, r.trace_id, r.span_id, r.parent_id, r.service, r.name, r.body)
+    for a in r.attrs {
+        if rb.try_key(a.key) is .Some(k) {
+            match a.val {
+                .Str(s) => rb.attr_str(k, s)
+                .Int(v) => rb.attr_int(k, v)
+                .Float(v) => rb.attr_f64(k, v)
+                .Bool(v) => rb.attr_bool(k, v)
+            }
+        }
+    }
+    rb.end()
+}

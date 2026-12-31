@@ -1,0 +1,474 @@
+namespace olly.otlp
+
+priv const NOW: i64 = 1_767_139_200_000_000_000
+priv const HOUR: i64 = 3_600_000_000_000
+
+priv fn wide() -> Limits { Limits { now_ns: NOW, lookback_ns: HOUR } }
+
+/// Every timestamp is inside this window.
+priv fn any_time() -> Limits { Limits { now_ns: 0, lookback_ns: std.i64.MAX } }
+
+priv enum Format {
+    LogsProto
+    TracesProto
+    LogsJson
+    TracesJson
+    Ndjson
+}
+
+priv fn encode_as(f: Format, rs: [olly.core.Record]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match f {
+        .LogsProto => encode_logs_proto(rs, mut out)
+        .TracesProto => encode_traces_proto(rs, mut out)
+        .LogsJson => encode_logs_json(rs, mut out)
+        .TracesJson => encode_traces_json(rs, mut out)
+        .Ndjson => encode_ndjson(rs, mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_as(f: Format, d: [u8], lim: Limits, mut rb: olly.core.RowBuilder) -> Decoded fails { BadPayload } {
+    match f {
+        .LogsProto => decode_logs_proto(d, lim, mut rb)?
+        .TracesProto => decode_traces_proto(d, lim, mut rb)?
+        .LogsJson => decode_logs_json(d, lim, mut rb)?
+        .TracesJson => decode_traces_json(d, lim, mut rb)?
+        .Ndjson => decode_ndjson(d, lim, mut rb)?
+    }
+}
+
+/// A record as text, with attributes sorted by key and without `seq`.
+priv fn canon(r: olly.core.Record) -> str {
+    let lines: Vec<str> = []
+    for a in r.attrs {
+        let v = match a.val {
+            .Str(s) => "s:$s"
+            .Int(x) => "i:$x"
+            .Float(x) => "f:${x.to_bits()}"
+            .Bool(x) => "b:$x"
+        }
+        lines.push("${a.key}=$v")
+    }
+    lines.sort()
+    let ids = "${std.enc.hex_str(r.trace_id)}/${std.enc.hex_str(r.span_id)}/${std.enc.hex_str(r.parent_id)}"
+    let attrs = std.text.join(lines, "\n")
+    "${r.ts} ${r.dur} ${r.num1} ${r.num2} $ids [${r.service}] [${r.name}] [${r.body}]\n$attrs"
+}
+
+priv fn check_rows(b: olly.core.RowBuf, want: [olly.core.Record]) {
+    assert b.len() == want.len()
+    for i in 0..want.len() { assert canon(b.record(i)) == canon(want[i]) }
+}
+
+priv fn check_round_trip(f: Format, rs: [olly.core.Record]) fails { BadPayload } {
+    let d = encode_as(f, rs)
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_as(f, d, any_time(), mut rb)?
+    assert got.reason == ""
+    assert got.accepted == rs.len() && got.rejected == 0
+    check_rows(rb.finish(), rs)
+}
+
+priv fn attr(key: str, move val: olly.core.Value) -> olly.core.Attr { olly.core.Attr { key: key.clone(), val } }
+
+priv fn log_records() -> Vec<olly.core.Record> {
+    [
+        olly.core.Record {
+            ts: NOW, num1: 9, trace_id: b"0123456789abcdef", span_id: b"12345678",
+            service: "api", name: "INFO", body: "user 42 logged in",
+            attrs: [
+                attr("resource.host", .Str("web-1")), attr("resource.cpus", .Int(8)),
+                attr("scope.name", .Str("lib")), attr("scope.version", .Str("1.2")), attr("scope.beta", .Bool(true)),
+                attr("http.status", .Int(200)), attr("ok", .Bool(false)), attr("ratio", .Float(0.25)),
+                attr("empty", .Str("")), attr("zero", .Int(0)), attr("fzero", .Float(0.0)), attr("nzero", .Float(-0.0)),
+                attr("min", .Int(std.i64.MIN)), attr("max", .Int(std.i64.MAX)), attr("whole", .Float(3.0)),
+                attr("big", .Float(1e300)), attr("tiny", .Float(5e-324)),
+            ]
+        }
+        // Same resource, other scope.
+        olly.core.Record {
+            ts: NOW + 1, service: "api", body: "",
+            attrs: [attr("resource.host", .Str("web-1")), attr("resource.cpus", .Int(8)), attr("scope.name", .Str(""))]
+        }
+        olly.core.Record { ts: NOW + 2 }
+        olly.core.Record {
+            ts: NOW - 5, num1: 24, service: "sérvice-日本", name: "FATAL4", body: "naïve \"quoted\" \\ 🦀\n\t\u{1}",
+            attrs: [attr("ключ", .Str("значение 🦀")), attr("a\"b", .Str("\u{7f}")), attr("", .Str("empty key"))]
+        }
+        // Attributes named like NDJSON slots.
+        olly.core.Record {
+            ts: NOW, name: "custom", num1: 3,
+            attrs: [attr("ts", .Int(1)), attr("message", .Str("m")), attr("level", .Str("warn")), attr("service.name", .Str("x")),
+                attr("trace_id", .Str("t")), attr("severity_number", .Int(7)), attr("resource.", .Int(1))]
+        }
+    ]
+}
+
+priv fn span_records() -> Vec<olly.core.Record> {
+    [
+        olly.core.Record {
+            ts: NOW, dur: 1500, num1: 2, num2: 2, trace_id: b"0123456789abcdef", span_id: b"12345678", parent_id: b"abcdefgh",
+            service: "api", name: "GET /", body: "deadline exceeded",
+            attrs: [attr("resource.host", .Str("web-1")), attr("scope.name", .Str("lib")), attr("http.status", .Int(504)), attr("retry", .Bool(true))]
+        }
+        olly.core.Record { ts: NOW, dur: 0, service: "api", name: "", attrs: [attr("resource.host", .Str("web-1")), attr("e", .Str(""))] }
+        olly.core.Record { ts: NOW + 9, dur: 1, num1: 5, num2: 1, service: "дб", name: "запрос 🦀", attrs: [attr("f", .Float(-1.5))] }
+    ]
+}
+
+test "round trip logs protobuf" { check_round_trip(Format.LogsProto, log_records())? }
+test "round trip logs json" { check_round_trip(Format.LogsJson, log_records())? }
+test "round trip ndjson" { check_round_trip(Format.Ndjson, log_records())? }
+test "round trip traces protobuf" { check_round_trip(Format.TracesProto, span_records())? }
+test "round trip traces json" { check_round_trip(Format.TracesJson, span_records())? }
+
+test "round trip NaN and infinities" {
+    let rs = [olly.core.Record { ts: NOW, attrs: [attr("n", .Float(std.f64.NAN)), attr("p", .Float(std.f64.INFINITY)), attr("m", .Float(std.f64.NEG_INFINITY))] }]
+    check_round_trip(Format.LogsProto, rs)?
+    check_round_trip(Format.LogsJson, rs)?
+}
+
+test "a negative duration is stored as 0" {
+    let rs = [olly.core.Record { ts: NOW, dur: -50, name: "s" }]
+    let want = [olly.core.Record { ts: NOW, dur: 0, name: "s" }]
+    let rb = olly.core.RowBuilder.new()
+    let _ = decode_traces_proto(encode_as(Format.TracesProto, rs), wide(), mut rb)?
+    check_rows(rb.finish(), want)
+    let rj = olly.core.RowBuilder.new()
+    let _ = decode_traces_json(encode_as(Format.TracesJson, rs), wide(), mut rj)?
+    check_rows(rj.finish(), want)
+}
+
+test "records are grouped by resource and scope" {
+    let rs: Vec<olly.core.Record> = []
+    for i in 0..3 { rs.push(olly.core.Record { ts: NOW + i.to_i64(), service: "x", attrs: [attr("resource.host", .Str("h")), attr("scope.name", .Str("s"))] }) }
+    let d = encode_as(Format.LogsJson, rs)
+    let text = d.to_str()?
+    assert text.split("\"resource\"").len() == 2
+    assert text.split("\"logRecords\"").len() == 2
+}
+
+// ---- hand-built protobuf ----
+
+priv fn any_str(mut w: proto.Writer, field: proto.FieldNumber, s: str) {
+    let m = w.begin_message(field)
+    w.present_string(1, s)
+    w.end_message(field, m)
+}
+
+/// One ResourceLogs with one ScopeLogs whose records are the given LogRecord messages.
+priv fn logs_payload(records: [Vec<u8>]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let g = w.begin_message(1)
+    // The scope group comes before the resource, which protobuf allows.
+    let s = w.begin_message(2)
+    for r in records { w.message(2, r) }
+    w.end_message(2, s)
+    let res = w.begin_message(1)
+    write_kv(mut w, 1, "service.name", .Str("svc"))
+    write_kv(mut w, 1, "zone", .Str("z1"))
+    w.end_message(1, res)
+    w.end_message(1, g)
+    w.finish()
+}
+
+priv fn good_log(ts: i64, body: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.fixed64(1, ts.to_u64())
+    any_str(mut w, 5, body)
+    w.finish()
+}
+
+/// Writes an AnyValue holding `{"list":[1,"two",null,true,0.5],"raw":"AQID"}` as message field `field`.
+priv fn write_nested(mut w: proto.Writer, field: proto.FieldNumber) {
+    let any = w.begin_message(field)
+    let kvs = w.begin_message(6)
+    let kv = w.begin_message(1)
+    w.string(1, "list")
+    let v = w.begin_message(2)
+    let arr = w.begin_message(5)
+    let e0 = w.begin_message(1)
+    w.present_int64(3, 1)
+    w.end_message(1, e0)
+    any_str(mut w, 1, "two")
+    let e2 = w.begin_message(1)
+    w.end_message(1, e2)
+    let e3 = w.begin_message(1)
+    w.present_bool(2, true)
+    w.end_message(1, e3)
+    let e4 = w.begin_message(1)
+    w.present_double(4, 0.5)
+    w.end_message(1, e4)
+    w.end_message(5, arr)
+    w.end_message(2, v)
+    w.end_message(1, kv)
+    let kb = w.begin_message(1)
+    w.string(1, "raw")
+    let vb = w.begin_message(2)
+    w.present_bytes(7, b"\x01\x02\x03")
+    w.end_message(2, vb)
+    w.end_message(1, kb)
+    w.end_message(6, kvs)
+    w.end_message(field, any)
+}
+
+priv const NESTED: str = "{\"list\":[1,\"two\",null,true,0.5],\"raw\":\"AQID\"}"
+
+priv fn nested_log() -> Vec<u8> {
+    let w = proto.Writer.new()
+    // Time is 0, so the observed time is used.
+    w.fixed64(11, NOW.to_u64())
+    write_nested(mut w, 5)
+    let kv = w.begin_message(6)
+    // The value comes before the key.
+    write_nested(mut w, 2)
+    w.string(1, "deep")
+    w.end_message(6, kv)
+    let kb = w.begin_message(6)
+    w.string(1, "blob")
+    let vb = w.begin_message(2)
+    w.present_bytes(7, b"\xff")
+    w.end_message(2, vb)
+    w.end_message(6, kb)
+    // No value: skipped.
+    let ke = w.begin_message(6)
+    w.string(1, "unset")
+    w.end_message(6, ke)
+    // Ids of a wrong length and of all zeros are empty.
+    w.present_bytes(9, b"short")
+    w.present_bytes(10, b"\0\0\0\0\0\0\0\0")
+    w.finish()
+}
+
+test "protobuf kvlist, array, bytes, observed time and bad ids" {
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_logs_proto(logs_payload([nested_log()]), wide(), mut rb)?
+    assert got.accepted == 1 && got.rejected == 0
+    check_rows(rb.finish(), [olly.core.Record {
+        ts: NOW, service: "svc", body: NESTED,
+        attrs: [attr("resource.zone", .Str("z1")), attr("deep", .Str(NESTED)), attr("blob", .Str("\"/w==\""))]
+    }])
+}
+
+test "json kvlist, array, bytes, enum names, null, and fields in any order" {
+    let value = r#"{"kvlistValue":{"values":[{"value":{"arrayValue":{"values":[{"intValue":"1"},{"stringValue":"two"},{},{"boolValue":true},{"doubleValue":0.5}]}},"key":"list"},{"key":"raw","value":{"bytesValue":"AQID"}}]}}"#
+    let text = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"attributes":[{"value":$value,"key":"deep"},{"key":"blob","value":{"bytesValue":"_w"}},{"key":"unset","value":{}},{"key":"n","value":null}],"observedTimeUnixNano":$NOW,"timeUnixNano":"0","body":$value,"severityNumber":"SEVERITY_NUMBER_WARN2","severityText":null,"traceId":"0011","spanId":"0000000000000000","extra":[{}]}],"scope":{"name":"s"}}],"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}},{"key":"zone","value":{"stringValue":"z\u00311"}}]}}],"other":1}"#.replace("$$value", value).replace("$$NOW", "${NOW}")
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_logs_json(text, wide(), mut rb)?
+    assert got.reason == ""
+    assert got.accepted == 1
+    check_rows(rb.finish(), [olly.core.Record {
+        ts: NOW, num1: 14, service: "svc", body: NESTED,
+        attrs: [attr("resource.zone", .Str("z11")), attr("scope.name", .Str("s")), attr("deep", .Str(NESTED)), attr("blob", .Str("\"/w==\""))]
+    }])
+}
+
+test "json span enum names and status" {
+    let text = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"n","kind":"SPAN_KIND_SERVER","startTimeUnixNano":"$NOW","endTimeUnixNano":$LATER,"status":{"code":"STATUS_CODE_ERROR","message":"m"},"traceId":"0123456789ABCDEF0123456789abcdef"}]}]}]}"#.replace("$$NOW", "${NOW}").replace("$$LATER", "${NOW + 7}")
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_traces_json(text, wide(), mut rb)?
+    assert got.accepted == 1
+    let r = rb.finish().record(0)
+    assert r.num1 == 2 && r.num2 == 2 && r.dur == 7 && r.body == "m"
+    assert std.enc.hex_str(r.trace_id) == "0123456789abcdef0123456789abcdef"
+}
+
+test "invalid UTF-8 becomes U+FFFD" {
+    let w = proto.Writer.new()
+    w.fixed64(1, NOW.to_u64())
+    w.bytes(3, b"I\xffN")
+    let body = w.begin_message(5)
+    w.present_bytes(1, b"a\xc3(")
+    w.end_message(5, body)
+    let kv = w.begin_message(6)
+    w.bytes(1, b"k\xff")
+    let any = w.begin_message(2)
+    w.present_bytes(1, b"\xffv")
+    w.end_message(2, any)
+    w.end_message(6, kv)
+    let rb = olly.core.RowBuilder.new()
+    let _ = decode_logs_proto(logs_payload([w.finish()]), wide(), mut rb)?
+    let want = olly.core.Record {
+        ts: NOW, service: "svc", name: "I\u{fffd}N", body: "a\u{fffd}(",
+        attrs: [attr("resource.zone", .Str("z1")), attr("k\u{fffd}", .Str("\u{fffd}v"))]
+    }
+    check_rows(rb.finish(), [want])
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"msg\":\"a")
+    line.push_byte(255)
+    line.push_str("b\"}")
+    let rn = olly.core.RowBuilder.new()
+    let _ = decode_ndjson(line, wide(), mut rn)?
+    assert rn.finish().record(0).body == "a\u{fffd}b"
+}
+
+test "the first value of a duplicate key wins" {
+    let w = proto.Writer.new()
+    w.fixed64(1, NOW.to_u64())
+    write_kv(mut w, 6, "k", .Int(1))
+    write_kv(mut w, 6, "k", .Int(2))
+    write_kv(mut w, 6, "resource.zone", .Str("mine"))
+    let rb = olly.core.RowBuilder.new()
+    let _ = decode_logs_proto(logs_payload([w.finish()]), wide(), mut rb)?
+    check_rows(rb.finish(), [olly.core.Record { ts: NOW, service: "svc", attrs: [attr("resource.zone", .Str("z1")), attr("k", .Int(1))] }])
+}
+
+// ---- partial success ----
+
+test "protobuf partial success" {
+    let bad: Vec<u8> = b"\x09\x01\x02"
+    let d = logs_payload([good_log(NOW, "one"), bad, good_log(NOW - 2 * HOUR, "old"), good_log(NOW + HOUR, "two"), good_log(0, "none")])
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_logs_proto(d, wide(), mut rb)?
+    assert got.accepted == 2 && got.rejected == 3
+    assert got.reason.starts_with("malformed record")
+    let b = rb.finish()
+    assert b.len() == 2
+    assert b.record(0).body == "one" && b.record(1).body == "two"
+    assert b.min_ts == NOW && b.max_ts == NOW + HOUR
+}
+
+test "json partial success" {
+    let good = r#"{"timeUnixNano":"$NOW","body":{"stringValue":"one"}}"#.replace("$$NOW", "${NOW}")
+    let old = r#"{"timeUnixNano":"5","body":{"stringValue":"old"}}"#
+    let bad = r#"{"attributes":[{"key":"a","value":{"intValue":[{"x":1}]}}],"timeUnixNano":"$NOW"}"#.replace("$$NOW", "${NOW}")
+    let text = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[$good,$bad,$old,7,$good]}]}]}"#.replace("$$good", good).replace("$$bad", bad).replace("$$old", old)
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_logs_json(text, wide(), mut rb)?
+    assert got.accepted == 2 && got.rejected == 3
+    assert rb.finish().record(1).body == "one"
+}
+
+test "ndjson partial success" {
+    let text = "{\"ts\":$NOW,\"msg\":\"one\"}\n\n[1]\nnot json\n{\"ts\":5}\n{\"a\":1} x\r\n{\"time\":\"soon\"}\n{\"msg\":\"two\"}"
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_ndjson(text, wide(), mut rb)?
+    assert got.accepted == 2 && got.rejected == 5
+    let b = rb.finish()
+    assert b.record(0).body == "one" && b.record(1).body == "two" && b.ts(1) == NOW
+}
+
+test "a bad payload leaves the builder as it was" {
+    let rb = olly.core.RowBuilder.new()
+    let _ = decode_logs_proto(logs_payload([good_log(NOW, "kept")]), wide(), mut rb)?
+    let d = logs_payload([good_log(NOW + 5, "gone")])
+    d.push(255)
+    let failed = false
+    try { let _ = decode_logs_proto(d, wide(), mut rb)? } catch { BadPayload { .. } => failed = true }
+    assert failed
+    let j = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"$NOW"}]}]}]"#.replace("$$NOW", "${NOW}")
+    failed = false
+    try { let _ = decode_logs_json(j, wide(), mut rb)? } catch { BadPayload { .. } => failed = true }
+    assert failed
+    let b = rb.finish()
+    assert b.len() == 1 && b.max_ts == NOW && b.record(0).body == "kept"
+}
+
+// ---- ndjson rules ----
+
+priv fn line_record(text: str) -> olly.core.Record fails { BadPayload } {
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_ndjson(text, any_time(), mut rb)?
+    assert got.reason == ""
+    assert got.accepted == 1
+    rb.finish().record(0)
+}
+
+test "ndjson time units" {
+    assert line_record("{\"ts\":1767139200}")?.ts == NOW
+    assert line_record("{\"timestamp\":1767139200000}")?.ts == NOW
+    assert line_record("{\"time\":1767139200000000}")?.ts == NOW
+    assert line_record("{\"@timestamp\":1767139200000000000}")?.ts == NOW
+    assert line_record("{\"ts\":\"2025-12-31T00:00:00Z\"}")?.ts == NOW
+    assert line_record("{\"ts\":1767139200.5}")?.ts == NOW + 500_000_000
+    assert line_record("{\"ts\":null}")?.ts == 0
+}
+
+test "ndjson keys and flattening" {
+    let r = line_record("{\"level\":\"Warning\",\"message\":\"hi\",\"service\":{\"name\":\"api\",\"v\":2},\"a\":{\"b\":{\"c\":1.0},\"n\":null,\"e\":{}},\"tags\":[1, \"x\"],\"ok\":true,\"big\":18446744073709551615,\"trace_id\":\"0123456789abcdef0123456789abcdef\",\"span_id\":\"zz\"}")?
+    let want = olly.core.Record {
+        ts: 0, num1: 13, name: "Warning", body: "hi", service: "api", trace_id: r.trace_id.clone(),
+        attrs: [attr("service.v", .Int(2)), attr("a.b.c", .Float(1.0)), attr("tags", .Str("[1, \"x\"]")), attr("ok", .Bool(true)), attr("big", .Float(18446744073709551616.0))]
+    }
+    assert canon(r) == canon(want)
+    assert r.trace_id.len() == 16
+}
+
+// ---- random records ----
+
+priv fn pick_key(mut t: std.Tape, prefix: str) -> str {
+    // Few names, so that consecutive records often share groups. Some are NDJSON slot names.
+    let names: [str; 8] = ["name", "version", "host", "a.b", "level", "", "é🦀", "service"]
+    let name: view str = names[t.pick(8)]
+    "$prefix$name"
+}
+
+priv fn pick_value(mut t: std.Tape) -> olly.core.Value {
+    match t.pick(6) {
+        0 => olly.core.Value.Str(t.utf8(30))
+        1 => olly.core.Value.Str("")
+        2 => olly.core.Value.Int(t.pick_any().to_i64())
+        3 => olly.core.Value.Int(t.pick(3).to_i64())
+        4 => {
+            let x = std.f64.from_bits(t.pick_any())
+            olly.core.Value.Float(if std.f64.is_finite(x) { x } else { 1.0 })
+        },
+        _ => olly.core.Value.Bool(t.bool()),
+    }
+}
+
+priv fn pick_id(mut t: std.Tape, n: u64) -> Vec<u8> {
+    if t.pick(3) == 0 { return [] }
+    let id: Vec<u8> = Vec.filled(n, 7)
+    id[0] = t.pick(256).to_u8()
+    id
+}
+
+priv fn add_attr(mut attrs: Vec<olly.core.Attr>, move key: str, move val: olly.core.Value) {
+    for a in attrs {
+        if a.key == key { return }
+    }
+    attrs.push(olly.core.Attr { key, val })
+}
+
+priv fn pick_records(mut t: std.Tape, spans: bool) -> Vec<olly.core.Record> {
+    let rs: Vec<olly.core.Record> = []
+    let prefixes: [str; 3] = ["resource.", "scope.", ""]
+    for _ in 0..t.pick(6) {
+        let attrs: Vec<olly.core.Attr> = []
+        for _ in 0..t.pick(7) {
+            let prefix: view str = prefixes[t.pick(3)]
+            let key = pick_key(mut t, prefix)
+            add_attr(mut attrs, move key, pick_value(mut t))
+        }
+        let ts = if t.bool() { NOW } else { t.int_span(1, std.i64.MAX - 1000) }
+        rs.push(olly.core.Record {
+            ts
+            dur: if spans { t.pick(1000).to_i64() } else { 0 }
+            num1: t.pick(25).to_u8()
+            num2: if spans { t.pick(3).to_u8() } else { 0 }
+            trace_id: pick_id(mut t, 16)
+            span_id: pick_id(mut t, 8)
+            parent_id: if spans { pick_id(mut t, 8) } else { [] }
+            service: if t.bool() { "svc" } else { t.utf8(10) }
+            name: t.utf8(12)
+            body: t.utf8(60)
+            attrs
+        })
+    }
+    rs
+}
+
+test "random logs round trip" (seed: u64, mut t: std.Tape) {
+    let rs = pick_records(mut t, false)
+    check_round_trip(Format.LogsProto, rs)?
+    check_round_trip(Format.LogsJson, rs)?
+    check_round_trip(Format.Ndjson, rs)?
+}
+
+test "random spans round trip" (seed: u64, mut t: std.Tape) {
+    let rs = pick_records(mut t, true)
+    check_round_trip(Format.TracesProto, rs)?
+    check_round_trip(Format.TracesJson, rs)?
+}

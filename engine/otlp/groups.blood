@@ -1,0 +1,97 @@
+namespace olly.otlp
+
+// Helpers that split decoded records back into OTLP resource and scope groups.
+
+/// Where an attribute key belongs in an OTLP message.
+@derive(Copy, Eq)
+priv enum Part {
+    Resource
+    Scope
+    Own
+}
+
+priv const RESOURCE_PREFIX: str = "resource."
+priv const SCOPE_PREFIX: str = "scope."
+
+priv fn part_of(key: str) -> Part {
+    if key.starts_with(RESOURCE_PREFIX) { return Part.Resource }
+    if key.starts_with(SCOPE_PREFIX) { return Part.Scope }
+    Part.Own
+}
+
+/// The key as OTLP writes it, without the prefix of its part.
+priv fn bare_key(key: str, part: Part) -> view str from { key } {
+    match part {
+        .Resource => key[RESOURCE_PREFIX.len()..key.len()]
+        .Scope => key[SCOPE_PREFIX.len()..key.len()]
+        .Own => key[0..key.len()]
+    }
+}
+
+/// True for the attributes that OTLP writes as the scope's own name and version fields.
+/// Empty ones stay attributes, because an empty field means "not set".
+priv fn is_scope_field(a: olly.core.Attr) -> bool {
+    if a.key != "scope.name" && a.key != "scope.version" { return false }
+    if a.val is .Str(s) { return s.len() > 0 }
+    false
+}
+
+priv fn same_value(a: olly.core.Value, b: olly.core.Value) -> bool {
+    match a {
+        .Str(x) => {
+            if b is .Str(y) { return x == y }
+            false
+        },
+        .Int(x) => {
+            if b is .Int(y) { return x == y }
+            false
+        },
+        .Float(x) => {
+            if b is .Float(y) { return x.to_bits() == y.to_bits() }
+            false
+        },
+        .Bool(x) => {
+            if b is .Bool(y) { return x == y }
+            false
+        },
+    }
+}
+
+/// Index of the next attribute of `part` at or after `i`, or the length.
+priv fn next_of(attrs: [olly.core.Attr], part: Part, i: u64) -> u64 {
+    let at = i
+    while at < attrs.len() && part_of(attrs[at].key) != part { at += 1 }
+    at
+}
+
+/// True when two records have the same attributes of `part`, in the same order.
+priv fn same_part(a: olly.core.Record, b: olly.core.Record, part: Part) -> bool {
+    let i = next_of(a.attrs, part, 0)
+    let j = next_of(b.attrs, part, 0)
+    while i < a.attrs.len() && j < b.attrs.len() {
+        if a.attrs[i].key != b.attrs[j].key || !same_value(a.attrs[i].val, b.attrs[j].val) { return false }
+        i = next_of(a.attrs, part, i + 1)
+        j = next_of(b.attrs, part, j + 1)
+    }
+    i == a.attrs.len() && j == b.attrs.len()
+}
+
+/// End of the run of records from `at` that share a resource.
+priv fn resource_end(records: [olly.core.Record], at: u64) -> u64 {
+    let end = at + 1
+    while end < records.len() && records[end].service == records[at].service
+        && same_part(records[at], records[end], Part.Resource) { end += 1 }
+    end
+}
+
+/// End of the run of records from `at` that share a scope. The run does not pass `limit`.
+priv fn scope_end(records: [olly.core.Record], at: u64, limit: u64) -> u64 {
+    let end = at + 1
+    while end < limit && same_part(records[at], records[end], Part.Scope) { end += 1 }
+    end
+}
+
+/// End time of a span record in unix nanoseconds.
+priv fn end_time(r: olly.core.Record) -> u64 {
+    std.num.max(std.i64.saturating_add(r.ts, r.dur), 0).to_u64()
+}

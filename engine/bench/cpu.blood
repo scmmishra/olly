@@ -1,0 +1,34 @@
+namespace olly.bench
+
+/// CPU seconds, user plus system, that this process has used, from `ps`. `.None` when that fails.
+/// The resolution is 10 ms.
+priv fn cpu_seconds() -> Option<f64> needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    cmd.args = ["-o", "cputime=", "-p", "${std.sys.Process.pid()}"]
+    let out = std.sys.Process.run(cmd) catch { _ => return .None }
+    parse_cpu_time(out.stdout.trim())
+}
+
+/// Reads `[[dd-]hh:]mm:ss[.cc]`.
+priv fn parse_cpu_time(text: str) -> Option<f64> {
+    let days: f64 = 0.0
+    let clock = text.clone()
+    let parts = text.split("-")
+    if parts.len() == 2 {
+        days = std.num.parse_f64(parts[0]) catch { _ => return .None }
+        clock = parts[1].clone()
+    }
+    let secs: f64 = 0.0
+    for part in clock.split(":") {
+        let v = std.num.parse_f64(part) catch { _ => return .None }
+        secs = secs * 60.0 + v
+    }
+    .Some(days * 86_400.0 + secs)
+}
+
+/// CPU seconds used since `before`, when both readings worked.
+priv fn cpu_since(before: Option<f64>) -> Option<f64> needs { std.sys.Process } {
+    let .Some(a) = before else { return .None }
+    let .Some(b) = cpu_seconds() else { return .None }
+    .Some(b - a)
+}

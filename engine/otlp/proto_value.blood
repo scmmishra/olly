@@ -1,0 +1,156 @@
+namespace olly.otlp
+
+// A `proto.Field` holds absolute offsets, so any reader of the same payload can read it. The functions
+// here take one reader `r` for that. MAX_NESTING limits the recursion, not the depth `r` counts.
+
+/// A KeyValue message. `val` is the set field of its AnyValue.
+priv struct Kv {
+    key: [u8]
+    val: Option<proto.Field>
+}
+
+priv fn read_kv(r0: proto.Reader, d: [u8]) -> Kv from { d } fails { proto.Error } {
+    let r = r0
+    let kv = Kv { key: d[0..0], val: .None }
+    while r.next(d)? is .Some(f) {
+        if f.number() == 1 { kv.key = r.bytes_view(d, f)? }
+        if f.number() == 2 { kv.val = any_field(r.child(d, f)?, d)? }
+    }
+    kv
+}
+
+/// The field that is set in an AnyValue. The last one on the wire wins, as for any oneof.
+priv fn any_field(r0: proto.Reader, d: [u8]) -> Option<proto.Field> fails { proto.Error } {
+    let r = r0
+    let got: Option<proto.Field> = .None
+    while r.next(d)? is .Some(f) {
+        if f.number() <= 7 { got = .Some(f) }
+    }
+    got
+}
+
+/// Encodes one attribute into the current group or record. An attribute with no value is skipped.
+priv fn proto_attr(
+    r: proto.Reader, kv: Kv, d: [u8], prefix: str, to_group: bool, mut b: Batch, mut rb: olly.core.RowBuilder,
+) fails { proto.Error, Reject } {
+    let .Some(v) = kv.val else { return }
+    let id: u16 = 0
+    if prefix.is_empty() && kv.key.is_valid_utf8() {
+        id = intern(mut rb, kv.key)?
+    } else {
+        set_key(mut b, prefix, kv.key)
+        id = intern(mut rb, b.key)?
+    }
+    if to_group {
+        proto_put(r, v, d, id, mut b.group, mut b.text)?
+    } else {
+        proto_put(r, v, d, id, mut b.rec, mut b.text)?
+    }
+}
+
+priv fn proto_put(
+    r: proto.Reader, v: proto.Field, d: [u8], id: u16, mut out: AttrBuf, mut text: std.bytes.Bytes,
+) fails { proto.Error, Reject } {
+    match v.number() {
+        1 => put_str(mut out, id, repaired(r.bytes_view(d, v)?, mut text)),
+        2 => put_bool(mut out, id, r.bool(d, v)?),
+        3 => put_int(mut out, id, r.int64(d, v)?),
+        4 => put_f64(mut out, id, r.double(d, v)?),
+        _ => {
+            text.clear()
+            proto_any_json(r, v, d, 1, mut text)?
+            put_str(mut out, id, text)
+        },
+    }
+}
+
+/// Appends the JSON text of a value. Bytes become a base64 string, an empty value `null`.
+priv fn proto_any_json(r: proto.Reader, v: proto.Field, d: [u8], depth: u64, mut out: std.bytes.Bytes) fails { proto.Error, Reject } {
+    if depth > MAX_NESTING { fail too_deep() }
+    match v.number() {
+        1 => push_json_text(mut out, r.bytes_view(d, v)?),
+        2 => out.push_str(if r.bool(d, v)? { "true" } else { "false" }),
+        3 => out.push_i64(r.int64(d, v)?),
+        4 => push_json_f64(mut out, r.double(d, v)?),
+        5 => proto_array_json(r.child(d, v)?, d, depth, mut out)?,
+        6 => proto_kvlist_json(r.child(d, v)?, d, depth, mut out)?,
+        _ => push_json_base64(mut out, r.bytes_view(d, v)?),
+    }
+}
+
+priv fn proto_array_json(r0: proto.Reader, d: [u8], depth: u64, mut out: std.bytes.Bytes) fails { proto.Error, Reject } {
+    let r = r0
+    let first = true
+    out.push_byte('[')
+    while r.next(d)? is .Some(f) {
+        if f.number() != 1 { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        if any_field(r.child(d, f)?, d)? is .Some(v) {
+            proto_any_json(r, v, d, depth + 1, mut out)?
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn proto_kvlist_json(r0: proto.Reader, d: [u8], depth: u64, mut out: std.bytes.Bytes) fails { proto.Error, Reject } {
+    let r = r0
+    let first = true
+    out.push_byte('{')
+    while r.next(d)? is .Some(f) {
+        if f.number() != 1 { continue }
+        let kv = read_kv(r.child(d, f)?, d)?
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_text(mut out, kv.key)
+        out.push_byte(':')
+        if kv.val is .Some(v) {
+            proto_any_json(r, v, d, depth + 1, mut out)?
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn too_deep() -> Reject { Reject { msg: "value is nested deeper than 32 levels" } }
+
+priv fn put_str(mut a: AttrBuf, id: u16, v: [u8]) {
+    olly.core.put_attr_str(mut a.data, id, v)
+    a.n += 1
+}
+
+priv fn put_int(mut a: AttrBuf, id: u16, v: i64) {
+    olly.core.put_attr_int(mut a.data, id, v)
+    a.n += 1
+}
+
+priv fn put_f64(mut a: AttrBuf, id: u16, v: f64) {
+    olly.core.put_attr_f64(mut a.data, id, v)
+    a.n += 1
+}
+
+priv fn put_bool(mut a: AttrBuf, id: u16, v: bool) {
+    olly.core.put_attr_bool(mut a.data, id, v)
+    a.n += 1
+}
+
+/// Appends `s` as a JSON string, with invalid UTF-8 replaced.
+priv fn push_json_text(mut out: std.bytes.Bytes, s: [u8]) {
+    if s.is_valid_utf8() {
+        std.json.push_str_bytes(mut out, s)
+    } else {
+        std.json.push_str(mut out, std.text.from_utf8_lossy(s))
+    }
+}
+
+priv fn push_json_base64(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let at = out.len()
+    let n = std.enc.base64_encoded_len(s.len(), std.enc.Base64.Standard)
+    out.resize(at + n, 0)
+    if n > 0 { let _ = std.enc.base64_encode_into(s, std.enc.Base64.Standard, mut out.slice_mut(at, at + n)) }
+    out.push_byte('"')
+}

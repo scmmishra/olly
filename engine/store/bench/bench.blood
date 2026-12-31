@@ -1,0 +1,76 @@
+namespace olly.store.bench
+
+// Measures durable ingest on the real filesystem, in a temporary directory. Build and run:
+//   blood build olly.store.bench.main -o /tmp/storebench && /tmp/storebench
+
+priv const CALLERS: u64 = 8
+priv const BATCH_ROWS: u64 = 1000
+
+/// Stable syncs are slow, so that run stores fewer rows.
+priv const BATCHES_STABLE: u64 = 100
+priv const BATCHES_ORDERED: u64 = 250
+
+priv fn batch(id0: u64) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    let host = rb.key("resource.host.name")
+    let method = rb.key("http.method")
+    let status = rb.key("http.status_code")
+    let user = rb.key("user.id")
+    let trace = std.bytes.Bytes.new()
+    for i in 0..BATCH_ROWS {
+        let id = id0 + i
+        let h = std.hash.mix64(id)
+        trace.clear()
+        trace.push_u64_le(h)
+        trace.push_u64_le(std.hash.mix64(h))
+        let ts = 1_700_000_000_000_000_000 + id.to_i64() * 1000
+        let body = "GET /api/v1/orders/${h % 100_000} completed in ${h % 250}ms for customer ${h % 5000}"
+        rb.begin(ts, 0, 9, 0, trace, trace.view_range(0, 8), [], "service-${h % 20}", "INFO", body)
+        rb.attr_str(host, "host-${h % 50}")
+        rb.attr_str(method, "GET")
+        rb.attr_int(status, 200)
+        rb.attr_str(user, "user-${h % 100_000}")
+        rb.end()
+    }
+    rb.finish()
+}
+
+priv fn run(dir: str, stable: bool, batches: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Rows are built first, so only the store and one copy per batch are measured.
+    let work: Vec<Vec<olly.core.RowBuf>> = []
+    for c in 0..CALLERS {
+        let v: Vec<olly.core.RowBuf> = []
+        for i in 0..batches { v.push(batch((c * batches + i) * BATCH_ROWS)) }
+        work.push(move v)
+    }
+    provide { olly.store.Store.Live(olly.engine.Config { data_dir: dir.clone(), stable_sync: stable }) } {
+        let t0 = std.sys.Clock.now()
+        let ok = std.tasks.par_map(work) { mine =>
+            let n: u64 = 0
+            for b in mine {
+                if (try olly.store.Store.ingest(olly.core.Signal.Logs, b.clone())) is .Ok(a) { n += a.rows }
+            }
+            n
+        }
+        let secs = (std.sys.Clock.now() - t0).to_f64() / 1e9
+        let rows: u64 = 0
+        for n in ok { rows += n }
+        let st = olly.store.Store.stats()
+        let t1 = std.sys.Clock.now()
+        olly.store.Store.flush() ?? std.sys.Stdio.eprintln("flush failed")
+        let flush = (std.sys.Clock.now() - t1).to_f64() / 1e9
+        let mb = st.ingest_bytes.to_f64() / 1e6
+        std.sys.Stdio.eprintln("stable=$stable rows=$rows secs=$secs rows/s=${(rows.to_f64() / secs).to_u64()} MB/s=${(mb / secs).to_u64()} syncs/s=${(st.wal_syncs.to_f64() / secs).to_u64()} batches/sync=${st.ingest_batches.to_f64() / st.wal_syncs.to_f64()}")
+        std.sys.Stdio.eprintln("  final flush secs=$flush segment MB=${olly.store.Store.stats().segment_bytes.to_f64() / 1e6} row MB=$mb")
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for stable in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("olly-store-bench")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            run(tmp.path(), stable, if stable { BATCHES_STABLE } else { BATCHES_ORDERED })?
+        }
+    }
+}

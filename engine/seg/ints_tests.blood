@@ -1,0 +1,21 @@
+namespace olly.seg
+
+priv fn roundtrip(xs: Vec<u64>) -> bool fails { SegError } {
+    let b: Vec<u8> = []
+    put_ints(mut b, xs)
+    let at: u64 = 0
+    let ys: Vec<u64> = [9, 9, 9]
+    get_ints(b, mut at, xs.len(), mut ys, 0u64) { x => x }?
+    ys == xs && at == b.len()
+}
+
+test "int arrays round-trip at every width" {
+    assert roundtrip([])?
+    assert roundtrip([7, 7, 7])?
+    assert roundtrip([7, 8, 262])?
+    assert roundtrip([1000, 65000, 3])?
+    assert roundtrip([5_000_000_000, 5_000_000_001, 5_100_000_000])?
+    assert roundtrip([0, std.u64.MAX, 12])?
+    assert roundtrip([bias(-5), bias(5), bias(std.i64.MIN), bias(std.i64.MAX)])?
+    assert unbias(bias(-5)) == -5
+}

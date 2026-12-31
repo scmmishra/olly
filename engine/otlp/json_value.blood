@@ -1,0 +1,309 @@
+namespace olly.otlp
+
+/// An unsigned 64-bit integer, as a number or a decimal string.
+priv fn json_u64(mut p: std.json.Pull) -> u64 fails { std.json.Bad, Reject } {
+    if take_null(mut p)? { return 0 }
+    if !(p.peek_kind()? is .Str) { return p.read_u64()? }
+    let s = p.read_str_raw()?
+    // 19 digits always fit a u64. Every longer value is past the i64 timestamp range anyway.
+    if s.len() == 0 || s.len() > 19 { fail Reject { msg: "malformed integer string" } }
+    let x: u64 = 0
+    for c in s {
+        if c < '0' || c > '9' { fail Reject { msg: "malformed integer string" } }
+        x = x * 10 + (c - '0').to_u64()
+    }
+    x
+}
+
+/// A signed 64-bit integer, as a number or a decimal string.
+priv fn json_i64(mut p: std.json.Pull) -> i64 fails { std.json.Bad, Reject } {
+    if !(p.peek_kind()? is .Str) { return p.read_i64()? }
+    std.num.parse_i64_bytes(p.read_str_raw()?) catch { _ => fail Reject { msg: "malformed integer string" } }
+}
+
+/// A double, as a number or as one of the strings protobuf JSON allows.
+priv fn json_f64(mut p: std.json.Pull) -> f64 fails { std.json.Bad, Reject } {
+    if !(p.peek_kind()? is .Str) { return p.read_f64()? }
+    let s = p.read_str_raw()?
+    if s.eq("NaN") { return std.f64.NAN }
+    if s.eq("Infinity") { return std.f64.INFINITY }
+    if s.eq("-Infinity") { return std.f64.NEG_INFINITY }
+    std.num.parse_f64_bytes(s) catch { _ => fail Reject { msg: "malformed number string" } }
+}
+
+/// An enum value, as a number or a name.
+priv fn json_enum(mut p: std.json.Pull, by_name: ([u8]) -> Option<u8>) -> u8 fails { std.json.Bad, Reject } {
+    if take_null(mut p)? { return 0 }
+    if !(p.peek_kind()? is .Str) { return small_enum(p.read_i64()?) }
+    let .Some(n) = by_name(p.read_str_raw()?) else { fail Reject { msg: "unknown enum name" } }
+    n
+}
+
+/// `SEVERITY_NUMBER_INFO` is 9, `SEVERITY_NUMBER_INFO2` is 10, up to `..FATAL4` = 24.
+priv fn severity_by_name(s: [u8]) -> Option<u8> {
+    let prefix: view str = "SEVERITY_NUMBER_"
+    if s.len() <= prefix.len() || !s[0..prefix.len()].eq(prefix) { return .None }
+    let name = s[prefix.len()..s.len()]
+    if name.eq("UNSPECIFIED") { return .Some(0) }
+    let step: u8 = 0
+    let last = name[name.len() - 1]
+    if last >= '2' && last <= '4' {
+        step = last - '1'
+        name = name[0..name.len() - 1]
+    }
+    if name.eq("TRACE") { return .Some(1 + step) }
+    if name.eq("DEBUG") { return .Some(5 + step) }
+    if name.eq("INFO") { return .Some(9 + step) }
+    if name.eq("WARN") { return .Some(13 + step) }
+    if name.eq("ERROR") { return .Some(17 + step) }
+    if name.eq("FATAL") { return .Some(21 + step) }
+    .None
+}
+
+priv fn kind_by_name(s: [u8]) -> Option<u8> {
+    if s.eq("SPAN_KIND_UNSPECIFIED") { return .Some(0) }
+    if s.eq("SPAN_KIND_INTERNAL") { return .Some(1) }
+    if s.eq("SPAN_KIND_SERVER") { return .Some(2) }
+    if s.eq("SPAN_KIND_CLIENT") { return .Some(3) }
+    if s.eq("SPAN_KIND_PRODUCER") { return .Some(4) }
+    if s.eq("SPAN_KIND_CONSUMER") { return .Some(5) }
+    .None
+}
+
+priv fn status_by_name(s: [u8]) -> Option<u8> {
+    if s.eq("STATUS_CODE_UNSET") { return .Some(0) }
+    if s.eq("STATUS_CODE_OK") { return .Some(1) }
+    if s.eq("STATUS_CODE_ERROR") { return .Some(2) }
+    .None
+}
+
+/// Which AnyValue field a JSON key names. The variants match the protobuf oneof.
+@derive(Copy, Eq)
+priv enum AnyKind {
+    Str
+    Bool
+    Int
+    Double
+    Array
+    Kvlist
+    Bytes
+}
+
+priv fn any_kind(k: [u8]) -> Option<AnyKind> {
+    if std.json.key_eq(k, "stringValue") { return .Some(AnyKind.Str) }
+    if std.json.key_eq(k, "intValue") { return .Some(AnyKind.Int) }
+    if std.json.key_eq(k, "boolValue") { return .Some(AnyKind.Bool) }
+    if std.json.key_eq(k, "doubleValue") { return .Some(AnyKind.Double) }
+    if std.json.key_eq(k, "arrayValue") { return .Some(AnyKind.Array) }
+    if std.json.key_eq(k, "kvlistValue") { return .Some(AnyKind.Kvlist) }
+    if std.json.key_eq(k, "bytesValue") { return .Some(AnyKind.Bytes) }
+    .None
+}
+
+/// Moves to the set field of the AnyValue object that `p` has entered. Skips unknown and null fields.
+/// Answers `.None` when the object has ended.
+priv fn next_any(mut p: std.json.Pull) -> Option<AnyKind> fails { std.json.Bad } {
+    while p.next_field_key()? is .Some(k) {
+        if any_kind(k) is .Some(kind) {
+            if !take_null(mut p)? { return .Some(kind) }
+        } else {
+            p.skip_value()?
+        }
+    }
+    .None
+}
+
+/// Reads a log body into `out`: the text of a string, the JSON text of anything else.
+priv fn json_body(
+    mut p: std.json.Pull, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad, Reject } {
+    out.clear()
+    if take_null(mut p)? { return }
+    p.enter_object()?
+    while next_any(mut p)? is .Some(kind) {
+        out.clear()
+        if kind == AnyKind.Str {
+            out.push_bytes(p.read_str_bytes(mut scratch)?)
+        } else {
+            json_kind_json(mut p, kind, 1, mut out, mut scratch)?
+        }
+    }
+}
+
+/// An array of KeyValue objects.
+priv fn json_attrs(
+    mut p: std.json.Pull, prefix: str, to_group: bool, mut b: Batch, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    if take_null(mut p)? { return }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { json_attr(mut p, prefix, to_group, mut b, mut rb)? }
+}
+
+/// One KeyValue. The key is read first, because the fields may come in either order.
+priv fn json_attr(
+    mut p: std.json.Pull, prefix: str, to_group: bool, mut b: Batch, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    set_key(mut b, prefix, "")
+    let has_key = false
+    let has_value = false
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if !has_key && std.json.key_eq(k, "key") {
+            has_key = true
+            if !take_null(mut p)? { b.key.push_bytes(p.read_str_bytes(mut b.text)?) }
+        } else if !has_value && std.json.key_eq(k, "value") {
+            has_value = true
+            if !has_key {
+                has_key = true
+                let ahead = p
+                ahead.skip_value()?
+                if seek_later(mut ahead, "key")? { b.key.push_bytes(ahead.read_str_bytes(mut b.text)?) }
+            }
+            json_attr_value(mut p, prefix, to_group, mut b, mut rb)?
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+/// Reads the AnyValue of the attribute whose full key is in `b.key`. A value with nothing set is skipped.
+priv fn json_attr_value(
+    mut p: std.json.Pull, prefix: str, to_group: bool, mut b: Batch, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    if take_null(mut p)? { return }
+    p.enter_object()?
+    let .Some(kind) = next_any(mut p)? else { return }
+    let key: [u8] = b.key
+    if kind == AnyKind.Str && !b.has_service && prefix.eq("resource.") && key.eq("resource.service.name") {
+        b.service.push_bytes(p.read_str_bytes(mut b.text)?)
+        b.has_service = true
+    } else {
+        let id = intern(mut rb, b.key)?
+        if to_group {
+            json_put(mut p, kind, id, mut b.group, mut b.text)?
+        } else {
+            json_put(mut p, kind, id, mut b.rec, mut b.text)?
+        }
+    }
+    if next_any(mut p)? is .Some(_) { fail Reject { msg: "attribute value has more than one field set" } }
+}
+
+priv fn json_put(
+    mut p: std.json.Pull, kind: AnyKind, id: u16, mut out: AttrBuf, mut text: std.bytes.Bytes,
+) fails { std.json.Bad, Reject } {
+    match kind {
+        .Str => put_str(mut out, id, p.read_str_bytes(mut text)?),
+        .Bool => put_bool(mut out, id, p.read_bool()?),
+        .Int => put_int(mut out, id, json_i64(mut p)?),
+        .Double => put_f64(mut out, id, json_f64(mut p)?),
+        _ => {
+            let json = std.bytes.Bytes.new()
+            json_kind_json(mut p, kind, 1, mut json, mut text)?
+            put_str(mut out, id, json)
+        },
+    }
+}
+
+/// Appends the JSON text of the value that `p` stands at. Same output as `proto_any_json`.
+priv fn json_kind_json(
+    mut p: std.json.Pull, kind: AnyKind, depth: u64, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad, Reject } {
+    if depth > MAX_NESTING { fail too_deep() }
+    match kind {
+        .Str => std.json.push_str_bytes(mut out, p.read_str_bytes(mut scratch)?),
+        .Bool => out.push_str(if p.read_bool()? { "true" } else { "false" }),
+        .Int => out.push_i64(json_i64(mut p)?),
+        .Double => push_json_f64(mut out, json_f64(mut p)?),
+        .Array => json_list_json(mut p, false, depth, mut out, mut scratch)?,
+        .Kvlist => json_list_json(mut p, true, depth, mut out, mut scratch)?,
+        .Bytes => push_base64_text(mut out, p.read_str_bytes(mut scratch)?)?,
+    }
+}
+
+/// Appends an ArrayValue as a JSON array, or a KeyValueList as a JSON object.
+priv fn json_list_json(
+    mut p: std.json.Pull, pairs: bool, depth: u64, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad, Reject } {
+    let first = true
+    out.push_byte(if pairs { '{' } else { '[' })
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if !std.json.key_eq(k, "values") {
+            p.skip_value()?
+            continue
+        }
+        if take_null(mut p)? { continue }
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            if !first { out.push_byte(',') }
+            first = false
+            if pairs {
+                json_pair_json(mut p, depth + 1, mut out, mut scratch)?
+            } else {
+                json_any_json(mut p, depth + 1, mut out, mut scratch)?
+            }
+        }
+    }
+    out.push_byte(if pairs { '}' } else { ']' })
+}
+
+priv fn json_any_json(
+    mut p: std.json.Pull, depth: u64, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad, Reject } {
+    if take_null(mut p)? {
+        out.push_str("null")
+        return
+    }
+    p.enter_object()?
+    if next_any(mut p)? is .Some(kind) {
+        json_kind_json(mut p, kind, depth, mut out, mut scratch)?
+    } else {
+        out.push_str("null")
+        return
+    }
+    if next_any(mut p)? is .Some(_) { fail Reject { msg: "attribute value has more than one field set" } }
+}
+
+/// Appends one KeyValue as `"key":value`. The fields may come in either order, so the key is
+/// read first.
+priv fn json_pair_json(
+    mut p: std.json.Pull, depth: u64, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad, Reject } {
+    let ahead = p
+    if seek_field(mut ahead, "key")? {
+        std.json.push_str_bytes(mut out, ahead.read_str_bytes(mut scratch)?)
+    } else {
+        out.push_str("\"\"")
+    }
+    out.push_byte(':')
+    let has_value = false
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if !has_value && std.json.key_eq(k, "value") {
+            has_value = true
+            json_any_json(mut p, depth, mut out, mut scratch)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !has_value { out.push_str("null") }
+}
+
+/// Appends base64 text as a JSON string in the standard alphabet with padding.
+/// Protobuf JSON also allows the URL alphabet and missing padding.
+priv fn push_base64_text(mut out: std.bytes.Bytes, s: [u8]) fails { Reject } {
+    let n = s.len()
+    while n > 0 && s[n - 1] == '=' { n -= 1 }
+    if n % 4 == 1 || s.len() - n > 2 { fail Reject { msg: "malformed base64" } }
+    out.push_byte('"')
+    for i in 0..n {
+        let c = s[i]
+        if c == '-' { c = '+' }
+        if c == '_' { c = '/' }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+        if !ok { fail Reject { msg: "malformed base64" } }
+        out.push_byte(c)
+    }
+    for _ in 0..(4 - n % 4) % 4 { out.push_byte('=') }
+    out.push_byte('"')
+}

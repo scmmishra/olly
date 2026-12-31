@@ -1,0 +1,365 @@
+namespace olly.bench
+
+// Fixed vocabulary of the generator. The services are those of the OpenTelemetry demo.
+
+priv struct Service {
+    name: str
+    ns: str
+    lang: str
+    scope: str
+    scope_version: str
+    /// Share of log lines, out of WEIGHT_SUM.
+    weight: u64
+    pods: u64
+}
+
+priv const WEIGHT_SUM: u64 = 10_000
+priv const SERVICE_COUNT: u64 = 20
+
+priv const SERVICES: [Service; 20] = [
+    Service { name: "frontend-proxy", ns: "edge", lang: "cpp", scope: "envoy.access_log", scope_version: "1.32.1", weight: 2400, pods: 40 },
+    Service { name: "frontend", ns: "shop", lang: "nodejs", scope: "@opentelemetry/instrumentation-http", scope_version: "0.57.2", weight: 1600, pods: 36 },
+    Service { name: "product-catalog", ns: "shop", lang: "go", scope: "otelslog", scope_version: "0.8.0", weight: 1100, pods: 28 },
+    Service { name: "cart", ns: "shop", lang: "dotnet", scope: "cart.cartstore.ValkeyCartStore", scope_version: "2.0.1", weight: 850, pods: 24 },
+    Service { name: "currency", ns: "shop", lang: "cpp", scope: "currency", scope_version: "1.18.0", weight: 680, pods: 20 },
+    Service { name: "recommendation", ns: "shop", lang: "python", scope: "main", scope_version: "0.50b0", weight: 560, pods: 20 },
+    Service { name: "ad", ns: "marketing", lang: "java", scope: "oteldemo.AdService", scope_version: "2.11.0", weight: 470, pods: 16 },
+    Service { name: "checkout", ns: "shop", lang: "go", scope: "checkout", scope_version: "0.59.0", weight: 410, pods: 16 },
+    Service { name: "load-generator", ns: "tools", lang: "python", scope: "locust.runners", scope_version: "0.50b0", weight: 350, pods: 12 },
+    Service { name: "valkey-cart", ns: "data", lang: "c", scope: "filelog.valkey", scope_version: "8.0.2", weight: 300, pods: 10 },
+    Service { name: "postgresql", ns: "data", lang: "c", scope: "filelog.postgresql", scope_version: "17.2", weight: 260, pods: 10 },
+    Service { name: "kafka", ns: "data", lang: "java", scope: "kafka.server.ReplicaManager", scope_version: "3.8.1", weight: 220, pods: 12 },
+    Service { name: "shipping", ns: "logistics", lang: "rust", scope: "shipping::shipping_service", scope_version: "0.27.1", weight: 190, pods: 12 },
+    Service { name: "quote", ns: "logistics", lang: "php", scope: "io.opentelemetry.contrib.php.slim", scope_version: "1.0.7", weight: 160, pods: 8 },
+    Service { name: "payment", ns: "finance", lang: "nodejs", scope: "@opentelemetry/instrumentation-pino", scope_version: "0.46.1", weight: 130, pods: 8 },
+    Service { name: "email", ns: "marketing", lang: "ruby", scope: "OpenTelemetry::Instrumentation::Sinatra", scope_version: "0.24.1", weight: 110, pods: 8 },
+    Service { name: "accounting", ns: "finance", lang: "dotnet", scope: "Accounting.Consumer", scope_version: "1.10.0", weight: 80, pods: 6 },
+    Service { name: "fraud-detection", ns: "finance", lang: "kotlin", scope: "frauddetection.main", scope_version: "2.11.0", weight: 60, pods: 6 },
+    Service { name: "image-provider", ns: "edge", lang: "cpp", scope: "ngx_http_log_module", scope_version: "1.27.0", weight: 40, pods: 6 },
+    Service { name: "flagd", ns: "platform", lang: "go", scope: "flagd.evaluator", scope_version: "0.11.4", weight: 30, pods: 4 },
+]
+
+/// Which attributes a log line or span carries.
+@derive(Copy, Eq)
+priv enum Shape {
+    Http
+    Rpc
+    Db
+    Cache
+    Msg
+    Fault
+    Text
+}
+
+priv const DEBUG: u8 = 5
+priv const INFO: u8 = 9
+priv const WARN: u8 = 13
+priv const ERROR: u8 = 17
+
+/// A log message template. `text` holds `%x` placeholders, see `push_var`.
+priv struct Template {
+    svc: u64
+    /// Share of the service's lines, relative to its other templates.
+    weight: u64
+    sev: u8
+    shape: Shape
+    text: str
+}
+
+// Sorted by `svc`. `Gen.new` relies on that.
+priv const TEMPLATES: [Template; 62] = [
+    Template { svc: 0, weight: 880, sev: INFO, shape: .Http, text: "[%T] \"%v %P HTTP/1.1\" %s - via_upstream - \"-\" %b %n %M %N \"%i\" \"%a\" \"%U\" \"frontend-proxy:8080\" \"%i:8080\" frontend" },
+    Template { svc: 0, weight: 70, sev: INFO, shape: .Http, text: "[%T] \"%v %P HTTP/2\" %s - \"-\" %b %b %M - \"%i\" \"%a\" \"%U\" \"shop.example.com\" \"-\" - -" },
+    Template { svc: 0, weight: 35, sev: WARN, shape: .Http, text: "[%T] \"%v %P HTTP/1.1\" %s UF,URX upstream_reset_before_response_started{connection_termination} - \"-\" 0 %b %M - \"%i\" \"%a\" \"%U\"" },
+    Template { svc: 0, weight: 15, sev: ERROR, shape: .Fault, text: "upstream connect error or disconnect/reset before headers. retried and the latest reset reason: remote connection failure, transport failure reason: delayed connect error: %n1%n request_id=%U" },
+    Template { svc: 1, weight: 420, sev: INFO, shape: .Http, text: "%v %P %s in %mms" },
+    Template { svc: 1, weight: 260, sev: INFO, shape: .Http, text: "{\"level\":\"info\",\"req\":{\"id\":\"%r\",\"method\":\"%v\",\"url\":\"%P\",\"remoteAddress\":\"%i\",\"remotePort\":%q},\"res\":{\"statusCode\":%s},\"responseTime\":%M,\"msg\":\"request completed\"}" },
+    Template { svc: 1, weight: 110, sev: INFO, shape: .Text, text: "session %U refreshed for user %u, currency=%k, items in cart: %n" },
+    Template { svc: 1, weight: 90, sev: INFO, shape: .Text, text: "Profile updated for %c (user %u) from %i" },
+    Template { svc: 1, weight: 45, sev: WARN, shape: .Http, text: "Slow render: %R took %mms (budget 200ms), request %r" },
+    Template { svc: 1, weight: 30, sev: ERROR, shape: .Fault, text: "Error: 13 INTERNAL: failed to fetch product %p\n    at Object.callErrorFromStatus (/app/node_modules/@grpc/grpc-js/build/src/call.js:31:19)\n    at Object.onReceiveStatus (/app/node_modules/@grpc/grpc-js/build/src/client.js:192:76)\n    at Object.onReceiveStatus (/app/node_modules/@grpc/grpc-js/build/src/client-interceptors.js:360:141)\n    at /app/.next/server/chunks/%N.js:1:%q {\n  code: 13,\n  requestId: '%r'\n}" },
+    Template { svc: 2, weight: 520, sev: INFO, shape: .Rpc, text: "Product Found - ID: %p, Name: %g" },
+    Template { svc: 2, weight: 260, sev: INFO, shape: .Rpc, text: "finished unary call with code OK grpc.method=%G grpc.service=oteldemo.ProductCatalogService grpc.time_ms=%m peer.address=%i:%q" },
+    Template { svc: 2, weight: 170, sev: DEBUG, shape: .Db, text: "query: SELECT p.id, p.name, p.description, p.picture, p.price_units FROM products p WHERE p.id = '%p' OR p.category = %n LIMIT %N; duration: %m ms" },
+    Template { svc: 2, weight: 30, sev: WARN, shape: .Rpc, text: "Product Catalog reload is slow: read %N products in %mms, retry %n of 5" },
+    Template { svc: 2, weight: 20, sev: ERROR, shape: .Fault, text: "Product Catalog Fail Feature Flag Enabled: rpc error: code = Internal desc = lookup of %p failed for request %r" },
+    Template { svc: 3, weight: 430, sev: INFO, shape: .Cache, text: "GetCartAsync called with userId=%U" },
+    Template { svc: 3, weight: 300, sev: INFO, shape: .Cache, text: "AddItemAsync called with userId=%U, productId=%p, quantity=%n" },
+    Template { svc: 3, weight: 200, sev: DEBUG, shape: .Cache, text: "cache lookup key=cart:%u:v%n bytes=%b elapsed=%mms" },
+    Template { svc: 3, weight: 45, sev: WARN, shape: .Cache, text: "Valkey connection multiplexer restored after %Mms, %n pending commands were retried on %i:6379" },
+    Template { svc: 3, weight: 25, sev: ERROR, shape: .Fault, text: "Wasn't able to connect to redis: StackExchange.Redis.RedisConnectionException: It was not possible to connect to the redis server(s). ConnectTimeout, command=HGET, timeout: 5000, inst: %n, qu: %N, mgr: 10 of 10 are available, clientName: %h, serverEndpoint: %i:6379, IOCP: (Busy=0,Free=1000), WORKER: (Busy=%N,Free=%q)" },
+    Template { svc: 4, weight: 700, sev: INFO, shape: .Rpc, text: "Convert conversion successful from %k to %k, amount=%d" },
+    Template { svc: 4, weight: 260, sev: INFO, shape: .Rpc, text: "GetSupportedCurrencies successful, %N currencies, served in %mms" },
+    Template { svc: 4, weight: 40, sev: WARN, shape: .Rpc, text: "Conversion rate for %k is stale by %q seconds, using cached value %d" },
+    Template { svc: 5, weight: 640, sev: INFO, shape: .Rpc, text: "Receive ListRecommendations for product ids:['%p', '%p', '%p', '%p', '%p']" },
+    Template { svc: 5, weight: 300, sev: INFO, shape: .Cache, text: "get_product_list: cache refresh finished, %b entries, %mms, etag=%r" },
+    Template { svc: 5, weight: 60, sev: WARN, shape: .Text, text: "Recommendation model fallback for user %u: %w" },
+    Template { svc: 6, weight: 600, sev: INFO, shape: .Rpc, text: "Targeted ad request received for [%g, %g]" },
+    Template { svc: 6, weight: 330, sev: INFO, shape: .Text, text: "Non-targeted ad request received, preparing random response. session=%U campaign=%N" },
+    Template { svc: 6, weight: 40, sev: WARN, shape: .Rpc, text: "GetAds Failed with status Status{code=UNAVAILABLE, description=null, cause=null} after %Mms" },
+    Template { svc: 6, weight: 30, sev: ERROR, shape: .Fault, text: "Exception in thread \"grpc-default-executor-%N\" %e: %w\n%F" },
+    Template { svc: 7, weight: 340, sev: INFO, shape: .Rpc, text: "[PlaceOrder] user_id=\"%U\" user_currency=\"%k\"" },
+    Template { svc: 7, weight: 280, sev: INFO, shape: .Text, text: "payment went through (transaction_id: %U), amount %d %k" },
+    Template { svc: 7, weight: 190, sev: INFO, shape: .Msg, text: "Successful to write message. offset: %B, duration: %mms" },
+    Template { svc: 7, weight: 120, sev: INFO, shape: .Text, text: "order confirmation email sent to %c <user%u@example.com>" },
+    Template { svc: 7, weight: 70, sev: ERROR, shape: .Fault, text: "failed to charge card: could not charge the card: rpc error: code = Unknown desc = Payment request failed. Invalid token. app.loyalty.level=gold order=%U" },
+    Template { svc: 8, weight: 620, sev: INFO, shape: .Http, text: "User %u: %v http://frontend-proxy:8080%P -> %s (%m ms)" },
+    Template { svc: 8, weight: 330, sev: INFO, shape: .Text, text: "Task %R finished for session %U: %w" },
+    Template { svc: 8, weight: 50, sev: WARN, shape: .Http, text: "Browser.new_context: Timeout %Mms exceeded while loading %P, retry %n" },
+    Template { svc: 9, weight: 700, sev: INFO, shape: .Cache, text: "%N changes in 60 seconds. Saving... Background saving started by pid %q" },
+    Template { svc: 9, weight: 280, sev: INFO, shape: .Cache, text: "DB saved on disk: %b bytes, RDB: %n MB of memory used by copy-on-write, took %m ms" },
+    Template { svc: 9, weight: 20, sev: WARN, shape: .Text, text: "Client id=%N addr=%i:%q closed for overcoming of output buffer limits, omem=%B" },
+    Template { svc: 10, weight: 520, sev: INFO, shape: .Db, text: "duration: %m ms  execute stmt_%N: INSERT INTO orderitem (item_cost_currency_code, item_cost_units, order_id, product_id, quantity) VALUES ('%k', %N, '%U', '%p', %n)" },
+    Template { svc: 10, weight: 330, sev: INFO, shape: .Db, text: "connection authorized: user=otelu database=otel application_name=%h host=%i port=%q" },
+    Template { svc: 10, weight: 90, sev: WARN, shape: .Db, text: "process %q still waiting for ShareLock on transaction %B after %m ms" },
+    Template { svc: 10, weight: 60, sev: ERROR, shape: .Fault, text: "duplicate key value violates unique constraint \"order_pkey\" DETAIL: Key (order_id)=(%U) already exists." },
+    Template { svc: 11, weight: 650, sev: INFO, shape: .Msg, text: "[GroupCoordinator id=1] Preparing to rebalance group accounting in state PreparingRebalance with old generation %N (__consumer_offsets-%n) (reason: Adding new member %h-%U)" },
+    Template { svc: 11, weight: 310, sev: INFO, shape: .Msg, text: "[Partition orders-%n broker=1] Log loaded for partition orders-%n with initial high watermark %B" },
+    Template { svc: 11, weight: 40, sev: WARN, shape: .Msg, text: "[RequestSendThread controllerId=1] Controller 1's connection to broker %i:9092 (id: %n rack: null) was unsuccessful, backing off %Mms" },
+    Template { svc: 12, weight: 560, sev: INFO, shape: .Http, text: "Tracking ID Created: %U" },
+    Template { svc: 12, weight: 380, sev: INFO, shape: .Http, text: "Sending Quote: %d for %n parcels to %c, zip %q" },
+    Template { svc: 12, weight: 60, sev: ERROR, shape: .Fault, text: "thread 'actix-rt|system:0|arbiter:%n' panicked at src/shipping_service/quote.rs:74:%N: called `Result::unwrap()` on an `Err` value: %e(%w)" },
+    Template { svc: 13, weight: 940, sev: INFO, shape: .Http, text: "Calculated quote {\"total\":%d,\"numberOfItems\":%n,\"requestId\":\"%r\"}" },
+    Template { svc: 13, weight: 60, sev: WARN, shape: .Http, text: "Quote calculation above threshold: %d for request %r (%w)" },
+    Template { svc: 14, weight: 480, sev: INFO, shape: .Rpc, text: "Transaction processed: visa ending %q, amount: %d %k, transactionId: %U" },
+    Template { svc: 14, weight: 420, sev: INFO, shape: .Text, text: "{\"event\":\"charge\",\"transactionId\":\"%U\",\"cardType\":\"mastercard\",\"lastFourDigits\":\"%q\",\"amount\":{\"units\":%N,\"nanos\":%B,\"currencyCode\":\"%k\"},\"loyalty\":%n}" },
+    Template { svc: 14, weight: 100, sev: ERROR, shape: .Fault, text: "Payment request failed. Invalid token. app.loyalty.level=gold card=%q request=%r" },
+    Template { svc: 15, weight: 1000, sev: INFO, shape: .Http, text: "Order confirmation email sent to: %c <user%u@example.com>, message-id=<%r@mail.example.com>" },
+    Template { svc: 16, weight: 1000, sev: INFO, shape: .Msg, text: "Order details: {\"orderId\":\"%U\",\"shippingTrackingId\":\"%U\",\"shippingCost\":{\"currencyCode\":\"%k\",\"units\":%N},\"items\":[{\"productId\":\"%p\",\"quantity\":%n}]}" },
+    Template { svc: 17, weight: 960, sev: INFO, shape: .Msg, text: "Consumed record with orderId: %U, and updated total count to: %B" },
+    Template { svc: 17, weight: 40, sev: ERROR, shape: .Fault, text: "%e: %w\n%F" },
+    Template { svc: 18, weight: 1000, sev: INFO, shape: .Http, text: "%i - - [%T] \"GET /images/products/%p.jpg HTTP/1.1\" 200 %b \"-\" \"%a\"" },
+    Template { svc: 19, weight: 1000, sev: DEBUG, shape: .Rpc, text: "evaluating flag key=%R variant=off reason=STATIC targetingKey=%U took=%Mus" },
+]
+
+/// Static text on about one log line in RARE_ONE_IN.
+priv const RARE_PHRASE: str = "raft: quorum lost during leader handover, stepping down"
+/// A token on about one log line in RARE_ONE_IN, at the end of an ordinary body.
+priv const RARE_TOKEN: str = "segv_0xdeadc0de"
+priv const RARE_ONE_IN: u64 = 1_000_000
+
+priv struct Route {
+    method: str
+    route: str
+    path: str
+}
+
+priv const ROUTES: [Route; 12] = [
+    Route { method: "GET", route: "/", path: "/" },
+    Route { method: "GET", route: "/api/products/{productId}", path: "/api/products/%p?currencyCode=%k" },
+    Route { method: "GET", route: "/api/cart", path: "/api/cart?sessionId=%U&currencyCode=%k" },
+    Route { method: "POST", route: "/api/cart", path: "/api/cart?currencyCode=%k" },
+    Route { method: "GET", route: "/api/recommendations", path: "/api/recommendations?productIds=%p&sessionId=%U&currencyCode=%k" },
+    Route { method: "GET", route: "/api/data", path: "/api/data/?contextKeys=%g" },
+    Route { method: "POST", route: "/api/checkout", path: "/api/checkout?currencyCode=%k" },
+    Route { method: "GET", route: "/api/users/{userId}/orders/{orderId}", path: "/api/users/%u/orders/%B" },
+    Route { method: "GET", route: "/images/products/{file}", path: "/images/products/%p.jpg" },
+    Route { method: "GET", route: "/_next/static/chunks/{file}", path: "/_next/static/chunks/pages/%r.js" },
+    Route { method: "PUT", route: "/api/users/{userId}/profile", path: "/api/users/%u/profile" },
+    Route { method: "GET", route: "/api/search", path: "/api/search?q=%g&page=%n" },
+]
+
+priv const PRODUCTS: [str; 10] = [
+    "OLJCESPC7Z", "66VCHSJNUP", "1YMWWN1N4O", "L9ECAV7KIM", "2ZYFJ3GM2N", "0PUK6V6EV0", "LS4PSXUNUM", "9SIQT8TOJO", "6E92ZMYYFZ", "HQTGWGPNH4",
+]
+priv const TOPICS: [str; 10] = [
+    "telescopes", "Starsense Explorer", "accessories", "Lens Cleaning Kit", "binoculars", "Roof Binoculars", "assembly", "Solar Filter", "travel", "Red Flashlight",
+]
+priv const CURRENCIES: [str; 10] = ["USD", "EUR", "JPY", "GBP", "CHF", "CAD", "INR", "BRL", "SEK", "TRY"]
+
+/// Every second name has non-ASCII letters.
+priv const NAMES: [str; 16] = [
+    "Alice Smith", "Zoë Müller", "James Carter", "Łukasz Żółć", "Maria Rossi", "佐藤 健", "Tom Becker", "Søren Ångström",
+    "Priya Patel", "Иван Петров", "Emma Wilson", "José Núñez", "Liam O'Brien", "김민준", "Olivia Brown", "Đặng Thị Hoa",
+]
+
+priv const AGENTS: [str; 12] = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.6778.33 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0",
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+    "python-requests/2.32.3", "curl/8.11.1", "okhttp/4.12.0", "Go-http-client/2.0", "kube-probe/1.31",
+]
+
+/// Free text is built from these words.
+priv const WORDS: [str; 64] = [
+    "upstream", "timeout", "while", "reading", "response", "header", "from", "retrying", "request", "after", "backoff", "connection",
+    "reset", "by", "peer", "deadline", "exceeded", "waiting", "for", "lock", "worker", "queue", "is", "full", "dropping", "batch", "stale",
+    "session", "token", "expired", "refresh", "scheduled", "circuit", "breaker", "open", "falling", "back", "to", "cached", "value",
+    "unexpected", "end", "of", "stream", "partial", "write", "detected", "checksum", "mismatch", "in", "segment", "replica", "lagging",
+    "behind", "leader", "config", "reloaded", "with", "warnings", "memory", "pressure", "evicting", "cold", "entries",
+]
+
+priv const ERROR_TYPES: [str; 8] = [
+    "java.util.concurrent.TimeoutException", "java.net.SocketTimeoutException", "io.grpc.StatusRuntimeException", "java.lang.IllegalStateException",
+    "ConnectionResetError", "TypeError", "context.DeadlineExceeded", "java.sql.SQLTransientConnectionException",
+]
+
+priv const FRAMES: [str; 20] = [
+    "io.grpc.stub.ClientCalls.toStatusRuntimeException(ClientCalls.java:268)",
+    "io.grpc.stub.ClientCalls.getUnchecked(ClientCalls.java:249)",
+    "io.grpc.stub.ClientCalls.blockingUnaryCall(ClientCalls.java:167)",
+    "oteldemo.AdServiceGrpc$$AdServiceBlockingStub.getAds(AdServiceGrpc.java:201)",
+    "oteldemo.AdService$$AdServiceImpl.getAds(AdService.java:187)",
+    "oteldemo.AdServiceGrpc$$MethodHandlers.invoke(AdServiceGrpc.java:289)",
+    "io.grpc.stub.ServerCalls$$UnaryServerCallHandler$$UnaryServerCallListener.onHalfClose(ServerCalls.java:182)",
+    "io.grpc.internal.ServerCallImpl$$ServerStreamListenerImpl.halfClosed(ServerCallImpl.java:351)",
+    "io.grpc.internal.ServerImpl$$JumpToApplicationThreadServerStreamListener$$1HalfClosed.runInContext(ServerImpl.java:861)",
+    "io.grpc.internal.ContextRunnable.run(ContextRunnable.java:37)",
+    "io.grpc.internal.SerializingExecutor.run(SerializingExecutor.java:133)",
+    "org.apache.kafka.clients.consumer.KafkaConsumer.poll(KafkaConsumer.java:874)",
+    "org.apache.kafka.clients.consumer.internals.Fetcher.collectFetch(Fetcher.java:167)",
+    "frauddetection.MainKt.main(main.kt:63)",
+    "com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:181)",
+    "java.base/java.net.SocketInputStream.read(SocketInputStream.java:288)",
+    "java.base/java.util.concurrent.CompletableFuture.get(CompletableFuture.java:2093)",
+    "java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144)",
+    "java.base/java.util.concurrent.ThreadPoolExecutor$$Worker.run(ThreadPoolExecutor.java:642)",
+    "java.base/java.lang.Thread.run(Thread.java:1583)",
+]
+
+/// Values of the rarely present key `retry.reason`.
+priv const RETRY_REASONS: [str; 16] = [
+    "leader_changed", "tls_handshake_eof", "stream_refused", "goaway_received", "dns_servfail", "pool_exhausted", "epoch_fenced", "lease_expired",
+    "quota_throttled", "checksum_mismatch", "clock_skew", "half_open_probe", "header_overflow", "window_stalled", "shard_moved", "token_rotated",
+]
+
+priv const RPC_METHODS: [str; 6] = ["GetProduct", "ListProducts", "SearchProducts", "Convert", "GetAds", "ListRecommendations"]
+priv const DB_OPERATIONS: [str; 4] = ["SELECT", "INSERT", "UPDATE", "DELETE"]
+priv const VALKEY_COMMANDS: [str; 3] = ["HGET", "HSET", "EXPIRE"]
+
+// Attribute keys. `Slot.key` indexes this table.
+priv const KEYS: [str; 41] = [
+    "http.method", "http.status_code", "http.route", "user.id", "duration_ms", "client.address", "rpc.service", "rpc.method",
+    "rpc.grpc.status_code", "thread.id", "db.system", "db.operation", "db.rows", "cache.hit", "messaging.destination", "messaging.partition",
+    "messaging.offset", "error.type", "event.code", "retry.reason", "logger.name", "log.iostream", "url.path", "user_agent.original",
+    "net.peer.port", "app.user.id", "rpc.system", "server.address", "server.port", "db.name", "db.statement", "messaging.system",
+    "messaging.operation", "messaging.message.body.size", "messaging.client_id", "code.function", "code.namespace", "app.product.id",
+    "app.order.items", "app.order.amount", "db.redis.database_index",
+]
+priv const K_METHOD: u8 = 0
+priv const K_STATUS: u8 = 1
+priv const K_ROUTE: u8 = 2
+priv const K_USER: u8 = 3
+priv const K_DURATION: u8 = 4
+priv const K_CLIENT: u8 = 5
+priv const K_RPC_SERVICE: u8 = 6
+priv const K_RPC_METHOD: u8 = 7
+priv const K_GRPC_STATUS: u8 = 8
+priv const K_THREAD: u8 = 9
+priv const K_DB_SYSTEM: u8 = 10
+priv const K_DB_OPERATION: u8 = 11
+priv const K_DB_ROWS: u8 = 12
+priv const K_CACHE_HIT: u8 = 13
+priv const K_DESTINATION: u8 = 14
+priv const K_PARTITION: u8 = 15
+priv const K_OFFSET: u8 = 16
+priv const K_ERROR_TYPE: u8 = 17
+/// An int in services with an even index, a string in the others.
+priv const K_EVENT_CODE: u8 = 18
+priv const K_RETRY_REASON: u8 = 19
+priv const K_LOGGER: u8 = 20
+priv const K_IOSTREAM: u8 = 21
+priv const K_URL_PATH: u8 = 22
+priv const K_AGENT: u8 = 23
+priv const K_PEER_PORT: u8 = 24
+priv const K_APP_USER: u8 = 25
+priv const K_RPC_SYSTEM: u8 = 26
+priv const K_SERVER: u8 = 27
+priv const K_SERVER_PORT: u8 = 28
+priv const K_DB_NAME: u8 = 29
+priv const K_STATEMENT: u8 = 30
+priv const K_MSG_SYSTEM: u8 = 31
+priv const K_MSG_OPERATION: u8 = 32
+priv const K_MSG_SIZE: u8 = 33
+priv const K_MSG_CLIENT: u8 = 34
+priv const K_FUNCTION: u8 = 35
+priv const K_CODE_NAMESPACE: u8 = 36
+priv const K_PRODUCT: u8 = 37
+priv const K_ITEMS: u8 = 38
+priv const K_AMOUNT: u8 = 39
+priv const K_REDIS_DB: u8 = 40
+
+priv const INTERNAL: u8 = 1
+priv const SERVER: u8 = 2
+priv const CLIENT: u8 = 3
+priv const PRODUCER: u8 = 4
+priv const CONSUMER: u8 = 5
+
+/// A span name with what belongs to it. `a` and `b` are the shape's own attributes: method and route
+/// for `Http`, service and method for `Rpc`, operation and statement for `Db`, topic and operation
+/// for `Msg`, function and namespace for `Text`.
+priv struct SpanOp {
+    svc: u64
+    name: str
+    kind: u8
+    /// Median duration.
+    median_us: f64
+    shape: Shape
+    a: str
+    b: str
+}
+
+priv const SPAN_OPS: [SpanOp; 37] = [
+    SpanOp { svc: 0, name: "ingress", kind: SERVER, median_us: 45000.0, shape: .Http, a: "GET", b: "/" },
+    SpanOp { svc: 1, name: "GET /api/cart", kind: SERVER, median_us: 28000.0, shape: .Http, a: "GET", b: "/api/cart" },
+    SpanOp { svc: 1, name: "GET /api/products/{productId}", kind: SERVER, median_us: 15000.0, shape: .Http, a: "GET", b: "/api/products/{productId}" },
+    SpanOp { svc: 1, name: "POST /api/checkout", kind: SERVER, median_us: 180000.0, shape: .Http, a: "POST", b: "/api/checkout" },
+    SpanOp { svc: 1, name: "GET /api/recommendations", kind: SERVER, median_us: 22000.0, shape: .Http, a: "GET", b: "/api/recommendations" },
+    SpanOp { svc: 1, name: "GET /api/data", kind: SERVER, median_us: 9000.0, shape: .Http, a: "GET", b: "/api/data" },
+    SpanOp { svc: 1, name: "grpc.oteldemo.CartService/GetCart", kind: CLIENT, median_us: 8000.0, shape: .Rpc, a: "oteldemo.CartService", b: "GetCart" },
+    SpanOp { svc: 3, name: "oteldemo.CartService/GetCart", kind: SERVER, median_us: 3500.0, shape: .Rpc, a: "oteldemo.CartService", b: "GetCart" },
+    SpanOp { svc: 3, name: "HGET", kind: CLIENT, median_us: 450.0, shape: .Cache, a: "HGET", b: "HGET ? ?" },
+    SpanOp { svc: 1, name: "grpc.oteldemo.ProductCatalogService/GetProduct", kind: CLIENT, median_us: 5000.0, shape: .Rpc, a: "oteldemo.ProductCatalogService", b: "GetProduct" },
+    SpanOp { svc: 2, name: "oteldemo.ProductCatalogService/GetProduct", kind: SERVER, median_us: 1800.0, shape: .Rpc, a: "oteldemo.ProductCatalogService", b: "GetProduct" },
+    SpanOp { svc: 2, name: "SELECT products", kind: CLIENT, median_us: 2400.0, shape: .Db, a: "SELECT", b: "SELECT p.id, p.name, p.description, p.picture, p.price_currency_code, p.price_units, p.price_nanos FROM products p WHERE p.id = $$1" },
+    SpanOp { svc: 4, name: "oteldemo.CurrencyService/Convert", kind: SERVER, median_us: 300.0, shape: .Rpc, a: "oteldemo.CurrencyService", b: "Convert" },
+    SpanOp { svc: 7, name: "oteldemo.CheckoutService/PlaceOrder", kind: SERVER, median_us: 140000.0, shape: .Rpc, a: "oteldemo.CheckoutService", b: "PlaceOrder" },
+    SpanOp { svc: 7, name: "prepareOrderItemsAndShippingQuoteFromCart", kind: INTERNAL, median_us: 60000.0, shape: .Text, a: "prepareOrderItems", b: "main" },
+    SpanOp { svc: 14, name: "oteldemo.PaymentService/Charge", kind: SERVER, median_us: 12000.0, shape: .Rpc, a: "oteldemo.PaymentService", b: "Charge" },
+    SpanOp { svc: 12, name: "POST /get-quote", kind: SERVER, median_us: 7000.0, shape: .Http, a: "POST", b: "/get-quote" },
+    SpanOp { svc: 13, name: "calculate-quote", kind: INTERNAL, median_us: 1200.0, shape: .Text, a: "calculateQuote", b: "App\\Quote" },
+    SpanOp { svc: 12, name: "POST /ship-order", kind: SERVER, median_us: 4000.0, shape: .Http, a: "POST", b: "/ship-order" },
+    SpanOp { svc: 15, name: "POST /send_order_confirmation", kind: SERVER, median_us: 35000.0, shape: .Http, a: "POST", b: "/send_order_confirmation" },
+    SpanOp { svc: 7, name: "orders publish", kind: PRODUCER, median_us: 2500.0, shape: .Msg, a: "orders", b: "publish" },
+    SpanOp { svc: 16, name: "orders process", kind: CONSUMER, median_us: 9000.0, shape: .Msg, a: "orders", b: "process" },
+    SpanOp { svc: 17, name: "orders process", kind: CONSUMER, median_us: 6500.0, shape: .Msg, a: "orders", b: "process" },
+    SpanOp { svc: 16, name: "INSERT orders", kind: CLIENT, median_us: 5200.0, shape: .Db, a: "INSERT", b: "INSERT INTO \"order\" (order_id, shipping_tracking_id, total_units) VALUES (@p0, @p1, @p2) RETURNING order_id" },
+    SpanOp { svc: 5, name: "oteldemo.RecommendationService/ListRecommendations", kind: SERVER, median_us: 14000.0, shape: .Rpc, a: "oteldemo.RecommendationService", b: "ListRecommendations" },
+    SpanOp { svc: 6, name: "oteldemo.AdService/GetAds", kind: SERVER, median_us: 2100.0, shape: .Rpc, a: "oteldemo.AdService", b: "GetAds" },
+    SpanOp { svc: 6, name: "getAdsByCategory", kind: INTERNAL, median_us: 350.0, shape: .Text, a: "getAdsByCategory", b: "oteldemo.AdService" },
+    SpanOp { svc: 19, name: "flagd.evaluation.v1.Service/ResolveBoolean", kind: SERVER, median_us: 240.0, shape: .Rpc, a: "flagd.evaluation.v1.Service", b: "ResolveBoolean" },
+    SpanOp { svc: 8, name: "user_checkout_multi", kind: INTERNAL, median_us: 900000.0, shape: .Text, a: "checkout_multi", b: "locustfile.WebsiteUser" },
+    SpanOp { svc: 8, name: "POST", kind: CLIENT, median_us: 200000.0, shape: .Http, a: "POST", b: "/api/checkout" },
+    SpanOp { svc: 18, name: "GET /images/products/{file}", kind: SERVER, median_us: 1500.0, shape: .Http, a: "GET", b: "/images/products/{file}" },
+    SpanOp { svc: 3, name: "oteldemo.CartService/AddItem", kind: SERVER, median_us: 4000.0, shape: .Rpc, a: "oteldemo.CartService", b: "AddItem" },
+    SpanOp { svc: 3, name: "HSET", kind: CLIENT, median_us: 520.0, shape: .Cache, a: "HSET", b: "HSET ? ? ?" },
+    SpanOp { svc: 1, name: "POST /api/cart", kind: SERVER, median_us: 19000.0, shape: .Http, a: "POST", b: "/api/cart" },
+    SpanOp { svc: 3, name: "oteldemo.CartService/EmptyCart", kind: SERVER, median_us: 2100.0, shape: .Rpc, a: "oteldemo.CartService", b: "EmptyCart" },
+    SpanOp { svc: 1, name: "GET /api/currency", kind: SERVER, median_us: 11000.0, shape: .Http, a: "GET", b: "/api/currency" },
+    SpanOp { svc: 4, name: "oteldemo.CurrencyService/GetSupportedCurrencies", kind: SERVER, median_us: 250.0, shape: .Rpc, a: "oteldemo.CurrencyService", b: "GetSupportedCurrencies" },
+]
+
+/// The longest trace.
+priv const MAX_SPANS: u64 = 12
+
+/// One kind of request. Span `s` of a trace runs `ops[s]` under span `parents[s]`. Parents come before
+/// their children, so every shorter trace is also a tree. Span 0 is the root.
+priv struct Flow {
+    ops: [u8; 12]
+    parents: [u8; 12]
+}
+
+priv const FLOWS: [Flow; 8] = [
+    Flow { ops: [0, 1, 6, 7, 8, 9, 10, 11, 12, 25, 26, 27], parents: [0, 0, 1, 2, 3, 1, 5, 6, 1, 1, 9, 9] },
+    Flow { ops: [0, 2, 9, 10, 11, 12, 25, 26, 27, 24, 10, 11], parents: [0, 0, 1, 2, 3, 1, 1, 6, 6, 1, 9, 10] },
+    Flow { ops: [28, 29, 0, 3, 13, 14, 7, 8, 10, 11, 12, 16], parents: [0, 0, 1, 2, 3, 4, 5, 6, 5, 8, 5, 5] },
+    Flow { ops: [3, 13, 15, 18, 19, 20, 21, 23, 22, 34, 32, 27], parents: [0, 0, 1, 1, 1, 1, 5, 6, 5, 1, 9, 8] },
+    Flow { ops: [0, 4, 24, 10, 11, 27, 9, 10, 11, 9, 10, 11], parents: [0, 0, 1, 2, 3, 2, 1, 6, 7, 1, 9, 10] },
+    Flow { ops: [0, 5, 25, 26, 27, 30, 30, 30, 30, 30, 30, 30], parents: [0, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0] },
+    Flow { ops: [0, 33, 31, 32, 6, 7, 8, 9, 10, 11, 12, 27], parents: [0, 0, 1, 2, 1, 4, 5, 1, 7, 8, 1, 2] },
+    Flow { ops: [0, 35, 36, 12, 16, 17, 12, 12, 9, 10, 11, 27], parents: [0, 0, 1, 1, 1, 4, 1, 1, 1, 8, 9, 9] },
+]

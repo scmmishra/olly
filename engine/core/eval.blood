@@ -1,0 +1,266 @@
+namespace olly.core
+
+// Row-at-a-time filter evaluation over a `RowBuf`. This is the reference meaning of every
+// filter node for the engine. The memtable scan, live tail and segment verification use it.
+
+/// A filter prepared for one `RowBuf`: attribute keys resolved to that batch's key ids.
+pub struct RowEval {
+    /// Per `Query.keys` index: the batch key id, or -1 when the batch never uses the key.
+    pub key_ids: Vec<i32>
+}
+
+pub fn RowEval.new(keys: Vec<str>, b: RowBuf) -> RowEval {
+    let key_ids: Vec<i32> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if b.key_id(k) is .Some(id) {
+            key_ids.push(id.to_i32())
+        } else {
+            key_ids.push(-1)
+        }
+    }
+    RowEval { key_ids }
+}
+
+// Kinds of a field value read from a row.
+priv const K_MISSING: u8 = 0
+priv const K_STR: u8 = 1
+priv const K_INT: u8 = 2
+priv const K_FLOAT: u8 = 3
+priv const K_BOOL: u8 = 4
+
+@derive(Copy)
+priv struct FieldVal {
+    kind: u8
+    i: i64 = 0
+    f: f64 = 0.0
+    at: u64 = 0
+    len: u64 = 0
+}
+
+/// Start offset of slice `s` inside `b.data`. `s` must be lent by `b`.
+priv fn str_val(b: RowBuf, s: [u8], at: u64) -> FieldVal {
+    FieldVal { kind: if s.len() == 0 { K_MISSING } else { K_STR }, at, len: s.len() }
+}
+
+priv fn field_val(ev: RowEval, b: RowBuf, i: u64, field: Field) -> FieldVal {
+    match field {
+        .Ts => FieldVal { kind: K_INT, i: b.ts(i) }
+        .Dur => FieldVal { kind: K_INT, i: b.dur(i) }
+        .Num1 => FieldVal { kind: K_INT, i: b.num1(i).to_i64() }
+        .Num2 => FieldVal { kind: K_INT, i: b.num2(i).to_i64() }
+        .TraceId => FieldVal { kind: if b.trace_id(i).len() == 0 { K_MISSING } else { K_STR } }
+        .SpanId => FieldVal { kind: if b.span_id(i).len() == 0 { K_MISSING } else { K_STR } }
+        .ParentId => FieldVal { kind: if b.parent_id(i).len() == 0 { K_MISSING } else { K_STR } }
+        .Service => FieldVal { kind: if b.service(i).len() == 0 { K_MISSING } else { K_STR }, len: 1 }
+        .Name => FieldVal { kind: if b.name(i).len() == 0 { K_MISSING } else { K_STR }, len: 2 }
+        .Body => FieldVal { kind: if b.body(i).len() == 0 { K_MISSING } else { K_STR }, len: 3 }
+        .Attr(k) => {
+            let id = ev.key_ids[k.to_u64()]
+            if id < 0 { return FieldVal { kind: K_MISSING } }
+            if b.attr_find(i, id.to_u16()) is .Some(a) {
+                if a.ty == T_STR { return FieldVal { kind: K_STR, at: a.at, len: a.len } }
+                if a.ty == T_INT { return FieldVal { kind: K_INT, i: b.attr_int(a) } }
+                if a.ty == T_FLOAT { return FieldVal { kind: K_FLOAT, f: b.attr_f64(a) } }
+                return FieldVal { kind: K_BOOL, i: if b.attr_bool(a) { 1 } else { 0 } }
+            }
+            FieldVal { kind: K_MISSING }
+        }
+    }
+}
+
+/// String bytes of a field, or `.None` when the field is missing or not a string.
+/// An empty core string (`service`, `name`, `body`) counts as missing. Id fields are not strings here.
+pub fn row_str(ev: RowEval, b: RowBuf, i: u64, field: Field) -> Option<[u8]> from { b } {
+    match field {
+        .Service => {
+            let s = b.service(i)
+            if s.len() == 0 { .None } else { .Some(s) }
+        }
+        .Name => {
+            let s = b.name(i)
+            if s.len() == 0 { .None } else { .Some(s) }
+        }
+        .Body => {
+            let s = b.body(i)
+            if s.len() == 0 { .None } else { .Some(s) }
+        }
+        .Attr(k) => {
+            let id = ev.key_ids[k.to_u64()]
+            if id < 0 { return .None }
+            if b.attr_find(i, id.to_u16()) is .Some(a) {
+                if a.ty == T_STR { return .Some(b.attr_str(a)) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+@inline
+pub fn op_holds(op: Op, ord: Ordering) -> bool {
+    match op {
+        .Eq => ord is .Equal
+        .Ne => !(ord is .Equal)
+        .Lt => ord is .Less
+        .Le => !(ord is .Greater)
+        .Gt => ord is .Greater
+        .Ge => !(ord is .Less)
+    }
+}
+
+@inline
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Float comparison for filters. With a NaN on either side only `Ne` holds.
+@inline
+pub fn f64_holds(op: Op, a: f64, b: f64) -> bool {
+    if a.is_nan() || b.is_nan() { return op is .Ne }
+    if a < b { op_holds(op, Ordering.Less) } else if a > b { op_holds(op, Ordering.Greater) } else { op_holds(op, Ordering.Equal) }
+}
+
+priv fn cmp_holds(ev: RowEval, b: RowBuf, i: u64, field: Field, op: Op, value: Value) -> bool {
+    let fv = field_val(ev, b, i, field)
+    if fv.kind == K_MISSING { return false }
+    match value {
+        .Str(s) => {
+            if fv.kind != K_STR { return op is .Ne }
+            if row_str(ev, b, i, field) is .Some(have) {
+                return op_holds(op, std.bytes.cmp(have, s))
+            }
+            false
+        }
+        .Int(v) => {
+            if fv.kind == K_INT { return op_holds(op, cmp_i64(fv.i, v)) }
+            if fv.kind == K_FLOAT { return f64_holds(op, fv.f, v.to_f64()) }
+            op is .Ne
+        }
+        .Float(v) => {
+            if fv.kind == K_INT { return f64_holds(op, fv.i.to_f64(), v) }
+            if fv.kind == K_FLOAT { return f64_holds(op, fv.f, v) }
+            op is .Ne
+        }
+        .Bool(v) => {
+            if fv.kind != K_BOOL { return op is .Ne }
+            let same = (fv.i != 0) == v
+            match op {
+                .Eq => same
+                .Ne => !same
+                _ => false
+            }
+        }
+    }
+}
+
+/// Byte offset of the first occurrence of `needle` in `hay`, or `hay.len()`.
+/// With `ci`, `needle` must already be ASCII-lowercased and the match ignores ASCII case.
+pub fn find_sub(hay: [u8], needle: [u8], ci: bool) -> u64 {
+    let n = needle.len()
+    let h = hay.len()
+    if n == 0 { return 0 }
+    if n > h { return h }
+    if !ci { return std.bytes.find(hay, 0, h, needle) }
+    let first = needle[0]
+    let upper = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    let last = h - n
+    let at: u64 = 0
+    while at <= last {
+        at = std.bytes.find_byte2(hay, at, last + 1, first, upper)
+        if at > last { return h }
+        let j: u64 = 1
+        while j < n && ascii_lower(hay[at + j]) == needle[j] { j += 1 }
+        if j == n { return at }
+        at += 1
+    }
+    h
+}
+
+/// True when `hay` starts with `needle`. With `ci`, `needle` must already be ASCII-lowercased.
+pub fn has_prefix(hay: [u8], needle: [u8], ci: bool) -> bool {
+    let n = needle.len()
+    if n > hay.len() { return false }
+    if !ci { return hay.starts_with(needle) }
+    for j in 0..n {
+        if ascii_lower(hay[j]) != needle[j] { return false }
+    }
+    true
+}
+
+/// True when a whole token of `hay` equals `token` ignoring ASCII case. `token` is lowercased.
+/// A token is a maximal run of bytes for which `is_token_byte` holds.
+pub fn has_token(hay: [u8], token: [u8]) -> bool {
+    let n = token.len()
+    let h = hay.len()
+    if n == 0 || n > h { return false }
+    let at: u64 = 0
+    while at < h {
+        while at < h && !is_token_byte(hay[at]) { at += 1 }
+        let start = at
+        while at < h && is_token_byte(hay[at]) { at += 1 }
+        if at - start == n {
+            let j: u64 = 0
+            while j < n && ascii_lower(hay[start + j]) == token[j] { j += 1 }
+            if j == n { return true }
+        }
+    }
+    false
+}
+
+priv fn id_bytes(b: RowBuf, i: u64, field: Field) -> [u8] from { b } {
+    match field {
+        .TraceId => b.trace_id(i)
+        .SpanId => b.span_id(i)
+        .ParentId => b.parent_id(i)
+        _ => b.data.view_range(0, 0)
+    }
+}
+
+/// Decides whether row `i` of `b` passes `f`. `rx` answers `Filter.Regex` nodes:
+/// it gets the pattern index and the string bytes.
+pub fn row_matches(ev: RowEval, f: Filter, b: RowBuf, i: u64, rx: (u32, [u8]) -> bool) -> bool {
+    match f {
+        .True => true
+        .Cmp { field, op, value } => cmp_holds(ev, b, i, field, op, value)
+        .In { field, values } => {
+            for v in values {
+                if cmp_holds(ev, b, i, field, Op.Eq, v) { return true }
+            }
+            false
+        }
+        .IdEq { field, id } => {
+            let have = id_bytes(b, i, field)
+            have.len() != 0 && have.eq(id)
+        }
+        .Exists(field) => field_val(ev, b, i, field).kind != K_MISSING
+        .Contains { field, needle, ci } => {
+            if row_str(ev, b, i, field) is .Some(s) {
+                find_sub(s, needle, ci) < s.len() || needle.len() == 0
+            } else {
+                false
+            }
+        }
+        .Prefix { field, needle, ci } => {
+            if row_str(ev, b, i, field) is .Some(s) { has_prefix(s, needle, ci) } else { false }
+        }
+        .Token { field, token } => {
+            if row_str(ev, b, i, field) is .Some(s) { has_token(s, token) } else { false }
+        }
+        .Regex { field, re } => {
+            if row_str(ev, b, i, field) is .Some(s) { rx(re, s) } else { false }
+        }
+        .And(parts) => {
+            for p in parts {
+                if !row_matches(ev, p, b, i, rx) { return false }
+            }
+            true
+        }
+        .Or(parts) => {
+            for p in parts {
+                if row_matches(ev, p, b, i, rx) { return true }
+            }
+            false
+        }
+        .Not(inner) => !row_matches(ev, inner.view(), b, i, rx)
+    }
+}

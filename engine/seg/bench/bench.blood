@@ -1,0 +1,154 @@
+namespace olly.seg.bench
+
+// Measures the segment writer and reader on synthetic logs. Build and run:
+//   blood build olly.seg.bench.main -o /tmp/segbench && /tmp/segbench
+
+priv const BATCHES: u64 = 100
+priv const BATCH_ROWS: u64 = 10_000
+priv const PATH: str = "/tmp/ollyseg-bench.seg"
+
+priv const SHAPES: [str; 10] = [
+    "user # logged in from 10.#.#.#", "GET /api/v1/orders/# completed in #ms", "cache miss for key session:#"
+    "payment # failed: card declined, retry #", "worker started", "connection to db-# lost after #ms"
+    "published # events to topic orders", "health check ok", "job @ finished in # ms with status ok"
+    "slow query (#ms): select * from items where id = #"
+]
+
+/// Message template `k` of 50: one of ten shapes with a distinct prefix. `#` is a number, `@` a hex id.
+priv fn message(k: u64, mut r: std.rand.Rng, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_str("[module${std.text.show((97 + k / 10).to_u8())}] ")
+    let s: [u8] = SHAPES[k % 10]
+    for c in s {
+        if c == '#' {
+            out.push_u64(r.below(if k % 3 == 0 { 100_000 } else { 250 }))
+        } else if c == '@' {
+            out.push_hex(r.next(), 16, .Lower)
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn batch(n: u64, first: u64, mut r: std.rand.Rng) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    let text = std.bytes.Bytes.new()
+    let trace: Vec<u8> = []
+    let host = rb.key("resource.host.name")
+    let env = rb.key("resource.deployment.environment")
+    let method = rb.key("http.method")
+    let status = rb.key("http.status_code")
+    let route = rb.key("http.route")
+    let user = rb.key("user.id")
+    let ms = rb.key("duration_ms")
+    let cached = rb.key("cache.hit")
+    let methods: [str; 4] = ["GET", "GET", "POST", "DELETE"]
+    let codes: [i64; 6] = [200, 200, 200, 201, 404, 500]
+    for i in 0..n {
+        let ts = 1_760_000_000_000_000_000 + ((first + i) * 3_600_000 + r.below(20_000_000)).to_i64()
+        let svc = r.below(20)
+        if r.below(4) == 0 {
+            trace.clear()
+            trace.push_u64_le(r.next())
+            trace.push_u64_le(r.next())
+        }
+        message(r.below(50), mut r, mut text)
+        let traced = r.below(3) == 0
+        let sev = r.below(10)
+        let span: Vec<u8> = if traced { id8(r.next()) } else { [] }
+        let trace_id: Vec<u8> = if traced { trace.clone() } else { [] }
+        rb.begin(
+            ts, 0, if sev == 0 { 17 } else { 9 }, 0, trace_id, span, [],
+            "service-$svc", if sev == 0 { "ERROR" } else { "INFO" }, text
+        )
+        rb.attr_str(host, "ip-10-0-$svc-${r.below(5)}")
+        rb.attr_str(env, "production")
+        rb.attr_str(method, methods[r.below(4)])
+        rb.attr_int(status, codes[r.below(6)])
+        rb.attr_str(route, "/api/v1/resource${r.below(30)}/:id")
+        rb.attr_str(user, "user-${r.below(200_000)}")
+        rb.attr_f64(ms, (r.below(500_000)).to_f64() / 1000.0)
+        if r.below(2) == 0 { rb.attr_bool(cached, r.below(2) == 0) }
+        rb.end()
+    }
+    let b = rb.finish()
+    b.base_seq = first
+    b
+}
+
+priv fn id8(x: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u64_le(x)
+    v
+}
+
+priv fn col_name(s: olly.seg.Segment, col: u32) -> str {
+    let core: [str; 13] = ["ts", "seq", "dur", "num1", "num2", "trace_id", "span_id", "parent_id", "service", "name", "body", "body ids", "body vars"]
+    if col < olly.seg.C_ATTRS { return core[col.to_u64()].clone() }
+    s.meta.attrs[(col - olly.seg.C_ATTRS).to_u64()].key.clone()
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn report_columns(s: olly.seg.Segment) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let per: Vec<u64> = Vec.filled(olly.seg.C_ATTRS.to_u64() + s.meta.attrs.len(), 0u64)
+    let total: u64 = 0
+    for g in s.meta.groups {
+        for i in 0..g.cols.len() {
+            per[g.cols[i].to_u64()] += g.chunks[i].stored_len.to_u64()
+            total += g.chunks[i].stored_len.to_u64()
+        }
+    }
+    for c in 0..per.len() {
+        let share = (per[c] * 1000 / s.file_bytes).to_f64() / 10.0
+        say("  ${col_name(s, c.to_u32())}: ${per[c].to_f64() / s.rows().to_f64()} B/row, $share%")?
+    }
+    say("  trace index: ${s.meta.trace_index_len.to_f64() / s.rows().to_f64()} B/row")?
+    say("  footer: ${(s.file_bytes - total - s.meta.trace_index_len).to_f64() / s.rows().to_f64()} B/row")?
+}
+
+/// Prints the median time of `run` in microseconds.
+priv fn time_it(name: str, run: () -> () fails E) needs { std.sys.Stdio } fails { std.sys.IoError, E } {
+    let took: Vec<u64> = []
+    for _ in 0..101 {
+        let t0 = std.perf.now_ns()
+        run()?
+        took.push(std.perf.now_ns() - t0)
+    }
+    took.sort_u64()
+    say("  $name: ${took[50].to_f64() / 1000.0} us")?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, olly.seg.SegError } {
+    let r = std.rand.seeded(1)
+    let bufs: Vec<olly.core.RowBuf> = Vec.from_fn(BATCHES) { b => batch(BATCH_ROWS, b * BATCH_ROWS, mut r) }
+    let raw: u64 = 0
+    for b in bufs { raw += b.byte_len() }
+    let rows = BATCHES * BATCH_ROWS
+    for _ in 0..3 {
+        let t0 = std.perf.now_ns()
+        let st = olly.seg.write_segment(PATH, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX)?
+        let ns = std.perf.now_ns() - t0
+        say("write: ${rows * 1000 / (ns / 1_000_000)} rows/s, ${st.file_bytes.to_f64() / rows.to_f64()} B/row, RowBuf ${raw / rows} B/row, ${st.row_groups} groups")?
+    }
+    let s = olly.seg.Segment.open(PATH)?
+    defer olly.seg.Segment.close(move s)
+    report_columns(s)?
+    let sc = olly.seg.Scratch.new()
+    let ts: Vec<i64> = []
+    let str_col = olly.seg.StrCol.new()
+    let body = olly.seg.BodyCol.new()
+    let text = olly.seg.StrList.new()
+    time_it("ts") { => s.read_ts(5, mut sc, mut ts)? }?
+    time_it("service") { => s.read_str(5, olly.seg.C_SERVICE, mut sc, mut str_col)? }?
+    time_it("body parts") { => s.read_body(5, mut sc, mut body)? }?
+    time_it("body rebuild") { => body.append_all(mut text) }?
+    time_it("ts + service + body rebuilt") { =>
+        s.read_ts(5, mut sc, mut ts)?
+        s.read_str(5, olly.seg.C_SERVICE, mut sc, mut str_col)?
+        s.read_body(5, mut sc, mut body)?
+        body.append_all(mut text)
+    }?
+    time_it("materialize 100 rows") { => let _ = s.materialize(5, Vec.from_fn(100) { i => (i * 100).to_u32() })? }?
+    std.sys.Fs.remove(PATH)?
+}

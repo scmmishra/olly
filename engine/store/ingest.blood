@@ -1,0 +1,396 @@
+namespace olly.store
+
+/// Largest entry built by merging small batches of one commit group.
+priv const GROUP_ENTRY_BYTES: u64 = 8_388_608
+/// WAL bytes are handed to the file in writes of about this size.
+priv const WAL_WRITE_BYTES: u64 = 8_388_608
+/// Neighbouring memtable batches are merged while the result stays within both limits.
+priv const MERGE_ROWS: u64 = 8192
+priv const MERGE_BYTES: u64 = 4_194_304
+/// A generation is also frozen at this many batches. It bounds the cost of a snapshot.
+priv const MAX_BATCHES: u64 = 16384
+
+// Group commit. One caller at a time is the leader: it writes and syncs every batch that is waiting,
+// then wakes their callers and passes the lead to the first batch that arrived meanwhile. The others
+// sleep on their own flag. Waiting on the writer lock instead would let one busy caller retake it
+// again and again while callers whose batch is already stored sleep on.
+
+priv struct Waiting {
+    ticket: u64
+    signal: olly.core.Signal
+    rows: olly.core.RowBuf
+    turn: Shared<std.sync.WaitFlag>
+}
+
+priv struct Pending {
+    next_ticket: u64
+    /// Oldest first.
+    items: Vec<Waiting>
+    /// Bytes of batches that are not committed yet. They count against the memory ceiling.
+    bytes: u64
+    /// Some caller has the lead, or is being woken to take it.
+    led: bool
+    /// Set before the flag of the ticket is raised.
+    outcomes: Map<u64, Outcome>
+}
+
+priv enum Outcome {
+    Stored { first_seq: u64 }
+    Failed { why: olly.engine.IngestError }
+    /// The batch is still waiting and its caller has to commit it.
+    Lead
+}
+
+priv struct Admitted {
+    ticket: u64
+    lead: bool
+    turn: Shared<std.sync.WaitFlag>
+}
+
+/// One WAL entry of a commit group.
+priv struct Planned {
+    signal: olly.core.Signal
+    rows: olly.core.RowBuf
+}
+
+/// Where a waiting batch went: rows `offset..` of `plan[entry]`.
+priv struct Place {
+    ticket: u64
+    turn: Shared<std.sync.WaitFlag>
+    entry: u64
+    offset: u64
+}
+
+priv fn ingest_batch(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck needs { std.sys.Fs } fails { olly.engine.IngestError } {
+    let n = rows.len()
+    if n == 0 { return olly.engine.IngestAck { rows: 0, first_seq: 0 } }
+    let Admitted { ticket, lead, turn } = admit(core, signal, move rows)?
+    let out = if lead { lead_group(core, ticket) } else { follow(core, ticket, turn) }
+    turn.release()
+    match out {
+        .Stored { first_seq } => olly.engine.IngestAck { rows: n, first_seq }
+        .Failed { why } => fail why.clone()
+        // `follow` never answers this.
+        .Lead => fail olly.engine.IngestError.Closed
+    }
+}
+
+priv const WAIT_NS: u64 = 1_000_000_000
+
+/// Sleeps until another caller has committed the batch, or commits it when the lead is passed on.
+priv fn follow(core: Core, ticket: u64, turn: Shared<std.sync.WaitFlag>) -> Outcome needs { std.sys.Fs } {
+    while !turn.with({ t => t.wait_timeout(WAIT_NS) }) {}
+    let o = core.pending.with { mut p => p.outcomes.remove(ticket) } ?? Outcome.Lead
+    if o is .Lead { lead_group(core, ticket) } else { o }
+}
+
+priv fn lead_group(core: Core, ticket: u64) -> Outcome needs { std.sys.Fs } {
+    core.writer.with { mut w => commit_group(core, mut w, ticket) }
+}
+
+/// Checks the ceilings and queues the batch.
+priv fn admit(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> Admitted fails { olly.engine.IngestError } {
+    let bytes = rows.byte_len()
+    if bytes > olly.wal.MAX_ENTRY_BYTES / 2 { fail olly.engine.IngestError.Io("the batch is larger than 1 GiB") }
+    // Segment time ranges are half-open, so this timestamp could not be flushed.
+    if rows.max_ts == std.i64.MAX { fail olly.engine.IngestError.Io("a timestamp is out of range") }
+    let (mem, disk) = core.view.with { v => (view_mem_bytes(v), v.wal_bytes + v.seg_bytes) }
+    let max_disk = core.cfg.max_disk_bytes
+    let full = max_disk > 0 && !core.cfg.evict_oldest && disk + bytes > max_disk
+    if full {
+        core.freeze_wanted.store(true, .SeqCst)
+        core.counters.with { mut c =>
+            c.rejected_disk_full += 1
+            c.read_only = true
+        }
+        fail olly.engine.IngestError.DiskFull("the disk ceiling is reached")
+    }
+    let admitted = core.pending.with { mut p =>
+        if mem + p.bytes + bytes > core.cfg.max_memory_bytes { return Option<Admitted>.None }
+        let ticket = p.next_ticket
+        let lead = !p.led
+        let turn = Shared.new(std.sync.WaitFlag.new())
+        p.next_ticket += 1
+        p.led = true
+        p.bytes += bytes
+        p.items.push_linear(Waiting { ticket, signal, rows: move rows, turn: turn.share() })
+        .Some(Admitted { ticket, lead, turn: move turn })
+    }
+    if move admitted is .Some(a) { return a }
+    core.freeze_wanted.store(true, .SeqCst)
+    core.counters.with { mut c => c.rejected_busy += 1 }
+    fail olly.engine.IngestError.Busy("the memory ceiling is reached")
+}
+
+/// Commits every waiting batch and returns the result of `ticket`, which is one of them.
+priv fn commit_group(core: Core, mut w: Writer, ticket: u64) -> Outcome needs { std.sys.Fs } {
+    let items = core.pending.with { mut p => std.mem.replace(mut p.items, Vec.new_linear()) }
+    let bytes: u64 = 0
+    let batches = items.len_linear()
+    for i in items.view_linear() { bytes += i.rows.byte_len() }
+    let places: Vec<Place> = Vec.new_linear()
+    let plan = plan_group(move items, mut places)
+    let r = try write_group(core, mut w, mut plan)
+    let first: Vec<u64> = []
+    for e in plan { first.push(e.rows.base_seq) }
+    let why: Option<olly.engine.IngestError> = .None
+    if r is .Err(e) {
+        why = .Some(count_failure(core, e, batches))
+    } else {
+        count_success(core, plan, batches)
+        publish(core, move plan)
+    }
+    let mine = settle(core, move places, first, why, bytes, ticket)
+    // The rows are stored either way. A failed rotation is tried again after the next commit.
+    if why is .None && generation_is_full(core) { rotate(core, mut w) ?? () }
+    mine
+}
+
+/// Merges small batches of the same signal into shared WAL entries. Batches keep their order.
+priv fn plan_group(move items: Vec<Waiting>, mut places: Vec<Place>) -> Vec<Planned> {
+    let plan: Vec<Planned> = []
+    // Per signal: the entry that still takes rows.
+    let open: [Option<u64>; 2] = [.None, .None]
+    items.drain_with { move item =>
+        let Waiting { ticket, signal, rows, turn } = move item
+        let s = signal.index()
+        if open[s] is .Some(e) {
+            let have = plan[e].rows.len()
+            if plan[e].rows.byte_len() + rows.byte_len() <= GROUP_ENTRY_BYTES && keys_fit(plan[e].rows, rows) {
+                append_rows(mut plan[e].rows, rows)
+                places.push_linear(Place { ticket, turn: move turn, entry: e, offset: have })
+                return
+            }
+        }
+        open[s] = .Some(plan.len())
+        places.push_linear(Place { ticket, turn: move turn, entry: plan.len(), offset: 0 })
+        plan.push(Planned { signal, rows: move rows })
+    }
+    plan
+}
+
+/// Assigns sequence numbers, writes the entries and syncs once. On failure nothing is stored.
+priv fn write_group(core: Core, mut w: Writer, mut plan: Vec<Planned>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.wal.is_broken() { w.wal.rollback()? }
+    if w.must_rotate { rotate(core, mut w)? }
+    // A failed group burns its numbers. Its entries may still be on disk when the rollback fails too,
+    // so reusing the numbers could give two rows the same one.
+    for e in mut plan {
+        e.rows.base_seq = w.next_seq
+        w.next_seq += e.rows.len()
+    }
+    let r = try write_entries(core, mut w.wal, plan)
+    if r is .Err(e) {
+        // When this fails the file stays marked as broken, and the next commit tries again.
+        w.wal.rollback() ?? ()
+        fail e
+    }
+}
+
+priv fn write_entries(core: Core, mut wal: olly.wal.Wal, plan: Vec<Planned>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in plan {
+        wal.append(e.signal, e.rows)
+        if wal.buffered() >= WAL_WRITE_BYTES { wal.write()? }
+    }
+    if wal.buffered() > 0 { wal.write()? }
+    wal.sync(sync_mode(core))?
+}
+
+priv fn sync_mode(core: Core) -> std.os.SyncMode { if core.cfg.stable_sync { .Stable } else { .Ordered } }
+
+/// `EDQUOT` on macOS and Linux. `std.os` has no constant for it.
+priv const EDQUOT_MACOS: i32 = 69
+priv const EDQUOT_LINUX: i32 = 122
+
+priv fn is_disk_full(e: std.sys.IoError) -> bool {
+    let .Other { code } = e.kind else { return false }
+    let quota = if std.os.target() is .MacOs { EDQUOT_MACOS } else { EDQUOT_LINUX }
+    code == std.os.ENOSPC || code == quota
+}
+
+priv fn count_failure(core: Core, e: std.sys.IoError, batches: u64) -> olly.engine.IngestError {
+    let full = is_disk_full(e)
+    core.counters.with { mut c =>
+        c.read_only = true
+        if full { c.rejected_disk_full += batches } else { c.ingest_io_errors += batches }
+    }
+    let why = "${e.path}: ${e.kind.message()}"
+    if full { olly.engine.IngestError.DiskFull("no space left: $why") } else { olly.engine.IngestError.Io(why) }
+}
+
+priv fn count_success(core: Core, plan: Vec<Planned>, batches: u64) {
+    core.counters.with { mut c =>
+        c.read_only = false
+        c.wal_syncs += 1
+        c.ingest_batches += batches
+        for e in plan {
+            c.ingest_bytes += e.rows.byte_len()
+            match e.signal {
+                .Logs => c.ingest_rows_logs += e.rows.len()
+                .Traces => c.ingest_rows_traces += e.rows.len()
+            }
+        }
+    }
+}
+
+/// Gives every caller of the group its result, passes the lead on, and returns the result of `ticket`.
+priv fn settle(core: Core, move places: Vec<Place>, first: Vec<u64>, why: Option<olly.engine.IngestError>, bytes: u64, ticket: u64) -> Outcome {
+    let mine = Outcome.Lead
+    let next = core.pending.with { mut p =>
+        p.bytes -= bytes
+        for x in places.view_linear() {
+            let o = if why is .Some(e) {
+                Outcome.Failed { why: e.clone() }
+            } else {
+                Outcome.Stored { first_seq: first[x.entry] + x.offset }
+            }
+            if x.ticket == ticket { mine = o } else { p.outcomes.insert(x.ticket, o) }
+        }
+        p.led = p.items.len_linear() > 0
+        if !p.led { return Option<Shared<std.sync.WaitFlag>>.None }
+        let head = p.items.view_linear()[0]
+        p.outcomes.insert(head.ticket, Outcome.Lead)
+        .Some(head.turn.share())
+    }
+    places.drain_with { move x =>
+        let Place { turn, .. } = move x
+        wake(move turn)
+    }
+    if move next is .Some(turn) { wake(move turn) }
+    mine
+}
+
+priv fn wake(move turn: Shared<std.sync.WaitFlag>) {
+    turn.with { t => t.notify_all() }
+    turn.release()
+}
+
+/// Makes stored entries visible, then offers their rows to the live tails.
+priv fn publish(core: Core, move plan: Vec<Planned>) {
+    let tailing = core.tail_count.load(.SeqCst) > 0
+    let fresh: Vec<Fresh> = Vec.new_linear()
+    for e in move plan {
+        let Planned { signal, rows } = move e
+        let wal_bytes = olly.wal.entry_len(rows)
+        let new_rows = rows.len()
+        let (merged, absorbed) = absorb_neighbours(core, signal, move rows)
+        let from = merged.len() - new_rows
+        let min_ts = merged.min_ts
+        let max_ts = merged.max_ts
+        let b = batch_new(signal, move merged)
+        if tailing { fresh.push_linear(Fresh { batch: batch_share(b), from }) }
+        let old = core.view.with { mut v =>
+            let gone = pop_batches(mut v.active, absorbed)
+            memgen_push(mut v.active, move b, min_ts, max_ts)
+            v.active.wal_bytes += wal_bytes
+            v.wal_bytes += wal_bytes
+            gone
+        }
+        batches_release(move old)
+    }
+    if tailing { feed_tails(core, fresh) }
+    fresh.drain_with { move f =>
+        let Fresh { batch, .. } = move f
+        batch_release(move batch)
+    }
+}
+
+/// Merges `rows` with the batches just before it in the memtable, so that many small commits do not
+/// leave many small batches. Returns the merged rows and how many batches they replace. A batch is
+/// taken only when it is at most twice as large, so each row is copied O(log n) times.
+priv fn absorb_neighbours(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> (olly.core.RowBuf, u64) {
+    let cur = move rows
+    let taken: u64 = 0
+    // Only the holder of the writer lock changes the active generation, so the batches found here
+    // are still the last ones when `publish` replaces them.
+    while neighbour(core, signal, cur, taken) is .Some(prev) {
+        let merged = prev.rows.with { p =>
+            if keys_fit(p, cur) {
+                let m = p.clone()
+                append_rows(mut m, cur)
+                Option<olly.core.RowBuf>.Some(m)
+            } else {
+                Option<olly.core.RowBuf>.None
+            }
+        }
+        batch_release(move prev)
+        let .Some(m) = merged else { break }
+        cur = m
+        taken += 1
+    }
+    (cur, taken)
+}
+
+priv fn neighbour(core: Core, signal: olly.core.Signal, cur: olly.core.RowBuf, taken: u64) -> Option<Batch> {
+    let len = cur.len()
+    let bytes = cur.byte_len()
+    core.view.with { v =>
+        let all = v.active.batches.view_linear()
+        if taken >= all.len() { return Option<Batch>.None }
+        let b = all[all.len() - 1 - taken]
+        let fits = b.len <= 2 * len && b.len + len <= MERGE_ROWS && b.bytes + bytes <= MERGE_BYTES
+        if fits && b.signal == signal && b.base_seq + b.len == cur.base_seq { .Some(batch_share(b)) } else { .None }
+    }
+}
+
+/// Takes the last `n` batches out of `g`. Their rows come back in the batch that replaces them, so the
+/// time range stays right.
+priv fn pop_batches(mut g: MemGen, n: u64) -> Vec<Batch> {
+    let out: Vec<Batch> = Vec.new_linear()
+    for _ in 0..n {
+        if (try g.batches.pop_linear()).ok() is .Some(b) {
+            g.rows -= b.len
+            g.bytes -= b.bytes
+            out.push_linear(move b)
+        }
+    }
+    out
+}
+
+// ---- rotation ----
+
+priv fn generation_is_full(core: Core) -> bool {
+    let max_bytes = std.num.min(core.cfg.memtable_bytes, core.cfg.max_memory_bytes / 2)
+    // Leaves the disk ceiling room for segments: only rows in segments can be evicted.
+    if core.cfg.max_disk_bytes > 0 { max_bytes = std.num.min(max_bytes, core.cfg.max_disk_bytes / 4) }
+    core.view.with { v =>
+        let g = v.active
+        g.rows > 0 && (g.bytes >= max_bytes || g.rows >= core.cfg.memtable_rows || g.batches.len_linear() >= MAX_BATCHES)
+    }
+}
+
+/// Freezes the active generation and starts the next one. Does nothing when no row is waiting.
+priv fn rotate(core: Core, mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if core.view.with({ v => v.active.rows == 0 }) { return }
+    if w.wal.is_broken() { w.wal.rollback()? }
+    // The file must have no torn tail once it is not the newest one any more.
+    if !core.cfg.stable_sync { w.wal.sync(.Stable)? }
+    let gen = w.wal.gen + 1
+    let r = try olly.wal.Wal.create(core.wal_dir, gen, w.next_seq)
+    match move r {
+        .Ok(next) => {
+            let old = std.mem.replace(mut w.wal, move next)
+            old.close()
+        }
+        .Err(e) => {
+            w.must_rotate = !remove_new_wal(core, gen)
+            fail e
+        }
+    }
+    w.must_rotate = false
+    core.view.with { mut v =>
+        let next = memgen_new(gen)
+        next.wal_bytes = olly.wal.HEADER_LEN
+        v.wal_bytes += olly.wal.HEADER_LEN
+        let old = std.mem.replace(mut v.active, move next)
+        v.frozen.push_linear(move old)
+    }
+}
+
+/// Removes what a failed rotation left behind. True when it is certain that no newer file remains.
+priv fn remove_new_wal(core: Core, gen: u64) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(core.wal_dir, olly.wal.file_name(gen))
+    let r = try std.sys.Fs.remove(path)
+    if r is .Err(e) && !(e.kind is .NotFound) { return false }
+    (try olly.wal.sync_dir(core.wal_dir)).is_ok()
+}

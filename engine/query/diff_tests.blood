@@ -1,0 +1,76 @@
+namespace olly.query
+
+// Gate 1: the engine against the oracle on random data and random queries. A plain `blood test` runs
+// 8 seeds. For a deep run: blood test query -k differential --seeds 0:2000 --engine native --release
+
+priv fn signal_of(seed: u64) -> olly.core.Signal { olly.core.Signal.from_index(seed % 2) }
+
+test "differential: random queries equal the oracle" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let recs = olly.oracle.gen_records(seed, r.range_u64(0, 400), signal_of(seed))
+        let w = scatter(dir, recs, signal_of(seed), seed)?
+        defer close_world(move w)
+        let bad: u64 = 0
+        for i in 0..60 {
+            let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, i), recs, signal_of(seed))
+            let cutoff = if recs.len() > 0 && i % 5 == 0 { recs[r.below(recs.len())].ts } else { std.i64.MIN }
+            if !agrees(q, recs, w, cutoff) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}
+
+test "differential: paging with cursors walks every row once" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = olly.oracle.gen_records(seed, 200, signal_of(seed))
+        let w = scatter(dir, recs, signal_of(seed), seed)?
+        defer close_world(move w)
+        for i in 0..8 {
+            let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, i), recs, signal_of(seed))
+            q.aggs = []
+            q.cursor = .None
+            q.order_desc = i % 2 == 0
+            q.limit = 1000
+            let pats = olly.api.Patterns.compile(q.patterns)?
+            let want = [x.seq for x in olly.oracle.run_rows(recs, q, std.i64.MIN)?.rows]
+            q.limit = i + 1
+            let got: Vec<u64> = []
+            loop {
+                let page = (try run_rows(q, pats, w.mem, w.segs, Ctl {})).ok()
+                assert page.is_some()
+                let .Some(p) = page else { break }
+                for x in p.rows { got.push(x.seq) }
+                q.cursor = p.next
+                if p.next.is_none() { break }
+            }
+            assert got == want
+        }
+    }
+}
+
+test "differential: large row groups and batches" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let signal = signal_of(seed)
+        // 9000 rows in a segment of three row groups, and 3000 in one batch.
+        let recs = olly.oracle.gen_records(seed, 12_000, signal)
+        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move w)
+        let s = write_seg(dir, "big.seg", signal, [batch_of(recs[..9000])], 4000)?
+        w.segs.push_linear(s)
+        w.mem.push_linear(std.sync.Shared.new(batch_of(recs[9000..])))
+        let bad: u64 = 0
+        for i in 0..12 {
+            let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, i), recs, signal)
+            if i % 3 == 0 { q.filter = olly.core.Filter.True }
+            if !agrees(q, recs, w, std.i64.MIN) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}

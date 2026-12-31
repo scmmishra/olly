@@ -1,0 +1,155 @@
+namespace olly.server
+
+// `/metrics` and `/stats`.
+
+priv enum StatValue {
+    U(u64)
+    I(i64)
+    B(bool)
+}
+
+/// One field of `olly.engine.Stats`. Both `/stats` and `/metrics` are written from this list.
+priv struct StatField {
+    name: str
+    /// True for totals since start, false for current values.
+    counter: bool
+    value: StatValue
+}
+
+priv fn total(name: str, v: u64) -> StatField { StatField { name: name.clone(), counter: true, value: StatValue.U(v) } }
+priv fn gauge(name: str, v: u64) -> StatField { StatField { name: name.clone(), counter: false, value: StatValue.U(v) } }
+
+priv fn stat_fields(s: olly.engine.Stats) -> Vec<StatField> {
+    [
+        total("ingest_batches", s.ingest_batches),
+        total("ingest_rows_logs", s.ingest_rows_logs),
+        total("ingest_rows_traces", s.ingest_rows_traces),
+        total("ingest_bytes", s.ingest_bytes),
+        total("rejected_busy", s.rejected_busy),
+        total("rejected_disk_full", s.rejected_disk_full),
+        total("ingest_io_errors", s.ingest_io_errors),
+        total("wal_syncs", s.wal_syncs),
+        total("flushes", s.flushes),
+        total("flush_errors", s.flush_errors),
+        total("integrity_errors", s.integrity_errors),
+        total("deleted_segments", s.deleted_segments),
+        total("queries", s.queries),
+        total("query_errors", s.query_errors),
+        total("tail_dropped", s.tail_dropped),
+        gauge("memtable_rows", s.memtable_rows),
+        gauge("memtable_bytes", s.memtable_bytes),
+        gauge("frozen_generations", s.frozen_generations),
+        gauge("segments", s.segments),
+        gauge("segment_rows", s.segment_rows),
+        gauge("wal_bytes", s.wal_bytes),
+        gauge("segment_bytes", s.segment_bytes),
+        gauge("active_queries", s.active_queries),
+        gauge("tail_subscribers", s.tail_subscribers),
+        StatField { name: "min_ts", counter: false, value: StatValue.I(s.min_ts) },
+        StatField { name: "max_ts", counter: false, value: StatValue.I(s.max_ts) },
+        StatField { name: "read_only", counter: false, value: StatValue.B(s.read_only) },
+    ]
+}
+
+priv fn stats_json(s: olly.engine.Stats) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in stat_fields(s) {
+        out.push_str(if out.len() == 0 { "{\"" } else { ",\"" })
+        out.push_str(f.name)
+        out.push_str("\":")
+        match f.value {
+            .U(v) => out.push_u64(v)
+            .I(v) => out.push_i64(v)
+            .B(v) => out.push_str(if v { "true" } else { "false" })
+        }
+    }
+    out.push_byte('}')
+    out
+}
+
+/// Engine series are named `olly_<field>`, with `_total` added to counters.
+/// Series of the HTTP server start with `olly_http_`.
+priv fn metrics_text(s: olly.engine.Stats, c: Counters) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in stat_fields(s) {
+        let v = match f.value {
+            .U(v) => "$v"
+            .I(v) => "$v"
+            .B(v) => if v { "1" } else { "0" }
+        }
+        let name = if f.counter { "olly_${f.name}_total" } else { "olly_${f.name}" }
+        type_line(name, if f.counter { "counter" } else { "gauge" }, mut out)
+        sample(name, "", v, mut out)
+    }
+    put_ingest(c, mut out)
+    put_queries(c, mut out)
+    one("olly_http_tail_streams", "gauge", c.tail_streams, mut out)
+    one("olly_http_tail_events_total", "counter", c.tail_events, mut out)
+    one("olly_http_tail_dropped_rows_total", "counter", c.tail_dropped, mut out)
+    one("olly_http_tick_failures_total", "counter", c.tick_failures, mut out)
+    one("process_resident_memory_bytes", "gauge", c.rss_bytes, mut out)
+    out
+}
+
+priv fn put_ingest(c: Counters, mut out: std.bytes.Bytes) {
+    put_ingest_family("olly_http_ingest_requests_total", c, { i => i.requests }, mut out)
+    put_ingest_family("olly_http_ingest_bytes_total", c, { i => i.bytes }, mut out)
+    put_ingest_family("olly_http_ingest_errors_total", c, { i => i.errors }, mut out)
+    put_ingest_family("olly_http_ingest_rejected_rows_total", c, { i => i.rejected_rows }, mut out)
+    let name = "olly_http_ingest_refused_total"
+    type_line(name, "counter", mut out)
+    sample(name, "status=\"429\"", "${c.refused_429}", mut out)
+    sample(name, "status=\"503\"", "${c.refused_503}", mut out)
+    sample(name, "status=\"507\"", "${c.refused_507}", mut out)
+}
+
+priv fn put_ingest_family(name: str, c: Counters, pick: IngestCount -> u64, mut out: std.bytes.Bytes) {
+    type_line(name, "counter", mut out)
+    for i in 0..c.ingest.len() {
+        let signal = olly.core.Signal.from_index(i / FORMAT_COUNT).name()
+        let format = Format.name(i % FORMAT_COUNT)
+        sample(name, "signal=\"$signal\",format=\"$format\"", "${pick(c.ingest[i])}", mut out)
+    }
+}
+
+priv fn put_queries(c: Counters, mut out: std.bytes.Bytes) {
+    one("olly_http_queries_refused_total", "counter", c.queries_refused, mut out)
+    type_line("olly_http_query_errors_total", "counter", mut out)
+    for i in 0..c.queries.len() {
+        sample("olly_http_query_errors_total", "kind=\"${QueryKind.name(i)}\"", "${c.queries[i].errors}", mut out)
+    }
+    type_line("olly_http_query_seconds", "histogram", mut out)
+    for i in 0..c.queries.len() {
+        let kind = "kind=\"${QueryKind.name(i)}\""
+        let below: u64 = 0
+        for b in 0..LATENCY_MS.len() {
+            below += c.queries[i].buckets[b]
+            let bound = LATENCY_MS[b].to_f64() / 1000.0
+            sample("olly_http_query_seconds_bucket", "$kind,le=\"$bound\"", "$below", mut out)
+        }
+        sample("olly_http_query_seconds_bucket", "$kind,le=\"+Inf\"", "${c.queries[i].count}", mut out)
+        sample("olly_http_query_seconds_sum", kind, "${c.queries[i].sum_ns.to_f64() / 1000000000.0}", mut out)
+        sample("olly_http_query_seconds_count", kind, "${c.queries[i].count}", mut out)
+    }
+}
+
+priv fn one(name: str, kind: str, v: u64, mut out: std.bytes.Bytes) {
+    type_line(name, kind, mut out)
+    sample(name, "", "$v", mut out)
+}
+
+priv fn type_line(name: str, kind: str, mut out: std.bytes.Bytes) {
+    out.push_str("# TYPE $name $kind\n")
+}
+
+priv fn sample(name: str, labels: str, value: str, mut out: std.bytes.Bytes) {
+    out.push_str(name)
+    if labels.len() > 0 {
+        out.push_byte('{')
+        out.push_str(labels)
+        out.push_byte('}')
+    }
+    out.push_byte(' ')
+    out.push_str(value)
+    out.push_byte('\n')
+}

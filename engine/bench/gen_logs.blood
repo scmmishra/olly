@@ -1,0 +1,198 @@
+namespace olly.bench
+
+/// Neighbouring lines come from one pod in runs of this length, as when a pod logs one request.
+/// SDKs export runs of up to 512, so real streams are easier to compress in this respect.
+pub const LOG_RUN: u64 = 8
+
+/// Of 100 runs, how many log requests that are traced, and of 100 lines in them, how many carry the ids.
+priv const TRACED_RUNS: u64 = 40
+priv const TRACED_LINES: u64 = 83
+
+priv const LATE_ONE_IN: u64 = 100
+
+/// Mean spans per trace.
+priv const SPANS_PER_TRACE: u64 = 8
+
+@derive(Copy, Eq)
+priv enum Rare {
+    No
+    Phrase
+    Token
+}
+
+/// Whether log line `i` carries the rare phrase or the rare token.
+@inline
+priv fn rare_of(seed: u64, i: u64) -> Rare {
+    match word(seed, SALT_RARE, i) % RARE_ONE_IN {
+        0 => Rare.Phrase
+        1 => Rare.Token
+        _ => Rare.No
+    }
+}
+
+/// Number of traces in the span stream. The last ones can be incomplete.
+pub fn GenConfig.traces(c: GenConfig) -> u64 { std.num.max(c.span_rows / SPANS_PER_TRACE, 1) }
+
+priv fn pick_service(mut r: std.rand.Rng) -> u64 {
+    let left = pick(mut r, WEIGHT_SUM)
+    let s: u64 = 0
+    while left >= SERVICES[s].weight {
+        left -= SERVICES[s].weight
+        s += 1
+    }
+    s
+}
+
+priv fn Gen.pick_template(g: Gen, svc: u64, mut r: std.rand.Rng) -> u64 {
+    let left = pick(mut r, g.template_weight[svc])
+    let t = g.first_template[svc]
+    while left >= TEMPLATES[t].weight {
+        left -= TEMPLATES[t].weight
+        t += 1
+    }
+    t
+}
+
+priv fn severity_text(n: u8) -> str {
+    match n {
+        DEBUG => "DEBUG"
+        INFO => "INFO"
+        WARN => "WARN"
+        _ => "ERROR"
+    }
+}
+
+/// An HTTP status that fits the severity of its line.
+priv fn pick_status(sev: u8, mut r: std.rand.Rng) -> u64 {
+    let ok: [u64; 8] = [200, 200, 200, 200, 200, 201, 204, 304]
+    let refused: [u64; 8] = [400, 401, 403, 404, 404, 404, 409, 429]
+    let failed: [u64; 8] = [500, 500, 502, 503, 503, 503, 504, 504]
+    let k = pick(mut r, 8)
+    match sev {
+        WARN => refused[k]
+        ERROR => failed[k]
+        _ => ok[k]
+    }
+}
+
+/// A long-tailed duration from 50 us to about 1.6 s.
+priv fn pick_micros(mut r: std.rand.Rng) -> u64 {
+    let base: u64 = 50 << pick(mut r, 14)
+    base + pick(mut r, base)
+}
+
+priv fn fill_log(g: Gen, i: u64, mut row: Row) {
+    let run = i / LOG_RUN
+    let shared = rng_of(g.seed, SALT_BLOCK, run)
+    let svc = pick_service(mut shared)
+    row.pod = g.first_pod[svc] + pick(mut shared, SERVICES[svc].pods)
+    let r = rng_of(g.seed, SALT_LOG, i)
+    row.ts = slot_ts(g, i, r.unit())
+    if pick(mut r, LATE_ONE_IN) == 0 { row.ts = clamp_ts(g, row.ts - r.range_i64(0, MAX_LATE_NS)) }
+    row.dur = 0
+    row.num2 = 0
+    row.parent_id = 0
+    row.has_trace = pick(mut shared, 100) < TRACED_RUNS && pick(mut r, 100) < TRACED_LINES
+    if row.has_trace {
+        // The trace that runs at about the same time.
+        let runs = g.cfg.rows / LOG_RUN + 1
+        let share = run.to_f64() / runs.to_f64()
+        set_trace(g, mut row, std.num.min((share * g.cfg.traces().to_f64()).to_u64(), g.cfg.traces() - 1))
+        row.span_id = r.next() | 1
+    }
+    let t = g.pick_template(svc, mut r)
+    row.template = t
+    row.num1 = TEMPLATES[t].sev
+    row.name.push_str(severity_text(row.num1))
+    let v = Vars {
+        ts: row.ts, pod: row.pod, route: pick(mut r, ROUTES.len()), status: pick_status(row.num1, mut r),
+        user: pick(mut r, USERS), micros: pick_micros(mut r), error: pick(mut r, ERROR_TYPES.len()),
+    }
+    let rare = rare_of(g.seed, i)
+    if rare is .Phrase {
+        row.body.push_str(RARE_PHRASE)
+    } else {
+        expand(g, TEMPLATES[t].text, v, mut r, mut row.body, mut row.request_id)
+        if rare is .Token {
+            row.body.push_str(" core=")
+            row.body.push_str(RARE_TOKEN)
+        }
+    }
+    log_attrs(mut row, TEMPLATES[t].shape, svc, v, mut r)
+}
+
+priv fn put_user(mut row: Row, key: u8, user: u64) {
+    let at = row.text.len()
+    row.text.push_str("usr_")
+    row.text.push_u64(user)
+    end_text(mut row, key, at)
+}
+
+priv fn put_ip(mut row: Row, key: u8, mut r: std.rand.Rng) {
+    let at = row.text.len()
+    push_ip(mut row.text, mut r)
+    end_text(mut row, key, at)
+}
+
+priv fn put_millis(mut row: Row, micros: u64) { put_float(mut row, K_DURATION, micros.to_f64() / 1000.0) }
+
+priv fn log_attrs(mut row: Row, shape: Shape, svc: u64, v: Vars, mut r: std.rand.Rng) {
+    match shape {
+        .Http => {
+            put_text(mut row, K_METHOD, ROUTES[v.route].method)
+            put_int(mut row, K_STATUS, v.status)
+            put_text(mut row, K_ROUTE, ROUTES[v.route].route)
+            if pick(mut r, 10) < 6 { put_user(mut row, K_USER, v.user) }
+            put_millis(mut row, v.micros)
+            if pick(mut r, 2) == 0 { put_ip(mut row, K_CLIENT, mut r) }
+        }
+        .Rpc => {
+            put_text(mut row, K_RPC_SERVICE, SERVICES[svc].scope)
+            put_text(mut row, K_RPC_METHOD, RPC_METHODS[pick(mut r, RPC_METHODS.len())])
+            put_int(mut row, K_GRPC_STATUS, if row.num1 < WARN { 0 } else { 2 + pick(mut r, 13) })
+            put_millis(mut row, v.micros)
+            put_int(mut row, K_THREAD, 1 + pick(mut r, 200))
+        }
+        .Db => {
+            put_text(mut row, K_DB_SYSTEM, "postgresql")
+            put_text(mut row, K_DB_OPERATION, DB_OPERATIONS[pick(mut r, DB_OPERATIONS.len())])
+            put_millis(mut row, v.micros)
+            put_int(mut row, K_DB_ROWS, pick(mut r, 500))
+        }
+        .Cache => {
+            put_text(mut row, K_DB_SYSTEM, "valkey")
+            put_text(mut row, K_DB_OPERATION, VALKEY_COMMANDS[pick(mut r, VALKEY_COMMANDS.len())])
+            put_bool(mut row, K_CACHE_HIT, pick(mut r, 100) < 82)
+            put_millis(mut row, v.micros)
+            put_int(mut row, K_THREAD, 1 + pick(mut r, 200))
+        }
+        .Msg => {
+            put_text(mut row, K_DESTINATION, "orders")
+            put_int(mut row, K_PARTITION, pick(mut r, 12))
+            put_int(mut row, K_OFFSET, r.next() >> 38)
+        }
+        .Fault => {
+            put_text(mut row, K_ERROR_TYPE, ERROR_TYPES[v.error])
+            put_int(mut row, K_THREAD, 1 + pick(mut r, 200))
+            put_user(mut row, K_USER, v.user)
+        }
+        .Text => {
+            put_text(mut row, K_LOGGER, SERVICES[svc].scope)
+            put_int(mut row, K_THREAD, 1 + pick(mut r, 200))
+            put_text(mut row, K_IOSTREAM, if row.num1 < WARN { "stdout" } else { "stderr" })
+            if pick(mut r, 2) == 0 { put_user(mut row, K_USER, v.user) }
+        }
+    }
+    if pick(mut r, 10) < 3 {
+        let code = 1000 + pick(mut r, 60)
+        if svc % 2 == 0 {
+            put_int(mut row, K_EVENT_CODE, code)
+        } else {
+            let at = row.text.len()
+            row.text.push_byte('E')
+            row.text.push_u64(code)
+            end_text(mut row, K_EVENT_CODE, at)
+        }
+    }
+    if pick(mut r, 1000) < 5 { put_text(mut row, K_RETRY_REASON, RETRY_REASONS[pick(mut r, RETRY_REASONS.len())]) }
+}

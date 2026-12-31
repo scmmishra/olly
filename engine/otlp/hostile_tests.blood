@@ -1,0 +1,218 @@
+namespace olly.otlp
+
+priv const ALL: [Format; 5] = [Format.LogsProto, Format.TracesProto, Format.LogsJson, Format.TracesJson, Format.Ndjson]
+
+/// Decodes untrusted bytes. Checks that the counts match the builder, that a failure leaves no rows,
+/// and that every stored row can be read back and holds valid UTF-8.
+priv fn check_survives(f: Format, d: [u8]) -> Option<Decoded> {
+    let rb = olly.core.RowBuilder.new()
+    let got: Option<Decoded> = .None
+    try {
+        got = .Some(decode_as(f, d, any_time(), mut rb)?)
+    } catch {
+        BadPayload { msg } => {
+            assert msg.len() > 0
+            assert rb.len() == 0 && rb.buf.data.len() == 0
+        },
+    }
+    if got is .Some(g) {
+        assert g.accepted == rb.len()
+        assert (g.rejected == 0) == g.reason.is_empty()
+    }
+    let b = rb.finish()
+    for i in 0..b.len() {
+        assert b.service(i).is_valid_utf8() && b.name(i).is_valid_utf8() && b.body(i).is_valid_utf8()
+        let c = b.attrs(i)
+        while b.attr_next(mut c) is .Some(a) {
+            assert a.key.to_u64() < b.keys.len()
+            if a.ty == olly.core.T_STR { assert b.attr_str(a).is_valid_utf8() }
+        }
+    }
+    got
+}
+
+priv fn valid_payload(f: Format) -> Vec<u8> {
+    let spans = f is .TracesProto | .TracesJson
+    encode_as(f, if spans { span_records() } else { log_records() })
+}
+
+test "a payload cut at any byte does not trap" {
+    for f in ALL {
+        let d = valid_payload(f)
+        let json = f is .LogsJson | .TracesJson
+        let whole = check_survives(f, d)
+        assert whole.is_some()
+        for n in 0..d.len() {
+            // A cut between two protobuf groups or two NDJSON lines leaves a valid shorter payload.
+            if check_survives(f, d[0..n]) is .Some(g) {
+                assert !json
+                if whole is .Some(w) { assert g.accepted <= w.accepted }
+            }
+        }
+    }
+    let nested = logs_payload([nested_log()])
+    for n in 1..nested.len() { assert check_survives(Format.LogsProto, nested[0..n]).is_none() }
+}
+
+test "a record cut at any byte does not affect the others" {
+    let whole = nested_log()
+    for n in 0..whole.len() {
+        let d = logs_payload([good_log(NOW, "a"), whole[0..n].to_vec(), good_log(NOW, "b")])
+        let rb = olly.core.RowBuilder.new()
+        let got = decode_logs_proto(d, wide(), mut rb)?
+        assert got.accepted + got.rejected == 3
+        let b = rb.finish()
+        assert b.record(0).body == "a" && b.record(b.len() - 1).body == "b"
+    }
+}
+
+test "random bytes do not trap" (seed: u64, mut t: std.Tape) {
+    let d = t.bytes(300)
+    for f in ALL { let _ = check_survives(f, d) }
+    assert true
+}
+
+test "damaged payloads do not trap" (seed: u64, mut t: std.Tape) {
+    for f in ALL {
+        let d = valid_payload(f)
+        for _ in 0..1 + t.pick(4) {
+            let at = t.pick(d.len())
+            d[at] = t.pick(256).to_u8()
+        }
+        let _ = check_survives(f, d)
+    }
+    let n = logs_payload([nested_log(), nested_log()])
+    for _ in 0..1 + t.pick(4) {
+        let at = t.pick(n.len())
+        n[at] = t.pick(256).to_u8()
+    }
+    let _ = check_survives(Format.LogsProto, n)
+    assert true
+}
+
+/// A LogRecord whose body is `levels` AnyValues inside each other.
+priv fn deep_log(levels: u64) -> Vec<u8> {
+    let any: Vec<u8> = []
+    for _ in 1..levels {
+        let arr = proto.Writer.new()
+        arr.message(1, any)
+        let w = proto.Writer.new()
+        w.message(5, arr.finish())
+        any = w.finish()
+    }
+    let w = proto.Writer.new()
+    w.fixed64(1, NOW.to_u64())
+    let kv = w.begin_message(6)
+    w.string(1, "deep")
+    w.message(2, any)
+    w.end_message(6, kv)
+    w.finish()
+}
+
+priv fn deep_json(levels: u64) -> str {
+    let v = "{\"intValue\":1}"
+    for _ in 1..levels { v = "{\"arrayValue\":{\"values\":[$v]}}" }
+    "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$NOW\",\"body\":$v}]}]}]}"
+}
+
+test "nesting is limited" {
+    // The innermost value of deep_log is empty, so it is not a level of its own.
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_logs_proto(logs_payload([deep_log(33), deep_log(34), deep_log(3000)]), wide(), mut rb)?
+    assert got.accepted == 1 && got.rejected == 2
+    assert got.reason == "value is nested deeper than 32 levels"
+    let rj = olly.core.RowBuilder.new()
+    assert decode_logs_json(deep_json(32), wide(), mut rj)?.accepted == 1
+    let over = decode_logs_json(deep_json(33), wide(), mut rj)?
+    assert over.rejected == 1 && over.reason == "value is nested deeper than 32 levels"
+    assert check_survives(Format.LogsJson, deep_json(5000)).is_none()
+    let line = "{\"a\":".repeat(5000)
+    let _ = check_survives(Format.Ndjson, line)
+}
+
+test "huge lengths and counts do not trap" {
+    // Field 1, length 2^63 and 2^64-1.
+    assert check_survives(Format.LogsProto, b"\x0a\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01").is_none()
+    assert check_survives(Format.LogsProto, b"\x0a\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01").is_none()
+    assert check_survives(Format.LogsProto, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff").is_none()
+    let w = proto.Writer.new()
+    w.fixed64(1, std.u64.MAX)
+    let v = proto.Writer.new()
+    v.fixed64(1, NOW.to_u64())
+    v.int64(2, std.i64.MIN)
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_logs_proto(logs_payload([w.finish(), v.finish()]), any_time(), mut rb)?
+    assert got.accepted == 1 && got.rejected == 1
+    assert rb.finish().num1(0) == 0
+}
+
+test "long names are cut between characters" {
+    let long = "é".repeat(40_000)
+    let rs = [olly.core.Record { ts: NOW, service: long.clone(), name: long.clone(), body: long.clone() }]
+    let rb = olly.core.RowBuilder.new()
+    let _ = decode_logs_proto(encode_as(Format.LogsProto, rs), wide(), mut rb)?
+    let b = rb.finish()
+    assert b.service(0).len() == 65534 && b.service(0).is_valid_utf8()
+    assert b.name(0).len() == 65534
+    assert b.body(0).len() == 80_000
+}
+
+test "attribute limits reject the record" {
+    let long = "k".repeat(4097)
+    let keys = std.bytes.Bytes.new()
+    keys.push_str("{\"$long\":1}\n{\"a\":")
+    keys.push_str("{\"b\":1}}\n")
+    let rb = olly.core.RowBuilder.new()
+    let got = decode_ndjson(keys, wide(), mut rb)?
+    assert got.accepted == 1 && got.rejected == 1
+
+    // 70000 distinct keys, one per line: a key past the table limit must not get another key's id.
+    let many = std.bytes.Bytes.new()
+    for i in 0..70_000 { many.push_str("{\"k$i\":$i}\n") }
+    let rm = olly.core.RowBuilder.new()
+    let g = decode_ndjson(many, wide(), mut rm)?
+    assert g.accepted == olly.core.MAX_KEYS && g.rejected == 70_000 - olly.core.MAX_KEYS
+    let b = rm.finish()
+    let last = b.record(b.len() - 1)
+    assert last.attrs[0].key == "k65534"
+
+    // 70000 attributes on one record.
+    let w = proto.Writer.new()
+    w.fixed64(1, NOW.to_u64())
+    for _ in 0..70_000 { write_kv(mut w, 6, "k", .Int(1)) }
+    let ra = olly.core.RowBuilder.new()
+    assert decode_logs_proto(logs_payload([w.finish()]), wide(), mut ra)?.rejected == 1
+}
+
+test "a body over 4 MiB decodes" {
+    let rs = [olly.core.Record { ts: NOW, body: "x".repeat(6_000_000) }]
+    let rb = olly.core.RowBuilder.new()
+    assert decode_logs_proto(encode_as(Format.LogsProto, rs), wide(), mut rb)?.accepted == 1
+}
+
+test "decoding protobuf does not allocate per row" {
+    let one = bench_payload(1)
+    let ten = bench_payload(10)
+    assert decode_allocs(ten) < decode_allocs(one) + 100
+}
+
+priv fn bench_payload(copies: u64) -> Vec<u8> {
+    let rs: Vec<olly.core.Record> = []
+    for _ in 0..copies { rs.append_move(bench_logs()) }
+    encode_as(Format.LogsProto, rs)
+}
+
+priv fn decode_allocs(d: [u8]) -> u64 {
+    let rb = olly.core.RowBuilder.new()
+    let before = std.perf.heap_allocs()
+    assert rows_of(try decode_logs_proto(d, bench_limits(), mut rb)) > 0
+    std.perf.heap_allocs() - before
+}
+
+test "a row the store cannot hold is rejected alone, however long the lookback" {
+    let rb = olly.core.RowBuilder.new()
+    let body = "{\"ts\":9223372036854775807}\n{\"ts\":9223372036854775806}\n"
+    let d = decode_ndjson(body, Limits { now_ns: 1, lookback_ns: std.i64.MAX }, mut rb)?
+    assert d.accepted == 1 && d.rejected == 1
+    assert rb.finish().max_ts == std.i64.MAX - 1
+}

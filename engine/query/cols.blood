@@ -1,0 +1,346 @@
+namespace olly.query
+
+// Decoded columns of the row group being scanned. Every column is read at most once per row group,
+// and the buffers are reused for the next one. Each worker owns one `Scan`.
+
+priv struct IntSlot {
+    col: u32
+    data: olly.seg.IntCol
+}
+
+priv struct FloatSlot {
+    col: u32
+    data: olly.seg.FloatCol
+}
+
+priv struct BoolSlot {
+    col: u32
+    data: olly.seg.BoolCol
+}
+
+priv struct StrSlot {
+    col: u32
+    data: olly.seg.StrCol
+}
+
+priv struct IdSlot {
+    col: u32
+    data: olly.seg.IdCol
+}
+
+/// Slots `0..n_*` are valid for the current row group. Later ones are spare buffers.
+priv struct Scan {
+    sc: olly.seg.Scratch
+    bytes: Vec<u8> = []
+    ints: Vec<IntSlot> = []
+    n_ints: u64 = 0
+    floats: Vec<FloatSlot> = []
+    n_floats: u64 = 0
+    bools: Vec<BoolSlot> = []
+    n_bools: u64 = 0
+    strs: Vec<StrSlot> = []
+    n_strs: u64 = 0
+    ids: Vec<IdSlot> = []
+    n_ids: u64 = 0
+    trace: olly.seg.TraceCol
+    have_trace: bool = false
+    seq: Vec<u64> = []
+    have_seq: bool = false
+    /// Used for template-encoded bodies only.
+    body: olly.seg.BodyCol
+    have_templates: bool = false
+    have_ids: bool = false
+    have_vars: bool = false
+}
+
+priv fn new_scan() -> Scan {
+    let body = olly.seg.BodyCol.new()
+    body.is_template = true
+    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body }
+}
+
+/// Forgets the columns of the last row group and keeps the buffers.
+priv fn next_group(mut s: Scan) {
+    s.n_ints = 0
+    s.n_floats = 0
+    s.n_bools = 0
+    s.n_strs = 0
+    s.n_ids = 0
+    s.have_trace = false
+    s.have_seq = false
+    s.have_templates = false
+    s.have_ids = false
+    s.have_vars = false
+}
+
+priv fn io_error(path: str, kind: std.sys.IoKind) -> olly.core.QueryError {
+    let msg = "$path: $kind"
+    olly.core.QueryError.Io(msg)
+}
+
+priv fn damaged(msg: str) -> olly.core.QueryError { olly.core.QueryError.Integrity(msg.clone()) }
+
+/// Returns the slot of an integer column. `num1` and `num2` are widened to i64; `ts` is always present.
+priv fn need_int(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    for i in 0..s.n_ints {
+        if s.ints[i].col == col { return i }
+    }
+    let at = s.n_ints
+    if at == s.ints.len() { s.ints.push(IntSlot { col, data: olly.seg.IntCol {} }) }
+    s.ints[at].col = col
+    read_ints(mut s, seg, rg, col, at) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.n_ints = at + 1
+    at
+}
+
+priv fn read_ints(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32, at: u64) needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    if col == olly.seg.C_TS {
+        seg.read_ts(rg, mut s.sc, mut s.ints[at].data.vals)?
+    } else if col == olly.seg.C_NUM1 || col == olly.seg.C_NUM2 {
+        seg.read_u8(rg, col, mut s.sc, mut s.bytes)?
+        s.ints[at].data.vals.clear()
+        s.ints[at].data.vals.reserve(s.bytes.len())
+        for b in s.bytes { s.ints[at].data.vals.push(b.to_i64()) }
+    } else {
+        seg.read_int(rg, col, mut s.sc, mut s.ints[at].data)?
+        return
+    }
+    let rows = s.ints[at].data.vals.len()
+    s.ints[at].data.n_present = rows
+    set_all(mut s.ints[at].data.present, rows)
+}
+
+priv fn need_float(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    for i in 0..s.n_floats {
+        if s.floats[i].col == col { return i }
+    }
+    let at = s.n_floats
+    if at == s.floats.len() { s.floats.push(FloatSlot { col, data: olly.seg.FloatCol {} }) }
+    s.floats[at].col = col
+    seg.read_float(rg, col, mut s.sc, mut s.floats[at].data) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.n_floats = at + 1
+    at
+}
+
+priv fn need_bool(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    for i in 0..s.n_bools {
+        if s.bools[i].col == col { return i }
+    }
+    let at = s.n_bools
+    if at == s.bools.len() { s.bools.push(BoolSlot { col, data: olly.seg.BoolCol {} }) }
+    s.bools[at].col = col
+    seg.read_bool(rg, col, mut s.sc, mut s.bools[at].data) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.n_bools = at + 1
+    at
+}
+
+/// Any string column, and the body of a row group that does not use templates.
+priv fn need_str(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    for i in 0..s.n_strs {
+        if s.strs[i].col == col { return i }
+    }
+    let at = s.n_strs
+    if at == s.strs.len() { s.strs.push(StrSlot { col, data: olly.seg.StrCol.new() }) }
+    s.strs[at].col = col
+    seg.read_str(rg, col, mut s.sc, mut s.strs[at].data) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.n_strs = at + 1
+    at
+}
+
+/// `C_SPAN` or `C_PARENT`.
+priv fn need_id(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    for i in 0..s.n_ids {
+        if s.ids[i].col == col { return i }
+    }
+    let at = s.n_ids
+    if at == s.ids.len() { s.ids.push(IdSlot { col, data: olly.seg.IdCol {} }) }
+    s.ids[at].col = col
+    seg.read_id(rg, col, mut s.sc, mut s.ids[at].data) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.n_ids = at + 1
+    at
+}
+
+priv fn need_trace(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if s.have_trace { return }
+    seg.read_trace(rg, mut s.sc, mut s.trace) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.have_trace = true
+}
+
+priv fn need_seq(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if s.have_seq { return }
+    seg.read_seq(rg, mut s.sc, mut s.seq) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.have_seq = true
+}
+
+// ---- template-encoded bodies, read part by part ----
+
+priv fn need_templates(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if s.have_templates { return }
+    seg.read_templates(rg, mut s.sc, mut s.body.templates) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.have_templates = true
+}
+
+/// After this every id is at most the template count.
+priv fn need_template_ids(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if s.have_ids { return }
+    need_templates(mut s, seg, rg)?
+    seg.read_template_ids(rg, mut s.sc, mut s.body.ids) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    let hi: u32 = 0
+    for x in s.body.ids { hi = if x > hi { x } else { hi } }
+    if hi.to_u64() > s.body.templates.len() { fail damaged("${seg.path}: row group $rg: template id out of range") }
+    s.have_ids = true
+}
+
+priv fn need_vars(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if s.have_vars { return }
+    need_template_ids(mut s, seg, rg)?
+    read_vars(mut s, seg, rg) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    s.have_vars = true
+}
+
+priv fn read_vars(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    seg.read_body_vars(rg, mut s.sc, mut s.body.vars)?
+    olly.seg.first_vars(s.body.templates, s.body.ids, s.body.vars.len(), mut s.body.first_var)?
+}
+
+// ---- which columns hold a field ----
+
+// Column kinds. The first four are the `olly.core.T_*` tags.
+priv const K_BODY: u8 = 4
+priv const K_TRACE: u8 = 5
+priv const K_ID: u8 = 6
+
+/// One physical column of a field in one row group.
+@derive(Copy)
+priv struct Part {
+    kind: u8
+    col: u32
+}
+
+priv const NO_KIND: u8 = 255
+
+/// Column of a core field, or `NO_KIND` for an attribute.
+priv fn core_part(f: olly.core.Field) -> Part {
+    match f {
+        .Ts => Part { kind: olly.core.T_INT, col: olly.seg.C_TS }
+        .Dur => Part { kind: olly.core.T_INT, col: olly.seg.C_DUR }
+        .Num1 => Part { kind: olly.core.T_INT, col: olly.seg.C_NUM1 }
+        .Num2 => Part { kind: olly.core.T_INT, col: olly.seg.C_NUM2 }
+        .TraceId => Part { kind: K_TRACE, col: olly.seg.C_TRACE }
+        .SpanId => Part { kind: K_ID, col: olly.seg.C_SPAN }
+        .ParentId => Part { kind: K_ID, col: olly.seg.C_PARENT }
+        .Service => Part { kind: olly.core.T_STR, col: olly.seg.C_SERVICE }
+        .Name => Part { kind: olly.core.T_STR, col: olly.seg.C_NAME }
+        .Body => Part { kind: K_BODY, col: olly.seg.C_BODY }
+        .Attr(_) => Part { kind: NO_KIND, col: 0 }
+    }
+}
+
+/// The columns of row group `rg` that hold values of `f`. A row has a value in at most one of them.
+/// Empty when no row of the group has the field.
+priv fn parts_of(seg: olly.seg.Segment, rg: u64, q: olly.core.Query, f: olly.core.Field) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if f is .Attr(k) {
+        for ty in 0u8..4u8 {
+            if seg.attr_col(q.keys[k.to_u64()], ty) is .Some(col) {
+                if seg.chunk(rg, col).is_some() { out.push(Part { kind: ty, col }) }
+            }
+        }
+        return out
+    }
+    let p = core_part(f)
+    if seg.chunk(rg, p.col).is_none() { return out }
+    if p.kind == K_BODY && !seg.body_is_template(rg) { p.kind = olly.core.T_STR }
+    out.push(p)
+    out
+}
+
+/// Sets `out` to the rows that have a value in column `p`.
+priv fn present_bits(mut s: Scan, seg: olly.seg.Segment, rg: u64, p: Part, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let rows = seg.meta.groups[rg].rows
+    let np: u64 = 0
+    if seg.chunk(rg, p.col) is .Some(c) { np = c.present.to_u64() }
+    if np == rows {
+        set_all(mut out, rows)
+        return
+    }
+    match p.kind {
+        olly.core.T_STR => {
+            let at = need_str(mut s, seg, rg, p.col)?
+            str_present(s.strs[at].data, rows, mut out)
+        }
+        olly.core.T_INT => {
+            let at = need_int(mut s, seg, rg, p.col)?
+            copy_bits(s.ints[at].data.present, mut out)
+        }
+        olly.core.T_FLOAT => {
+            let at = need_float(mut s, seg, rg, p.col)?
+            copy_bits(s.floats[at].data.present, mut out)
+        }
+        olly.core.T_BOOL => {
+            let at = need_bool(mut s, seg, rg, p.col)?
+            copy_bits(s.bools[at].data.present, mut out)
+        }
+        K_BODY => {
+            need_template_ids(mut s, seg, rg)?
+            let none = s.body.templates.len().to_u32()
+            let ids = s.body.ids.view_of()
+            bits_where(rows, mut out) { i => ids[i] < none }
+        }
+        K_TRACE => {
+            need_trace(mut s, seg, rg)?
+            let none = s.trace.dict_len().to_u32()
+            let ids = s.trace.ids.view_of()
+            bits_where(rows, mut out) { i => ids[i] < none }
+        }
+        _ => {
+            let at = need_id(mut s, seg, rg, p.col)?
+            copy_bits(s.ids[at].data.present, mut out)
+        }
+    }
+}
+
+priv fn copy_bits(from: [u64], mut out: Vec<u64>) {
+    resize_words(mut out, from.len())
+    for i in 0..from.len() { out[i] = from[i] }
+}
+
+priv fn str_present(c: olly.seg.StrCol, rows: u64, mut out: Vec<u64>) {
+    if !c.is_dict {
+        copy_bits(c.present, mut out)
+        return
+    }
+    let none = c.list.len().to_u32()
+    let ids = c.ids.view_of()
+    bits_where(rows, mut out) { i => ids[i] < none }
+}

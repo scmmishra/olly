@@ -1,0 +1,243 @@
+namespace olly.server
+
+// What the handlers and the background loops share: counters, the query slots and the tail streams.
+
+@derive(Copy, Eq)
+pub enum Format {
+    Proto
+    Json
+    Ndjson
+}
+
+pub const FORMAT_COUNT: u64 = 3
+
+pub fn Format.index(f: Format) -> u64 {
+    match f {
+        .Proto => 0
+        .Json => 1
+        .Ndjson => 2
+    }
+}
+
+pub fn Format.name(i: u64) -> str {
+    if i == 0 { "protobuf" } else if i == 1 { "json" } else { "ndjson" }
+}
+
+@derive(Copy, Eq)
+pub enum QueryKind {
+    Rows
+    Groups
+    Trace
+}
+
+pub const QUERY_KIND_COUNT: u64 = 3
+
+pub fn QueryKind.index(k: QueryKind) -> u64 {
+    match k {
+        .Rows => 0
+        .Groups => 1
+        .Trace => 2
+    }
+}
+
+pub fn QueryKind.name(i: u64) -> str {
+    if i == 0 { "rows" } else if i == 1 { "groups" } else { "trace" }
+}
+
+/// Upper bounds of the query latency buckets, in milliseconds. One more bucket catches the rest.
+pub const LATENCY_MS: [u64; 14] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000]
+
+/// Ids the server gives to queries that came without one have the top bit set.
+priv const SERVER_ID: u64 = 0x8000_0000_0000_0000
+
+pub struct IngestCount {
+    pub requests: u64 = 0
+    pub bytes: u64 = 0
+    pub errors: u64 = 0
+    pub rejected_rows: u64 = 0
+}
+
+pub struct Latency {
+    /// Per bucket, not cumulative.
+    pub buckets: Vec<u64>
+    pub sum_ns: u64 = 0
+    pub count: u64 = 0
+    pub errors: u64 = 0
+}
+
+/// One open live-tail stream.
+@derive(Copy)
+pub struct Tail {
+    pub sub: u64
+    pub signal: olly.core.Signal
+    pub conn: http.ConnId
+    /// Dropped rows the client has not been told about yet.
+    pub owed: u64 = 0
+}
+
+pub struct Counters {
+    /// Index: `signal.index() * FORMAT_COUNT + format.index()`.
+    pub ingest: Vec<IngestCount>
+    pub refused_429: u64 = 0
+    pub refused_503: u64 = 0
+    pub refused_507: u64 = 0
+    /// Index: `QueryKind.index()`.
+    pub queries: Vec<Latency>
+    pub queries_refused: u64 = 0
+    pub tail_streams: u64 = 0
+    pub tail_events: u64 = 0
+    pub tail_dropped: u64 = 0
+    pub tick_failures: u64 = 0
+    pub rss_bytes: u64 = 0
+}
+
+priv struct Book {
+    counters: Counters
+    running: Vec<u64>
+    next_id: u64
+    tails: Vec<Tail>
+    memtable_bytes: u64
+    stopping: bool
+}
+
+pub shareable service State {
+    fn lookback_ns() -> i64
+
+    /// From now on ingest is refused.
+    fn begin_stop()
+    fn stopping() -> bool
+
+    /// Remembers how much row data the engine held at the last look.
+    fn set_memtable_bytes(n: u64)
+    /// True when a body of `incoming` more bytes would pass the memory ceiling.
+    fn over_memory(incoming: u64) -> bool
+
+    /// Takes a query slot and answers the id to run with: `wanted`, or a fresh one when it is 0.
+    /// `.None` when every slot is taken.
+    fn query_start(wanted: u64) -> Option<u64>
+    fn query_end(id: u64, kind: QueryKind, elapsed_ns: u64, ok: bool)
+    fn running_queries() -> Vec<u64>
+
+    fn count_ingest(signal: olly.core.Signal, format: Format, bytes: u64, status: u16, rejected_rows: u64)
+
+    fn tail_add(sub: u64, signal: olly.core.Signal, conn: http.ConnId)
+    /// Forgets the stream of `conn` and answers its subscription.
+    fn tail_remove(conn: http.ConnId) -> Option<u64>
+    fn tails() -> Vec<Tail>
+    /// Records one pump round of a stream: events sent, rows lost, and what the client is still owed.
+    fn tail_round(sub: u64, sent: u64, lost: u64, owed: u64)
+
+    fn count_tick_failure()
+    fn set_rss(n: u64)
+    fn counters() -> Counters
+}
+
+pub layer State.Live(max_memory_bytes: u64, lookback_ns: i64, max_queries: u64): State {
+    let book: std.sync.Mutex<Book> = new_book()
+
+    fn lookback_ns() -> i64 { lookback_ns }
+
+    fn begin_stop() { book.with { mut b => b.stopping = true } }
+    fn stopping() -> bool { book.with { b => b.stopping } }
+
+    fn set_memtable_bytes(n: u64) { book.with { mut b => b.memtable_bytes = n } }
+    fn over_memory(incoming: u64) -> bool {
+        let held = book.with { b => b.memtable_bytes }
+        if held == 0 { return false }
+        held >= max_memory_bytes || incoming > max_memory_bytes - held
+    }
+
+    fn query_start(wanted: u64) -> Option<u64> {
+        book.with { mut b =>
+            if b.running.len() >= max_queries {
+                b.counters.queries_refused += 1
+                Option<u64>.None
+            } else {
+                let id = if wanted != 0 { wanted } else { b.next_id }
+                if wanted == 0 { b.next_id = b.next_id.wrapping_add(1) | SERVER_ID }
+                b.running.push(id)
+                Option<u64>.Some(id)
+            }
+        }
+    }
+    fn query_end(id: u64, kind: QueryKind, elapsed_ns: u64, ok: bool) {
+        book.with { mut b =>
+            if b.running.find_index({ r => r == id }) is .Some(at) { let _ = try b.running.swap_remove(at) }
+            add_latency(mut b.counters.queries[kind.index()], elapsed_ns, ok)
+        }
+    }
+    fn running_queries() -> Vec<u64> { book.with { b => b.running.clone() } }
+
+    fn count_ingest(signal: olly.core.Signal, format: Format, bytes: u64, status: u16, rejected_rows: u64) {
+        book.with { mut b =>
+            add_ingest(mut b.counters.ingest[signal.index() * FORMAT_COUNT + format.index()], bytes, status, rejected_rows)
+            if status == 429 { b.counters.refused_429 += 1 }
+            if status == 503 { b.counters.refused_503 += 1 }
+            if status == 507 { b.counters.refused_507 += 1 }
+        }
+    }
+
+    fn tail_add(sub: u64, signal: olly.core.Signal, conn: http.ConnId) { book.with { mut b => b.tails.push(Tail { sub, signal, conn }) } }
+    fn tail_remove(conn: http.ConnId) -> Option<u64> { book.with { mut b => take_tail(mut b.tails, conn) } }
+    fn tails() -> Vec<Tail> { book.with { b => b.tails.clone() } }
+    fn tail_round(sub: u64, sent: u64, lost: u64, owed: u64) {
+        book.with { mut b =>
+            b.counters.tail_events += sent
+            b.counters.tail_dropped += lost
+            for t in mut b.tails {
+                if t.sub == sub { t.owed = owed }
+            }
+        }
+    }
+
+    fn count_tick_failure() { book.with { mut b => b.counters.tick_failures += 1 } }
+    fn set_rss(n: u64) { book.with { mut b => b.counters.rss_bytes = n } }
+    fn counters() -> Counters {
+        book.with { mut b =>
+            b.counters.tail_streams = b.tails.len()
+            b.counters.clone()
+        }
+    }
+}
+
+priv fn new_book() -> std.sync.Mutex<Book> {
+    let ingest: Vec<IngestCount> = []
+    for _ in 0..olly.core.SIGNAL_COUNT * FORMAT_COUNT { ingest.push(IngestCount {}) }
+    let queries: Vec<Latency> = []
+    for _ in 0..QUERY_KIND_COUNT { queries.push(Latency { buckets: Vec.filled(LATENCY_MS.len() + 1, 0) }) }
+    std.sync.Mutex.new(Book {
+        counters: Counters { ingest, queries }
+        running: []
+        next_id: SERVER_ID | 1
+        tails: []
+        memtable_bytes: 0
+        stopping: false
+    })
+}
+
+priv fn add_ingest(mut c: IngestCount, bytes: u64, status: u16, rejected_rows: u64) {
+    c.requests += 1
+    c.bytes += bytes
+    if status != 200 { c.errors += 1 }
+    c.rejected_rows += rejected_rows
+}
+
+priv fn add_latency(mut l: Latency, elapsed_ns: u64, ok: bool) {
+    let at: u64 = 0
+    while at < LATENCY_MS.len() && elapsed_ns > LATENCY_MS[at] * 1_000_000 { at += 1 }
+    l.buckets[at] += 1
+    l.sum_ns += elapsed_ns
+    l.count += 1
+    if !ok { l.errors += 1 }
+}
+
+priv fn take_tail(mut tails: Vec<Tail>, conn: http.ConnId) -> Option<u64> {
+    for i in 0..tails.len() {
+        if tails[i].conn == conn {
+            let sub = tails[i].sub
+            let _ = try tails.swap_remove(i)
+            return .Some(sub)
+        }
+    }
+    .None
+}

@@ -1,0 +1,325 @@
+namespace olly.store
+
+// Power loss and I/O faults on the simulated disk. `ordered_volatile` makes `SyncMode.Ordered` a
+// barrier only, as it is on macOS.
+
+/// A batch whose `ingest` returned.
+@derive(Copy)
+priv struct Acked {
+    signal: olly.core.Signal
+    id0: u64
+    n: u64
+    first_seq: u64
+}
+
+priv struct Ledger {
+    acked: Vec<Acked>
+    /// Every id below this may have been sent.
+    sent: u64
+}
+
+/// Sends `n` rows and records the acknowledgement.
+priv fn send(ledger: Mutex<Ledger>, signal: olly.core.Signal, n: u64, ts0: i64, step: i64) needs { Store } fails { olly.engine.IngestError } {
+    let id0 = ledger.with { mut l =>
+        l.sent += n
+        l.sent - n
+    }
+    let ack = Store.ingest(signal, rows_of(id0, n, ts0, step))?
+    ledger.with { mut l => l.acked.push(Acked { signal, id0, n, first_seq: ack.first_seq }) }
+}
+
+priv struct Expect {
+    /// Rows older than this may be gone.
+    cutoff: i64 = std.i64.MIN
+    /// Rows that were sent but not acknowledged may be there.
+    ghosts: bool = false
+}
+
+/// Checks the store against the ledger: every acknowledged row once, with its `seq`, and nothing else.
+priv fn holds(ledger: Mutex<Ledger>, want: Expect) -> bool needs { Store, std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    let logs = dump(LOGS)?
+    let traces = dump(TRACES)?
+    ledger.with { l =>
+        let acked_ids: Set<u64> = Set.new()
+        for a in l.acked {
+            let have = if a.signal == LOGS { logs.view_of() } else { traces.view_of() }
+            let at = seen_at(have, a.first_seq)
+            for i in 0..a.n {
+                acked_ids.insert(a.id0 + i)
+                if at < have.len() && have[at].seq == a.first_seq + i && have[at].id == a.id0 + i {
+                    at += 1
+                } else if want.cutoff == std.i64.MIN {
+                    return false
+                } else if a.id0 + i >= OLD_IDS {
+                    return false
+                }
+            }
+        }
+        for have in [logs, traces] {
+            let ids: Set<u64> = Set.new()
+            for s in have {
+                if s.id >= l.sent || !ids.insert(s.id) { return false }
+                if !want.ghosts && !acked_ids.contains(s.id) { return false }
+            }
+        }
+        true
+    }
+}
+
+/// Ids below this belong to rows that expire in the crash workload.
+priv const OLD_IDS: u64 = 5
+
+/// Index of the first row with this `seq` or a larger one.
+priv fn seen_at(v: [Seen], seq: u64) -> u64 {
+    let i: u64 = 0
+    while i < v.len() && v[i].seq < seq { i += 1 }
+    i
+}
+
+/// Errors of the workload become an `IoError`, which is how the sweep signals a cut.
+priv fn cut_error() -> std.sys.IoError { std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "ingest" } }
+
+priv fn crash_config(stable: bool) -> olly.engine.Config {
+    olly.engine.Config { memtable_rows: 12, ttl_ns: HOUR, stable_sync: stable, ..test_config() }
+}
+
+/// Ingest, freeze, flush, hour split, retention and a restart, on both signals.
+priv fn workload(ledger: Mutex<Ledger>, cfg: olly.engine.Config) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    provide { Store.Live(cfg.clone()) } {
+        // Expired at once: the first flush after it writes the segment, and retention deletes it.
+        send(ledger, LOGS, OLD_IDS, T0 - 3 * HOUR, 1) catch { _ => fail cut_error() }
+        Store.flush()?
+        let _ = Store.tick()?
+        for i in 0..4 {
+            send(ledger, LOGS, 4, T0 + i.to_i64() * 10, 1) catch { _ => fail cut_error() }
+            send(ledger, TRACES, 3, T0 + i.to_i64() * 10, HOUR) catch { _ => fail cut_error() }
+        }
+        let _ = Store.tick()?
+        send(ledger, LOGS, 2, T0 + 100, 1) catch { _ => fail cut_error() }
+    }
+    provide { Store.Live(cfg.clone()) } {
+        send(ledger, TRACES, 2, T0 + 200, 1) catch { _ => fail cut_error() }
+        Store.flush()?
+        send(ledger, LOGS, 1, T0 + 300, 1) catch { _ => fail cut_error() }
+    }
+}
+
+priv layer std.sim.CutSweepTarget.StoreRun(subsector: bool): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sim.Disk } {
+    let ledger: Mutex<Ledger> = Mutex.new(Ledger { acked: [], sent: 0 })
+    fn setup() fails { std.sys.IoError } {
+        ledger.with { mut l =>
+            l.acked.clear()
+            l.sent = 0
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: subsector })
+        std.sys.Fs.make_dir_all("/data")?
+        olly.wal.sync_dir("/")?
+    }
+    fn run() fails { std.sys.IoError } { workload(ledger, crash_config(true))? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try { verify_store(ledger)? } catch {
+            olly.seg.SegError { .. } => false
+            olly.engine.IngestError.Io(_) => false
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            _ => false
+        }
+    }
+}
+
+/// Recovers, checks, flushes, checks again, and proves that the store still takes writes.
+priv fn verify_store(ledger: Mutex<Ledger>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, olly.seg.SegError, olly.engine.IngestError } {
+    let want = Expect { cutoff: T0 - HOUR, ghosts: true }
+    // Starts without a flush leave the recovered WAL files behind newer ones.
+    for _ in 0..2 {
+        let clean = provide { Store.Live(crash_config(true)) } { Store.stats().integrity_errors == 0 }
+        if !clean { return false }
+    }
+    let ok = provide { Store.Live(crash_config(true)) } {
+        let first = holds(ledger, want)? && Store.stats().integrity_errors == 0
+        Store.flush()?
+        first && holds(ledger, want)?
+    }
+    if !ok { return false }
+    provide { Store.Live(crash_config(true)) } {
+        let ack = Store.ingest(LOGS, rows_of(900_000, 1, T0, 1))?
+        // A new row never shares a sequence number with an old one.
+        for signal in [LOGS, TRACES] {
+            for s in dump(signal)? { if s.id != 900_000 && s.seq >= ack.first_seq { return false } }
+        }
+    }
+    true
+}
+
+test "power loss at every write loses no acknowledged row" {
+    for subsector in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sim.CutSweepTarget.StoreRun(subsector) } {
+            advance(T0)
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.baseline() && s.edges() > 60
+            assert s.first_bad() == (0, false)
+            assert s.passed()
+        }
+    }
+}
+
+// ---- faults ----
+
+@derive(Copy, Eq, Show)
+priv enum Fault {
+    Eio
+    ShortWrite
+    LostPages
+}
+
+/// Fails the `nth` disk operation once while the store runs. Returns how many calls reported an error.
+priv fn run_with_fault(ledger: Mutex<Ledger>, fault: Fault, nth: u64) -> u64 needs { Store, std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError, olly.engine.IngestError } {
+    std.sim.Disk.faults(match fault {
+        .Eio => std.sim.SimFsFaults { eio_at: nth, space: 0, ordered_volatile: true }
+        .ShortWrite => std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, short_write_at: nth }
+        .LostPages => std.sim.SimFsFaults { eio_at: nth, space: 0, ordered_volatile: true, drop_dirty_on_sync_eio: true }
+    })
+    let errors: u64 = 0
+    for i in 0..5 {
+        if (try send(ledger, LOGS, 5, T0 + 10 * i.to_i64(), 1)) is .Err(_) { errors += 1 }
+        // Whatever failed, readers see exactly the acknowledged rows.
+        assert holds(ledger, Expect {})?
+        if (try Store.tick()) is .Err(_) { errors += 1 }
+        assert holds(ledger, Expect {})?
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+    send(ledger, LOGS, 5, T0, 1)?
+    assert !Store.stats().read_only
+    let _ = Store.tick()?
+    assert Store.stats().frozen_generations == 0
+    errors
+}
+
+test "one failed disk operation loses nothing" {
+    for fault in [Fault.Eio, Fault.ShortWrite, Fault.LostPages] {
+        let failures: u64 = 0
+        for nth in 1..70 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+                let ledger: Mutex<Ledger> = Mutex.new(Ledger { acked: [], sent: 0 })
+                defer drop_ledger(move ledger)
+                let cfg = olly.engine.Config { memtable_rows: 10, ..test_config() }
+                std.sys.Fs.make_dir_all("/data")?
+                olly.wal.sync_dir("/")?
+                provide { Store.Live(cfg.clone()) } { failures += run_with_fault(ledger, fault, nth)? }
+                std.sim.Disk.crash(nth)
+                provide { Store.Live(cfg.clone()) } {
+                    assert holds(ledger, Expect {})?
+                    assert Store.stats().integrity_errors == 0
+                    Store.flush()?
+                    assert holds(ledger, Expect {})?
+                }
+            }
+        }
+        assert failures > 5
+    }
+}
+
+priv fn drop_ledger(move l: Mutex<Ledger>) { let _ = l.into_inner() }
+
+test "a full disk refuses writes and recovers when space is back" {
+    let refused: u64 = 0
+    for space in [900u64, 1500, 2500, 4000, 6000] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            let ledger: Mutex<Ledger> = Mutex.new(Ledger { acked: [], sent: 0 })
+            defer drop_ledger(move ledger)
+            let cfg = olly.engine.Config { memtable_rows: 10, ..test_config() }
+            provide { Store.Live(cfg.clone()) } {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space, ordered_volatile: true })
+                for i in 0..12 {
+                    let r = try send(ledger, LOGS, 5, T0 + i.to_i64(), 1)
+                    if r is .Err(e) {
+                        assert e is .DiskFull(_)
+                        assert Store.stats().read_only
+                        refused += 1
+                    }
+                    let _ = try Store.tick()
+                    assert holds(ledger, Expect {})?
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+                send(ledger, LOGS, 5, T0, 1)?
+                assert !Store.stats().read_only
+                let _ = Store.tick()?
+                assert holds(ledger, Expect {})?
+            }
+            std.sim.Disk.crash(space)
+            provide { Store.Live(cfg.clone()) } { assert holds(ledger, Expect {})? }
+        }
+    }
+    assert refused > 5
+}
+
+test "a clean stop makes ordered writes durable" {
+    for seed in 0..16 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+            let cfg = olly.engine.Config { stable_sync: false, memtable_rows: 25, ..test_config() }
+            provide { Store.Live(cfg.clone()) } { for i in 0..8 { let _ = put(LOGS, i * 5, 5)? } }
+            std.sim.Disk.crash(seed)
+            provide { Store.Live(cfg.clone()) } {
+                assert is_range(dump(LOGS)?, 0, 40)
+                assert Store.stats().integrity_errors == 0
+            }
+        }
+    }
+}
+
+test "power loss with ordered writes keeps a prefix" {
+    for seed in 0..48 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            let cfg = olly.engine.Config { stable_sync: false, memtable_rows: 25, ..test_config() }
+            // The crash hits while the store is open, so no clean stop runs before it.
+            provide { Store.Live(cfg.clone()) } {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+                for i in 0..8 { let _ = put(LOGS, i * 5, 5)? }
+                std.sim.Disk.crash(seed)
+            }
+            provide { Store.Live(cfg.clone()) } {
+                let v = dump(LOGS)?
+                // 25 rows were frozen, and freezing makes them stable.
+                assert v.len() >= 25 && is_range(v, 0, v.len())
+                assert Store.stats().integrity_errors == 0
+            }
+        }
+    }
+}
+
+/// Fails directory syncs `first..=last` and every remove before the last of them is over.
+priv layer std.sys.Fs.FailNames(first: u64, last: u64): std.sys.Fs needs { std.sys.Fs } {
+    let syncs: Atomic<u64> = Atomic.new(0u64)
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let n = syncs.fetch_add(1, .SeqCst) + 1
+        if n >= first && n <= last { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let n = syncs.load(.SeqCst)
+        if n >= first && n <= last { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "no row goes to a WAL file that may not be the newest" {
+    let cfg = olly.engine.Config { memtable_rows: 10, ..test_config() }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // Opening the store syncs three directories. The rotation after the first batch is the fourth.
+        provide { std.sys.Fs.FailNames(4, 5) } {
+            provide { Store.Live(cfg.clone()) } {
+                let _ = put(LOGS, 0, 10)?
+                assert std.sys.Fs.exists("/data/olly/wal/0000000000000002.wal")?
+                assert (try put(LOGS, 10, 10)) is .Err(.Io(_))
+                assert is_range(dump(LOGS)?, 0, 10)
+                let _ = put(LOGS, 10, 10)?
+                assert is_range(dump(LOGS)?, 0, 20)
+            }
+        }
+        provide { Store.Live(cfg.clone()) } {
+            assert is_range(dump(LOGS)?, 0, 20)
+            assert Store.stats().integrity_errors == 0
+        }
+    }
+}

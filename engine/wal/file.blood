@@ -1,0 +1,144 @@
+namespace olly.wal
+
+/// An open WAL file of one generation. Writes go to the end of the file.
+/// Not a `linear struct`, so that shared state can hold it; `fd` still forces a `close`.
+pub struct Wal {
+    pub gen: u64
+    pub path: str
+    fd: std.os.Fd
+    /// File length covered by the last good sync. Everything after it may still be lost.
+    pub synced: u64
+    /// File length including entries that are written but not synced.
+    pub len: u64
+    /// Set by a failed write or sync: the bytes after `synced` are unknown until `rollback`.
+    broken: bool
+    scratch: std.bytes.Bytes
+}
+
+/// Encoding buffers above this size are given back after a write.
+priv const KEEP_SCRATCH: u64 = 16_777_216
+
+pub fn file_name(gen: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_hex(gen, 16, .Lower)
+    b.push_str(".wal")
+    b.into_str_lossy()
+}
+
+/// Generation of a WAL file name made by `file_name`, or `.None` for any other name.
+pub fn parse_name(name: str) -> Option<u64> {
+    if name.len() != 20 || !name.ends_with(".wal") { return .None }
+    parse_hex(name, 0, 16)
+}
+
+/// Reads the lowercase hex digits `name[from..to]`.
+pub fn parse_hex(name: [u8], from: u64, to: u64) -> Option<u64> {
+    if to > name.len() || to - from > 16 { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let c = name[i]
+        let digit: u8 = 0
+        if c >= '0' && c <= '9' {
+            digit = c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            digit = c - 'a' + 10
+        } else {
+            return .None
+        }
+        v = (v << 4) | digit.to_u64()
+    }
+    .Some(v)
+}
+
+/// Creates (or empties) the WAL file of `gen` in `dir`. The file and its name are durable on return.
+pub fn Wal.create(dir: str, gen: u64, first_seq: u64) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, file_name(gen))
+    let fd = std.sys.Fs.open(path, .Append)?
+    let r = try write_header(dir, fd, gen, first_seq)
+    if r is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e.with_path(path)
+    }
+    Wal { gen, path, fd, synced: HEADER_LEN, len: HEADER_LEN, broken: false, scratch: std.bytes.Bytes.new() }
+}
+
+priv fn write_header(dir: str, fd: std.os.Fd, gen: u64, first_seq: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(fd, 0)?
+    std.sys.Fs.write_all(fd, encode_header(gen, first_seq))?
+    std.sys.Fs.sync(fd, .Stable)?
+    sync_dir(dir)?
+}
+
+/// Makes created, renamed and removed names in `dir` durable.
+pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// Adds one entry to the next `write`.
+pub fn Wal.append(mut w: Wal, signal: olly.core.Signal, rows: olly.core.RowBuf) {
+    let at = w.len + w.scratch.len()
+    encode_entry(mut w.scratch, w.gen, at, w.synced, signal, rows)
+}
+
+/// Bytes of entries added since the last `write`.
+pub fn Wal.buffered(w: Wal) -> u64 { w.scratch.len() }
+
+/// Writes every entry added since the last call with one write. They are not durable before `sync`.
+pub fn Wal.write(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.broken { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: w.path.clone() } }
+    let n = w.scratch.len()
+    let r = try std.sys.Fs.write_all(w.fd, w.scratch)
+    w.drop_scratch()
+    if r is .Err(e) {
+        w.broken = true
+        fail e.with_path(w.path)
+    }
+    w.len += n
+}
+
+priv fn Wal.drop_scratch(mut w: Wal) {
+    if w.scratch.cap() > KEEP_SCRATCH {
+        w.scratch = std.bytes.Bytes.new()
+    } else {
+        w.scratch.clear()
+    }
+}
+
+/// Makes every written entry durable. On failure none of them may be treated as stored: call `rollback`.
+pub fn Wal.sync(mut w: Wal, mode: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = try std.sys.Fs.sync(w.fd, mode)
+    if r is .Err(e) {
+        w.broken = true
+        fail e.with_path(w.path)
+    }
+    w.synced = w.len
+}
+
+pub fn Wal.is_broken(w: Wal) -> bool { w.broken }
+
+/// Cuts the file back to the last synced length after a failed write or sync.
+/// The file accepts entries again when this returns.
+pub fn Wal.rollback(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.broken = true
+    w.scratch.clear()
+    truncate_synced(w.fd, w.synced) catch { e => fail e.with_path(w.path) }
+    w.len = w.synced
+    w.broken = false
+}
+
+priv fn truncate_synced(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(fd, len)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+pub fn Wal.close(move w: Wal) needs { std.sys.Fs } {
+    let Wal { fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Durably cuts the WAL file at `path` to `len` bytes. Recovery uses it to drop a torn tail.
+pub fn truncate_file(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    truncate_synced(fd, len)?
+}

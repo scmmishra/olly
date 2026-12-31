@@ -1,0 +1,196 @@
+namespace olly.bench
+
+// Spans come in blocks of 1024 rows that hold 64 pairs of traces. Each pair fills 16 rows: the first
+// trace has 4 to 12 spans and the second the rest, so also 4 to 12. The 16 rows of a pair lie one in
+// each of the block's 16 groups of 64 rows, at a random place in the group. So the spans of a trace
+// are spread over the block in time order, mixed with those of 127 other traces.
+
+pub const SPAN_BLOCK: u64 = 1024
+priv const PAIRS: u64 = 64
+priv const PAIR_ROWS: u64 = 16
+
+/// Which trace and span a row is.
+@derive(Copy)
+priv struct SpanPos {
+    trace: u64
+    /// Index of the span in its trace. 0 is the root.
+    span: u64
+    /// Row of the root span.
+    root_row: u64
+}
+
+@inline
+priv fn group_mask(seed: u64, block: u64, group: u64) -> u64 { word(seed, SALT_SLOT, block * PAIR_ROWS + group) % PAIRS }
+
+/// Spans in the first trace of a pair.
+@inline
+priv fn first_len(seed: u64, pair: u64) -> u64 { 4 + word(seed, SALT_PAIR, pair) % 9 }
+
+priv fn span_pos(seed: u64, i: u64) -> SpanPos {
+    let block = i / SPAN_BLOCK
+    let group = i % SPAN_BLOCK / PAIRS
+    let local = (i % PAIRS) ^ group_mask(seed, block, group)
+    let pair = block * PAIRS + local
+    let first = first_len(seed, pair)
+    let root_group = if group < first { 0 } else { first }
+    let root_row = block * SPAN_BLOCK + root_group * PAIRS + (local ^ group_mask(seed, block, root_group))
+    SpanPos { trace: pair * 2 + (if group < first { 0 } else { 1 }), span: group - root_group, root_row }
+}
+
+/// Number of spans of trace `t`, when the stream is long enough to hold all of it.
+pub fn trace_len(seed: u64, t: u64) -> u64 {
+    let first = first_len(seed, t / 2)
+    if t % 2 == 0 { first } else { PAIR_ROWS - first }
+}
+
+@inline
+priv fn span_id_of(seed: u64, t: u64, s: u64) -> u64 { word(seed, SALT_SPAN_ID, t * PAIR_ROWS + s) | 1 }
+
+/// What all spans of a trace share.
+@derive(Copy)
+priv struct TraceVars {
+    flow: u64
+    user: u64
+    product: u64
+    agent: u64
+    late: i64
+}
+
+priv fn trace_vars(seed: u64, t: u64) -> TraceVars {
+    let r = rng_of(seed, SALT_TRACE, t)
+    TraceVars {
+        flow: pick(mut r, FLOWS.len()), user: pick(mut r, USERS), product: pick(mut r, PRODUCTS.len()), agent: pick(mut r, AGENTS.len()),
+        late: if pick(mut r, LATE_ONE_IN) == 0 { r.range_i64(0, MAX_LATE_NS) } else { 0 },
+    }
+}
+
+/// Spread of the durations: sigma of the logarithm.
+priv const DURATION_SIGMA: f64 = 0.6
+priv const MAX_DURATION_US: f64 = 60_000_000.0
+
+/// Of 1000 spans, how many failed.
+priv const FAILED_SPANS: u64 = 20
+
+/// A trace meets one pod per service.
+@inline
+priv fn Gen.trace_pod(g: Gen, t: u64, svc: u64) -> u64 {
+    g.first_pod[svc] + word(g.seed, SALT_TRACE_POD, t * 32 + svc) % SERVICES[svc].pods
+}
+
+/// The pod of span `i`, without generating the rest of it.
+priv fn span_pod(g: Gen, i: u64) -> u64 {
+    let pos = span_pos(g.seed, i)
+    let flow = trace_vars(g.seed, pos.trace).flow
+    g.trace_pod(pos.trace, SPAN_OPS[FLOWS[flow].ops[pos.span].to_u64()].svc)
+}
+
+priv fn fill_span(g: Gen, i: u64, mut row: Row) {
+    let pos = span_pos(g.seed, i)
+    let tv = trace_vars(g.seed, pos.trace)
+    let op = FLOWS[tv.flow].ops[pos.span].to_u64()
+    let svc = SPAN_OPS[op].svc
+    let r = rng_of(g.seed, SALT_SPAN, i)
+    row.pod = g.trace_pod(pos.trace, svc)
+    // A late trace is late as a whole, so parents still start before their children.
+    row.ts = clamp_ts(g, slot_ts(g, i, r.unit()) - tv.late)
+    let us = SPAN_OPS[op].median_us * std.f64.exp(DURATION_SIGMA * r.normal())
+    row.dur = (std.f64.min(us, MAX_DURATION_US) * 1000.0).to_i64()
+    set_trace(g, mut row, pos.trace)
+    row.span_id = span_id_of(g.seed, pos.trace, pos.span)
+    row.parent_id = if pos.span == 0 { 0 } else { span_id_of(g.seed, pos.trace, FLOWS[tv.flow].parents[pos.span].to_u64()) }
+    row.num1 = SPAN_OPS[op].kind
+    row.name.push_str(SPAN_OPS[op].name)
+    row.template = op
+    let failed = pick(mut r, 1000) < FAILED_SPANS
+    row.num2 = if failed { 2 } else { 0 }
+    let v = Vars {
+        ts: row.ts, pod: row.pod, route: 0, status: pick_status(if failed { ERROR } else { INFO }, mut r),
+        user: tv.user, micros: (row.dur / 1000).to_u64(), error: pick(mut r, ERROR_TYPES.len()),
+    }
+    if failed { expand(g, FAILURES[pick(mut r, FAILURES.len())], v, mut r, mut row.body, mut row.request_id) }
+    g.span_attrs(mut row, op, tv, v, failed, mut r)
+}
+
+/// Status messages of failed spans.
+priv const FAILURES: [str; 5] = [
+    "%e: %w",
+    "14 UNAVAILABLE: No connection established. Last error: connect ECONNREFUSED %i:8080",
+    "rpc error: code = DeadlineExceeded desc = context deadline exceeded after %mms",
+    "could not get product #\"%p\": request %r failed",
+    "Request failed with status code %s",
+]
+
+priv fn Gen.span_attrs(g: Gen, mut row: Row, op: u64, tv: TraceVars, v: Vars, failed: bool, mut r: std.rand.Rng) {
+    let a = SPAN_OPS[op].a
+    let b = SPAN_OPS[op].b
+    match SPAN_OPS[op].shape {
+        .Http => {
+            put_text(mut row, K_METHOD, a)
+            put_text(mut row, K_ROUTE, b)
+            put_int(mut row, K_STATUS, v.status)
+            let at = row.text.len()
+            push_url(mut row.text, b, tv, mut r)
+            end_text(mut row, K_URL_PATH, at)
+            put_text(mut row, K_AGENT, AGENTS[tv.agent])
+            put_ip(mut row, K_CLIENT, mut r)
+            put_int(mut row, K_PEER_PORT, 1024 + pick(mut r, 64_000))
+            put_user(mut row, K_APP_USER, tv.user)
+        }
+        .Rpc => {
+            put_text(mut row, K_RPC_SYSTEM, "grpc")
+            put_text(mut row, K_RPC_SERVICE, a)
+            put_text(mut row, K_RPC_METHOD, b)
+            put_int(mut row, K_GRPC_STATUS, if failed { 2 + pick(mut r, 13) } else { 0 })
+            put_ip(mut row, K_SERVER, mut r)
+            put_int(mut row, K_SERVER_PORT, 8080)
+            if pick(mut r, 2) == 0 { put_user(mut row, K_APP_USER, tv.user) }
+        }
+        .Db => {
+            put_text(mut row, K_DB_SYSTEM, "postgresql")
+            put_text(mut row, K_DB_NAME, "otel")
+            put_text(mut row, K_DB_OPERATION, a)
+            put_text(mut row, K_STATEMENT, b)
+            put_ip(mut row, K_SERVER, mut r)
+            put_int(mut row, K_SERVER_PORT, 5432)
+            put_int(mut row, K_DB_ROWS, pick(mut r, 500))
+        }
+        .Cache => {
+            put_text(mut row, K_DB_SYSTEM, "redis")
+            put_int(mut row, K_REDIS_DB, 0)
+            put_text(mut row, K_DB_OPERATION, a)
+            put_text(mut row, K_STATEMENT, b)
+            put_ip(mut row, K_SERVER, mut r)
+            put_int(mut row, K_SERVER_PORT, 6379)
+        }
+        .Msg => {
+            put_text(mut row, K_MSG_SYSTEM, "kafka")
+            put_text(mut row, K_DESTINATION, a)
+            put_text(mut row, K_MSG_OPERATION, b)
+            put_int(mut row, K_PARTITION, pick(mut r, 12))
+            put_int(mut row, K_OFFSET, r.next() >> 38)
+            put_int(mut row, K_MSG_SIZE, 120 + pick(mut r, 900))
+            put_text(mut row, K_MSG_CLIENT, g.pods[row.pod].name)
+        }
+        _ => {
+            put_int(mut row, K_THREAD, 1 + pick(mut r, 200))
+            put_text(mut row, K_FUNCTION, a)
+            put_text(mut row, K_CODE_NAMESPACE, b)
+            put_text(mut row, K_PRODUCT, PRODUCTS[tv.product])
+            put_int(mut row, K_ITEMS, 1 + pick(mut r, 9))
+            put_float(mut row, K_AMOUNT, pick(mut r, 200_000).to_f64() / 100.0)
+        }
+    }
+    if failed { put_text(mut row, K_ERROR_TYPE, ERROR_TYPES[v.error]) }
+}
+
+/// The route with its variable part filled in, and a query string on API calls.
+priv fn push_url(mut out: std.bytes.Bytes, route: str, tv: TraceVars, mut r: std.rand.Rng) {
+    let t: [u8] = route
+    let open = std.bytes.find_byte(t, 0, t.len(), '{')
+    out.push_bytes(t[0..open])
+    if open < t.len() { out.push_str(PRODUCTS[tv.product]) }
+    if route.starts_with("/api/") {
+        out.push_str("?sessionId=")
+        push_uuid(mut out, r.next(), r.next())
+    }
+}

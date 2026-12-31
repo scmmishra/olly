@@ -1,0 +1,263 @@
+namespace olly.otlp
+
+/// Which timestamps ingest accepts: `now - lookback <= ts <= now + lookback`.
+@derive(Copy)
+pub struct Limits {
+    pub now_ns: i64
+    pub lookback_ns: i64
+}
+
+/// What a decoder did. `reason` is the message of the first rejection, or empty.
+pub struct Decoded {
+    pub accepted: u64
+    pub rejected: u64
+    pub reason: str
+}
+
+/// The whole payload is unreadable. The builder holds the same rows as before the call.
+@derive(Show)
+pub struct BadPayload {
+    pub msg: str
+}
+
+/// One record cannot be stored. The caller counts it and goes on.
+priv struct Reject {
+    msg: str
+}
+
+/// Deepest accepted nesting of an attribute value or body.
+priv const MAX_NESTING: u64 = 32
+
+/// Longest attribute key. Keys are held in memory per batch, and nested NDJSON keys repeat
+/// their prefix, so an unbounded length would let a small body use a lot of memory.
+priv const MAX_KEY_LEN: u64 = 4096
+
+/// Most attributes in one row: `RowBuf` counts them in a u16.
+priv const MAX_ATTRS: u64 = 65535
+
+/// Most encoded row bytes in one builder. Resource attributes repeat on every row, so a small
+/// body can expand a lot. `RowBuf` offsets are u32.
+priv const MAX_BATCH_BYTES: u64 = 1_073_741_824
+
+/// `service` and `name` have u16 lengths in a `RowBuf`.
+priv const MAX_NAME_LEN: u64 = 65535
+
+/// Attributes encoded with the `olly.core.put_attr_*` functions.
+priv struct AttrBuf {
+    data: std.bytes.Bytes
+    n: u64 = 0
+}
+
+priv fn attr_buf() -> AttrBuf { AttrBuf { data: std.bytes.Bytes.new() } }
+
+priv fn reset_attrs(mut a: AttrBuf) {
+    a.data.clear()
+    a.n = 0
+}
+
+/// State of one decode call. The buffers are reused for every record.
+priv struct Batch {
+    lo: i64
+    hi: i64
+    accepted: u64 = 0
+    rejected: u64 = 0
+    reason: str = ""
+    /// Resource attributes, then the attributes of the current scope.
+    group: AttrBuf
+    /// Attributes of the current record.
+    rec: AttrBuf
+    service: std.bytes.Bytes
+    has_service: bool = false
+    /// The attribute key being built, with its prefix.
+    key: std.bytes.Bytes
+    /// JSON text or unescaped text of the value being read.
+    text: std.bytes.Bytes
+}
+
+/// Text and id fields of the record being decoded.
+priv struct Texts {
+    name: std.bytes.Bytes
+    body: std.bytes.Bytes
+    trace: std.bytes.Bytes
+    span: std.bytes.Bytes
+    parent: std.bytes.Bytes
+}
+
+/// Fixed-size fields of a row.
+@derive(Copy)
+priv struct Head {
+    ts: i64 = 0
+    dur: i64 = 0
+    num1: u8 = 0
+    num2: u8 = 0
+}
+
+priv fn new_batch(lim: Limits) -> Batch {
+    Batch {
+        lo: std.i64.saturating_sub(lim.now_ns, lim.lookback_ns)
+        // The store refuses a whole batch that holds `i64.MAX`, so only that row is rejected here.
+        hi: std.num.min(std.i64.saturating_add(lim.now_ns, lim.lookback_ns), std.i64.MAX - 1)
+        group: attr_buf()
+        rec: attr_buf()
+        service: std.bytes.Bytes.new()
+        key: std.bytes.Bytes.new()
+        text: std.bytes.Bytes.new()
+    }
+}
+
+priv fn new_texts() -> Texts {
+    Texts {
+        name: std.bytes.Bytes.new()
+        body: std.bytes.Bytes.new()
+        trace: std.bytes.Bytes.new()
+        span: std.bytes.Bytes.new()
+        parent: std.bytes.Bytes.new()
+    }
+}
+
+priv fn clear_texts(mut t: Texts) {
+    t.name.clear()
+    t.body.clear()
+    t.trace.clear()
+    t.span.clear()
+    t.parent.clear()
+}
+
+priv fn finish_batch(move b: Batch) -> Decoded {
+    Decoded { accepted: b.accepted, rejected: b.rejected, reason: b.reason }
+}
+
+priv fn count_reject(mut b: Batch, msg: str) {
+    if b.rejected == 0 { b.reason = msg.clone() }
+    b.rejected += 1
+}
+
+priv fn start_resource(mut b: Batch) {
+    reset_attrs(mut b.group)
+    b.service.clear()
+    b.has_service = false
+}
+
+/// Row count and bounds of a builder, so that a failed payload can be undone.
+@derive(Copy)
+priv struct Mark {
+    rows: u64
+    bytes: u64
+    min_ts: i64
+    max_ts: i64
+}
+
+priv fn mark_rows(rb: olly.core.RowBuilder) -> Mark {
+    Mark { rows: rb.buf.offs.len(), bytes: rb.buf.data.len(), min_ts: rb.buf.min_ts, max_ts: rb.buf.max_ts }
+}
+
+/// Removes every row added since `m`. Interned keys stay, unused.
+priv fn rewind_rows(mut rb: olly.core.RowBuilder, m: Mark) {
+    rb.buf.offs.truncate(m.rows)
+    rb.buf.data.truncate(m.bytes)
+    rb.buf.min_ts = m.min_ts
+    rb.buf.max_ts = m.max_ts
+}
+
+/// Copies `s` into `out`, with invalid UTF-8 replaced by U+FFFD.
+priv fn push_text(mut out: std.bytes.Bytes, s: [u8]) {
+    if s.is_valid_utf8() {
+        out.push_bytes(s)
+    } else {
+        out.push_str(std.text.from_utf8_lossy(s))
+    }
+}
+
+/// Starts an attribute key in `b.key`.
+priv fn set_key(mut b: Batch, prefix: str, key: [u8]) {
+    b.key.clear()
+    b.key.push_str(prefix)
+    push_text(mut b.key, key)
+}
+
+/// Interns the key held in `key`. A full key table is a rejection, because
+/// `RowBuilder.key` would answer the id of another key.
+priv fn intern(mut rb: olly.core.RowBuilder, key: [u8]) -> u16 fails { Reject } {
+    if key.len() > MAX_KEY_LEN { fail Reject { msg: "attribute key is longer than 4096 bytes" } }
+    let id = rb.key(key)
+    if id.to_u64() == olly.core.MAX_KEYS - 1 {
+        let stored: [u8] = rb.buf.keys[id.to_u64()]
+        if !stored.eq(key) { fail Reject { msg: "too many distinct attribute keys in one batch" } }
+    }
+    id
+}
+
+/// A u64 nanosecond timestamp as i64.
+priv fn to_ts(x: u64) -> i64 fails { Reject } {
+    if x > std.i64.MAX.to_u64() { fail Reject { msg: "timestamp is outside the accepted window" } }
+    x.to_i64()
+}
+
+/// `end - start`, or 0 when negative.
+priv fn duration(start: u64, end: u64) -> i64 {
+    if end <= start { return 0 }
+    std.num.min(end - start, std.i64.MAX.to_u64()).to_i64()
+}
+
+/// An enum number as stored in a row. Numbers that do not fit are "unspecified".
+priv fn small_enum(x: i64) -> u8 {
+    if x < 0 || x > 255 { 0 } else { x.to_u8() }
+}
+
+/// `id` when it has `n` bytes and is not all zeros, else empty.
+priv fn clean_id(id: [u8], n: u64) -> [u8] from { id } {
+    if id.len() != n { return id[0..0] }
+    for c in id {
+        if c != 0 { return id }
+    }
+    id[0..0]
+}
+
+/// Replaces `out` with the bytes of the hex id `hex`. Text that is not hex gives an empty id.
+priv fn set_hex_id(mut out: std.bytes.Bytes, hex: [u8]) {
+    out.clear()
+    if hex.len() != 32 && hex.len() != 16 { return }
+    for i in 0..hex.len() / 2 {
+        let hi = std.enc.HEX_VALUES[hex[2 * i].to_u64()]
+        let lo = std.enc.HEX_VALUES[hex[2 * i + 1].to_u64()]
+        if hi > 15 || lo > 15 {
+            out.clear()
+            return
+        }
+        out.push_byte(hi * 16 + lo)
+    }
+}
+
+/// At most 65535 bytes of `s`, cut between characters.
+priv fn cut_name(s: [u8]) -> [u8] from { s } {
+    if s.len() <= MAX_NAME_LEN { return s }
+    s[0..std.bytes.utf8_safe_prefix_len(s, MAX_NAME_LEN)]
+}
+
+/// Checks and appends one whole row: the group attributes, then `b.rec`.
+/// All checks run before `begin`, so a rejected record leaves no bytes behind.
+priv fn commit(
+    mut b: Batch, mut rb: olly.core.RowBuilder, h: Head,
+    trace: [u8], span: [u8], parent: [u8], name: [u8], body: [u8],
+) fails { Reject } {
+    if h.ts < b.lo || h.ts > b.hi { fail Reject { msg: "timestamp is outside the accepted window" } }
+    let n = b.group.n + b.rec.n
+    if n > MAX_ATTRS { fail Reject { msg: "record has too many attributes" } }
+    let service = cut_name(b.service)
+    let short = cut_name(name)
+    let size = olly.core.ROW_HEAD + 32 + service.len() + short.len() + body.len() + b.group.data.len() + b.rec.data.len()
+    if rb.buf.data.len() + size > MAX_BATCH_BYTES { fail Reject { msg: "batch is too large when decoded" } }
+    rb.begin(h.ts, h.dur, h.num1, h.num2, clean_id(trace, 16), clean_id(span, 8), clean_id(parent, 8), service, short, body)
+    rb.attrs_raw(b.group.n, b.group.data)
+    rb.attrs_raw(b.rec.n, b.rec.data)
+    rb.end()
+    b.accepted += 1
+}
+
+/// Appends `x` as a JSON number, or `null` for NaN and infinities.
+priv fn push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    let digits: [u8; 24] = [0; 24]
+    let at: u64 = 0
+    std.json.put_f64(mut digits, mut at, x)
+    out.push_bytes(digits[0..at])
+}

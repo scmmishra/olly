@@ -1,0 +1,67 @@
+namespace olly.engine
+
+// The real engine: `olly.store.Store` holds the data and `olly.query` reads it.
+
+/// `query_memory_bytes` is the budget of a query that names none (`Config.query_memory_bytes`).
+pub layer Engine.Live(query_memory_bytes: u64): Engine needs { olly.store.Store, std.sys.Fs, std.tasks.Tasks } {
+    fn ingest(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> IngestAck fails { IngestError } {
+        olly.store.Store.ingest(signal, move rows)?
+    }
+    fn query_rows(q: olly.core.Query) -> olly.core.RowsResult fails { olly.core.QueryError } {
+        if q.aggs.len() > 0 { fail olly.core.QueryError.BadQuery("a row query cannot have aggregates") }
+        let pats = compile_patterns(q)?
+        provide { StoreStop } {
+            with_snapshot(q, query_memory_bytes) { s, ctl => try olly.query.run_rows(q, pats, s.bufs.view_linear(), s.segs.view_linear(), ctl) }?
+        }
+    }
+    fn query_groups(q: olly.core.Query) -> olly.core.GroupsResult fails { olly.core.QueryError } {
+        if q.aggs.len() == 0 { fail olly.core.QueryError.BadQuery("a group query needs at least one aggregate") }
+        let pats = compile_patterns(q)?
+        provide { StoreStop } {
+            with_snapshot(q, query_memory_bytes) { s, ctl => try olly.query.run_groups(q, pats, s.bufs.view_linear(), s.segs.view_linear(), ctl) }?
+        }
+    }
+    fn cancel(query_id: u64) { olly.store.Store.cancel(query_id) }
+    fn tail_open(q: olly.core.Query) -> u64 fails { olly.core.QueryError } { olly.store.Store.tail_open(q.clone())? }
+    fn tail_take(id: u64, max: u64) -> TailBatch { olly.store.Store.tail_take(id, max) }
+    fn tail_close(id: u64) { olly.store.Store.tail_close(id) }
+    fn tick() -> TickReport fails { std.sys.IoError } { olly.store.Store.tick()? }
+    fn flush() fails { std.sys.IoError } { olly.store.Store.flush()? }
+    fn stats() -> Stats { olly.store.Store.stats() }
+}
+
+/// Lets a running query see `Engine.cancel`.
+priv layer StoreStop: olly.query.Stop needs { olly.store.Store } {
+    fn stopped(query_id: u64) -> bool { olly.store.Store.is_cancelled(query_id) }
+}
+
+priv fn compile_patterns(q: olly.core.Query) -> olly.api.Patterns fails { olly.core.QueryError } {
+    olly.api.Patterns.compile(q.patterns) catch { olly.api.BadQuery { msg } => fail olly.core.QueryError.BadQuery(msg) }
+}
+
+/// Runs `run` on everything stored for `q.signal`, as a registered query. The snapshot is released
+/// and the query is unregistered however `run` ends.
+priv fn with_snapshot<R>(q: olly.core.Query, query_memory_bytes: u64, run: (olly.store.Snapshot, olly.query.Ctl) -> Result<R, olly.core.QueryError>) -> Result<R, olly.core.QueryError> needs { olly.store.Store, std.sys.Fs } {
+    let deadline_ns = deadline_of(q.timeout_ms)
+    olly.store.Store.query_begin(q.id)
+    let s = olly.store.Store.snapshot(q.signal)
+    let ctl = olly.query.Ctl {
+        // Read after the snapshot: rows that retention deleted before it are then below the cutoff too.
+        cutoff_ts: olly.store.Store.retention_cutoff()
+        deadline_ns
+        max_memory_bytes: if q.max_memory_bytes == 0 { query_memory_bytes } else { q.max_memory_bytes }
+    }
+    let r = run(s, ctl)
+    s.release()
+    olly.store.Store.query_end(q.id, r.is_ok())
+    r
+}
+
+/// Longest deadline in milliseconds, about 146 years. It keeps the sum below far from overflow.
+priv const MAX_TIMEOUT_MS: u64 = 4_611_686_018_427
+
+/// 0 when the query has no deadline.
+priv fn deadline_of(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 { return 0 }
+    std.perf.now_ns() + std.num.min(timeout_ms, MAX_TIMEOUT_MS) * 1_000_000
+}

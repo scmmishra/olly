@@ -1,0 +1,315 @@
+namespace olly.engine
+
+// Gate 1, end to end: the `Engine` service on a real directory against the oracle, on random data and
+// random queries. A plain `blood test` runs 8 seeds. For a deep run:
+// blood test engine -k gate1 --seeds 0:1000 --engine native --release
+
+priv const SECOND: i64 = 1_000_000_000
+
+/// Every record sent to the engine, in ingest order, with the `seq` the engine gave it.
+priv struct Truth {
+    logs: Vec<olly.core.Record> = []
+    traces: Vec<olly.core.Record> = []
+}
+
+priv fn Truth.of(t: Truth, signal: olly.core.Signal) -> [olly.core.Record] from { t } {
+    match signal {
+        .Logs => t.logs.view_of()
+        .Traces => t.traces.view_of()
+    }
+}
+
+/// Ingests `recs` as one batch and adds them to `t` with their `seq`.
+priv fn send(mut t: Truth, signal: olly.core.Signal, recs: [olly.core.Record]) needs { Engine } fails { IngestError } {
+    let rb = olly.core.RowBuilder.new()
+    for r in recs { rb.push_record(r) }
+    let ack = Engine.ingest(signal, rb.finish())?
+    assert ack.rows == recs.len()
+    for i in 0..recs.len() {
+        let r = recs[i].clone()
+        r.seq = ack.first_seq + i
+        match signal {
+            .Logs => t.logs.push(r)
+            .Traces => t.traces.push(r)
+        }
+    }
+}
+
+/// Runs `q` on the engine and the oracle. Prints the query when they differ (`--show-output`, not in release).
+priv fn agrees(q: olly.core.Query, recs: [olly.core.Record], cutoff_ts: i64) -> bool needs { Engine } {
+    let ok = try {
+        if q.aggs.len() == 0 {
+            olly.oracle.same_rows(Engine.query_rows(q)?, olly.oracle.run_rows(recs, q, cutoff_ts)?)
+        } else {
+            olly.oracle.same_groups(q, recs.len(), Engine.query_groups(q)?, olly.oracle.run_groups(recs, q, cutoff_ts)?)
+        }
+    } catch { _ => false }
+    if !ok {
+        let text = olly.oracle.query_text(q)
+        let _ = dbg(text)
+    }
+    ok
+}
+
+/// Runs `n` random queries on each signal and returns how many disagree with the oracle.
+priv fn count_wrong(t: Truth, seed: u64, n: u64, cutoff_ts: i64) -> u64 needs { Engine } {
+    let wrong: u64 = 0
+    for i in 0..n * olly.core.SIGNAL_COUNT {
+        let signal = olly.core.Signal.from_index(i % olly.core.SIGNAL_COUNT)
+        let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, i), t.of(signal), signal)
+        q.id = i % 3
+        if !agrees(q, t.of(signal), cutoff_ts) { wrong += 1 }
+    }
+    wrong
+}
+
+/// Sends rows of both signals in batches of 1 to `longest` rows until `t` holds `upto` (logs, traces) of
+/// them, with `tick` and `flush` calls in between.
+priv fn send_mixed(mut r: std.rand.Rng, mut t: Truth, logs: [olly.core.Record], traces: [olly.core.Record], upto: (u64, u64), longest: u64) needs { Engine } fails { IngestError, std.sys.IoError } {
+    while t.logs.len() < upto.0 || t.traces.len() < upto.1 {
+        let to_logs = if t.logs.len() == upto.0 { false } else if t.traces.len() == upto.1 { true } else { r.below(2) == 0 }
+        let n = r.range_u64(1, longest)
+        if to_logs {
+            let at = t.logs.len()
+            send(mut t, .Logs, logs[at..std.num.min(at + n, upto.0)])?
+        } else {
+            let at = t.traces.len()
+            send(mut t, .Traces, traces[at..std.num.min(at + n, upto.1)])?
+        }
+        match r.below(12) {
+            0 | 1 => { let _ = Engine.tick()? }
+            2 => Engine.flush()?
+            _ => ()
+        }
+    }
+}
+
+priv const LIVES: u64 = 3
+priv const QUERIES: u64 = 10
+
+test "gate1: random queries equal the oracle, across restarts" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let logs = olly.oracle.gen_records(std.rand.splitmix_word(seed, 1), r.range_u64(0, 400), .Logs)
+        let traces = olly.oracle.gen_records(std.rand.splitmix_word(seed, 2), r.range_u64(0, 400), .Traces)
+        let cfg = Config { data_dir: dir.join("data")?, memtable_rows: r.range_u64(10, 250), stable_sync: false }
+        let longest = r.range_u64(1, 80)
+        let t = Truth {}
+        let wrong: u64 = 0
+        for life in 0..LIVES {
+            provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+                // What an earlier life stored, read back after the restart.
+                wrong += count_wrong(t, std.rand.splitmix_word(seed, 100 + life), QUERIES, std.i64.MIN)
+                let upto = (logs.len() * (life + 1) / LIVES, traces.len() * (life + 1) / LIVES)
+                send_mixed(mut r, mut t, logs, traces, upto, longest)?
+                wrong += count_wrong(t, std.rand.splitmix_word(seed, 200 + life), QUERIES, std.i64.MIN)
+                let st = Engine.stats()
+                assert st.memtable_rows + st.segment_rows == t.logs.len() + t.traces.len()
+                assert st.active_queries == 0 && st.query_errors == 0 && st.integrity_errors == 0
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+test "gate1: paging walks memtables and segments once, while they are flushed" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let signal = olly.core.Signal.from_index(seed % 2)
+        let recs = olly.oracle.gen_records(seed, 200, signal)
+        let cfg = Config { data_dir: dir.join("data")?, stable_sync: false }
+        let t = Truth {}
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            send(mut t, signal, recs[..50])?
+            Engine.flush()?
+            send(mut t, signal, recs[50..100])?
+            Engine.flush()?
+            for i in 0..8 {
+                // Each round adds rows, so a round starts with rows in memory and in segments.
+                send(mut t, signal, recs[100 + i * 10..110 + i * 10])?
+                let st = Engine.stats()
+                assert st.memtable_rows > 0 && st.segments > 1
+                let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, i), t.of(signal), signal)
+                q.aggs = []
+                q.cursor = .None
+                q.order_desc = i % 2 == 0
+                q.limit = 1000
+                let want = [x.seq for x in olly.oracle.run_rows(t.of(signal), q, std.i64.MIN)?.rows]
+                q.limit = i + 1
+                let got: Vec<u64> = []
+                let pages: u64 = 0
+                loop {
+                    let page = Engine.query_rows(q)?
+                    for x in page.rows { got.push(x.seq) }
+                    q.cursor = page.next
+                    pages += 1
+                    if pages == 3 { Engine.flush()? }
+                    if page.next.is_none() { break }
+                }
+                assert got == want
+            }
+        }
+    }
+}
+
+test "gate1: expired rows are invisible before and after their files go" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Clock.Test } {
+            let r = std.rand.seeded(seed)
+            let logs = olly.oracle.gen_records(std.rand.splitmix_word(seed, 1), 300, .Logs)
+            let traces = olly.oracle.gen_records(std.rand.splitmix_word(seed, 2), 300, .Traces)
+            let ttl = 600 * SECOND
+            let cfg = Config { data_dir: dir.join("data")?, memtable_rows: 40, ttl_ns: ttl, stable_sync: false }
+            let lo = std.i64.MAX
+            let hi = std.i64.MIN
+            for x in logs {
+                lo = std.num.min(lo, x.ts)
+                hi = std.num.max(hi, x.ts)
+            }
+            std.sys.Clock.Test.advance(std.time.nanos((lo + ttl).to_u64()))
+            let t = Truth {}
+            let wrong: u64 = 0
+            provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+                send_mixed(mut r, mut t, logs, traces, (logs.len(), traces.len()), 30)?
+                for round in 0..5 {
+                    let cutoff = std.sys.Clock.wall().ns - ttl
+                    wrong += count_wrong(t, std.rand.splitmix_word(seed, 100 + round), 5, cutoff)
+                    let _ = Engine.tick()?
+                    wrong += count_wrong(t, std.rand.splitmix_word(seed, 200 + round), 5, cutoff)
+                    std.sys.Clock.Test.advance(std.time.nanos(((hi - lo) / 4 + 1).to_u64()))
+                }
+                // The clock is now past every log row.
+                let _ = Engine.tick()?
+                assert Engine.stats().deleted_segments > 0
+                assert Engine.query_rows(olly.core.Query { signal: .Logs })?.rows.len() == 0
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+// ---- limits ----
+
+/// Acts between the start of a query and its first look at the data: sleeps, then cancels query `cancel_id`.
+priv layer Meddle(delay_ms: i64, cancel_id: u64): olly.store.Store needs { olly.store.Store, std.sys.Clock } {
+    fn snapshot(signal: olly.core.Signal) -> olly.store.Snapshot {
+        if delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(delay_ms)) }
+        olly.store.Store.cancel(cancel_id)
+        olly.store.Store.snapshot(signal)
+    }
+    ..
+}
+
+priv const COUNT_BY_BODY: u64 = 1
+
+/// A row query (`kind` 0) or a group query with many groups (`COUNT_BY_BODY`).
+priv fn plain(kind: u64) -> olly.core.Query {
+    let q = olly.core.Query { limit: 1000 }
+    if kind == COUNT_BY_BODY {
+        q.group_by.push(olly.core.GroupKey.Field(olly.core.Field.Body))
+        q.aggs.push(olly.core.Agg { func: olly.core.AggFn.Count })
+    }
+    q
+}
+
+/// How a query ended: "ok" or the name of its error.
+priv fn ending(q: olly.core.Query) -> str needs { Engine } {
+    try {
+        if q.aggs.len() == 0 { let _ = Engine.query_rows(q)? } else { let _ = Engine.query_groups(q)? }
+        "ok"
+    } catch {
+        olly.core.QueryError.Timeout => "timeout"
+        olly.core.QueryError.Cancelled => "cancelled"
+        olly.core.QueryError.MemoryExceeded => "memory"
+        olly.core.QueryError.BadQuery(_) => "bad"
+        _ => "other"
+    }
+}
+
+/// Fills a store in `data_dir` with rows in a segment and in memory.
+priv fn fill(cfg: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, IngestError } {
+    provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+        let t = Truth {}
+        let recs = olly.oracle.gen_records(1, 600, .Logs)
+        send(mut t, .Logs, recs[..300])?
+        Engine.flush()?
+        send(mut t, .Logs, recs[300..])?
+    }
+}
+
+test "a cancelled query fails with Cancelled and its id can be used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = Config { data_dir: dir.join("data")?, stable_sync: false }
+        fill(cfg)?
+        provide { olly.store.Store.Live(cfg.clone()) } {
+            for kind in 0..2 {
+                let q = plain(kind)
+                q.id = 7
+                provide { Meddle(0, 7), Engine.Live(cfg.query_memory_bytes) } { assert ending(q) == "cancelled" }
+                // Another id, or no id, is not touched by the cancel.
+                provide { Meddle(0, 8), Engine.Live(cfg.query_memory_bytes) } {
+                    assert ending(q) == "ok"
+                    q.id = 0
+                    assert ending(q) == "ok"
+                }
+            }
+            let st = olly.store.Store.stats()
+            assert st.queries == 6 && st.query_errors == 2 && st.active_queries == 0
+        }
+    }
+}
+
+test "timeout_ms and the memory budgets reach the query" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = Config { data_dir: dir.join("data")?, stable_sync: false }
+        fill(cfg)?
+        provide { olly.store.Store.Live(cfg.clone()) } {
+            for kind in 0..2 {
+                let q = plain(kind)
+                provide { Meddle(5, 0), Engine.Live(cfg.query_memory_bytes) } {
+                    assert ending(q) == "ok"
+                    q.timeout_ms = 1
+                    assert ending(q) == "timeout"
+                    q.timeout_ms = std.u64.MAX
+                    assert ending(q) == "ok"
+                }
+                // 0 stands for the default of the engine, any other budget replaces it.
+                provide { Engine.Live(1) } {
+                    q.timeout_ms = 0
+                    assert ending(q) == "memory"
+                    q.max_memory_bytes = 100_000_000
+                    assert ending(q) == "ok"
+                    q.max_memory_bytes = 1
+                    assert ending(q) == "memory"
+                }
+            }
+            assert olly.store.Store.stats().active_queries == 0
+        }
+    }
+}
+
+test "queries that cannot run are refused as BadQuery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = Config { data_dir: dir.join("data")?, stable_sync: false }
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            assert (try Engine.query_rows(plain(COUNT_BY_BODY))) is .Err(olly.core.QueryError.BadQuery(_))
+            assert (try Engine.query_groups(plain(0))) is .Err(olly.core.QueryError.BadQuery(_))
+            let q = plain(0)
+            q.patterns = ["(unclosed"]
+            assert ending(q) == "bad"
+            q.aggs = [olly.core.Agg { func: olly.core.AggFn.Count }]
+            assert ending(q) == "bad"
+        }
+    }
+}

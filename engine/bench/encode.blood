@@ -1,0 +1,199 @@
+namespace olly.bench
+
+// Batches as request bodies. For protobuf the rows are written straight from a `Row`. A test checks
+// that this gives the bytes of `olly.otlp.encode_logs_proto` and `encode_traces_proto`.
+
+@derive(Copy, Eq)
+pub enum Format {
+    Proto
+    Json
+    Ndjson
+}
+
+/// Reusable buffers of one encoder.
+pub struct Encoder {
+    row: Row
+    w: proto.Writer
+    /// Pod and row number of the rows of a trace batch.
+    order: Vec<(u64, u64)>
+}
+
+pub fn Encoder.new() -> Encoder { Encoder { row: Row.new(), w: proto.Writer.new(), order: [] } }
+
+/// Appends rows `[first, first + n)` to `out` as one request body.
+///
+/// Log lines are sent in stream order. Spans are grouped by pod within the batch, because every SDK
+/// exports its own spans together. NDJSON holds logs only.
+pub fn Gen.encode(g: Gen, sig: olly.core.Signal, f: Format, first: u64, n: u64, mut e: Encoder, mut out: std.bytes.Bytes) {
+    batch_order(g, sig, first, n, mut e.order)
+    match f {
+        .Proto => {
+            e.w.clear()
+            g.write_proto(sig, mut e)
+            out.push_bytes(e.w.view_of())
+        }
+        .Json => {
+            let records = batch_records(g, sig, e.order)
+            match sig {
+                .Logs => olly.otlp.encode_logs_json(records, mut out)
+                .Traces => olly.otlp.encode_traces_json(records, mut out)
+            }
+        }
+        .Ndjson => olly.otlp.encode_ndjson(batch_records(g, sig, e.order), mut out)
+    }
+}
+
+/// The rows of a batch as `(pod, row)`, in the order they are sent.
+priv fn batch_order(g: Gen, sig: olly.core.Signal, first: u64, n: u64, mut order: Vec<(u64, u64)>) {
+    order.clear()
+    for i in first..first + n {
+        order.push((if sig is .Traces { span_pod(g, i) } else { 0 }, i))
+    }
+    if sig is .Traces { order.sort_by_key { x => x.0 } }
+}
+
+priv fn batch_records(g: Gen, sig: olly.core.Signal, order: [(u64, u64)]) -> Vec<olly.core.Record> {
+    let row = Row.new()
+    let out: Vec<olly.core.Record> = Vec.with_capacity(order.len())
+    for x in order {
+        g.fill(sig, x.1, mut row)
+        out.push(g.to_record(row))
+    }
+    out
+}
+
+priv fn Gen.write_proto(g: Gen, sig: olly.core.Signal, mut e: Encoder) {
+    let pod = std.u64.MAX
+    let group: u64 = 0
+    let scoped: u64 = 0
+    for k in 0..e.order.len() {
+        g.fill(sig, e.order[k].1, mut e.row)
+        if e.row.pod != pod {
+            if pod != std.u64.MAX {
+                e.w.end_message(2, scoped)
+                e.w.end_message(1, group)
+            }
+            pod = e.row.pod
+            group = e.w.begin_message(1)
+            e.w.message(1, g.resources[pod])
+            scoped = e.w.begin_message(2)
+            e.w.message(1, g.scopes[g.pods[pod].svc])
+        }
+        match sig {
+            .Logs => write_log(mut e.w, e.row)
+            .Traces => write_span(mut e.w, e.row)
+        }
+    }
+    if pod != std.u64.MAX {
+        e.w.end_message(2, scoped)
+        e.w.end_message(1, group)
+    }
+}
+
+priv fn write_ids(mut w: proto.Writer, row: Row, trace_field: proto.FieldNumber, span_field: proto.FieldNumber) {
+    let id: [u8; 16] = [0; 16]
+    for k in 0..8 {
+        id[k] = be_byte(row.trace_hi, k)
+        id[k + 8] = be_byte(row.trace_lo, k)
+    }
+    w.bytes(trace_field, id)
+    write_id(mut w, span_field, row.span_id)
+}
+
+priv fn write_id(mut w: proto.Writer, field: proto.FieldNumber, x: u64) {
+    let id: [u8; 8] = [0; 8]
+    for k in 0..8 { id[k] = be_byte(x, k) }
+    w.bytes(field, id)
+}
+
+/// Byte `k` of `x` in big-endian order.
+@inline
+priv fn be_byte(x: u64, k: u64) -> u8 { ((x >> (56 - 8 * k)) & 255).to_u8() }
+
+priv fn write_log(mut w: proto.Writer, row: Row) {
+    let m = w.begin_message(2)
+    w.fixed64(1, row.ts.to_u64())
+    w.enum_i32(2, row.num1.to_i32())
+    w.bytes(3, row.name)
+    let body = w.begin_message(5)
+    w.present_bytes(1, row.body)
+    w.end_message(5, body)
+    write_slots(mut w, 6, row)
+    if row.has_trace { write_ids(mut w, row, 9, 10) }
+    w.end_message(2, m)
+}
+
+priv fn write_span(mut w: proto.Writer, row: Row) {
+    let m = w.begin_message(2)
+    write_ids(mut w, row, 1, 2)
+    if row.parent_id != 0 { write_id(mut w, 4, row.parent_id) }
+    w.bytes(5, row.name)
+    w.enum_i32(6, row.num1.to_i32())
+    w.fixed64(7, row.ts.to_u64())
+    w.fixed64(8, (row.ts + row.dur).to_u64())
+    write_slots(mut w, 9, row)
+    let status = w.begin_message(15)
+    w.bytes(2, row.body)
+    w.enum_i32(3, row.num2.to_i32())
+    w.end_message(15, status)
+    w.end_message(2, m)
+}
+
+priv fn write_slots(mut w: proto.Writer, field: proto.FieldNumber, row: Row) {
+    for a in row.slots {
+        let kv = w.begin_message(field)
+        w.present_string(1, KEYS[a.key.to_u64()])
+        let any = w.begin_message(2)
+        match a.tag {
+            olly.core.T_INT => w.present_int64(3, a.bits.to_i64())
+            olly.core.T_FLOAT => w.present_double(4, std.f64.from_bits(a.bits))
+            olly.core.T_BOOL => w.present_bool(2, a.bits == 1)
+            _ => w.present_bytes(1, slot_text(row, a))
+        }
+        w.end_message(2, any)
+        w.end_message(field, kv)
+    }
+}
+
+priv fn write_text_attr(mut w: proto.Writer, key: str, v: str) {
+    let kv = w.begin_message(1)
+    w.present_string(1, key)
+    let any = w.begin_message(2)
+    w.present_string(1, v)
+    w.end_message(2, any)
+    w.end_message(1, kv)
+}
+
+/// Body of the OTLP `Resource` message of a pod.
+priv fn resource_proto(p: Pod) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_text_attr(mut w, "service.name", SERVICES[p.svc].name)
+    let attrs = resource_attrs(p)
+    for i in 0..attrs.len() { write_text_attr(mut w, attrs[i].0, attrs[i].1) }
+    w.finish()
+}
+
+/// Body of the OTLP `InstrumentationScope` message of a service.
+priv fn scope_proto(svc: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, SERVICES[svc].scope)
+    w.string(2, SERVICES[svc].scope_version)
+    w.finish()
+}
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Proto => "proto"
+        .Json => "json"
+        .Ndjson => "ndjson"
+    }
+}
+
+pub fn Format.parse(s: str) -> Option<Format> {
+    match s {
+        "proto" => .Some(Format.Proto)
+        "json" => .Some(Format.Json)
+        "ndjson" => .Some(Format.Ndjson)
+        _ => .None
+    }
+}

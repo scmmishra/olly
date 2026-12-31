@@ -1,0 +1,394 @@
+namespace olly.server
+
+// Every test runs requests through the real HTTP parser and router, without sockets. No worker
+// pool is wired, so worker routes run inline. The clock is fixed at 0 and the lookback is an hour.
+
+priv const HOUR_NS: i64 = 3_600_000_000_000
+priv const TRACE_HEX: str = "30313233343536373839616263646566"
+
+priv fn records() -> Vec<olly.core.Record> {
+    [
+        olly.core.Record { ts: 1000, num1: 9, trace_id: b"0123456789abcdef", span_id: b"12345678", service: "api", name: "INFO", body: "user logged in" },
+        olly.core.Record { ts: 2000, num1: 17, service: "db", name: "ERROR", body: "disk \"full\"" },
+    ]
+}
+
+/// `records()` plus one row far outside the lookback window.
+priv fn records_with_late() -> Vec<olly.core.Record> {
+    let rs = records()
+    rs.push(olly.core.Record { ts: 10 * HOUR_NS, service: "api", name: "late", body: "late" })
+    rs
+}
+
+priv fn encoded(route: IngestRoute, format: Format, rs: [olly.core.Record]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match route {
+        .Ndjson => olly.otlp.encode_ndjson(rs, mut out)
+        .Logs => if format is .Proto { olly.otlp.encode_logs_proto(rs, mut out) } else { olly.otlp.encode_logs_json(rs, mut out) }
+        .Traces => if format is .Proto { olly.otlp.encode_traces_proto(rs, mut out) } else { olly.otlp.encode_traces_json(rs, mut out) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn upload(route: IngestRoute, format: Format, body: [u8]) -> http.TestReq {
+    let path = match route {
+        .Logs => "/v1/logs"
+        .Traces => "/v1/traces"
+        .Ndjson => "/v1/ndjson"
+    }
+    let media = match format {
+        .Proto => "application/x-protobuf"
+        .Json => "Application/JSON; charset=utf-8"
+        .Ndjson => "application/x-ndjson"
+    }
+    http.TestReq.post(path).header("Content-Type", media).body_bytes(body)
+}
+
+priv fn call(req: http.TestReq) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(req, http.Config { max_body: MAX_BODY })
+}
+
+priv fn post(path: str, body: str) -> http.TestRes needs { http.Exchange } {
+    call(http.TestReq.post(path).body_text(body))
+}
+
+priv fn get(path: str) -> http.TestRes needs { http.Exchange } { call(http.TestReq.get(path)) }
+
+priv fn text(r: http.TestRes) -> str { std.text.from_utf8_lossy(r.body) }
+
+test "each ingest route and format stores the rows, plain and compressed" {
+    let cases: Vec<(IngestRoute, Format)> = [
+        (.Logs, .Proto), (.Logs, .Json), (.Traces, .Proto), (.Traces, .Json), (.Ndjson, .Ndjson),
+    ]
+    for (route, format) in cases {
+        let plain = encoded(route, format, records())
+        for encoding in ["identity", "gzip", "zstd"] {
+            provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+                let body = match encoding {
+                    "gzip" => std.compress.gzip.compress(plain)
+                    "zstd" => std.compress.zstd.compress(plain)
+                    _ => plain.clone()
+                }
+                let res = call(upload(route, format, body).header("Content-Encoding", encoding))
+                assert res.status == 200
+                let want = match format {
+                    .Proto => ""
+                    .Json => "{}"
+                    .Ndjson => "{\"accepted\":2,\"rejected\":0,\"error\":\"\"}"
+                }
+                assert text(res) == want
+                let stored = Probe.get().batches
+                assert stored.len() == 1
+                assert stored[0].0 == route.signal()
+                assert stored[0].1.len() == 2
+                assert stored[0].1.record(0).service == "api"
+                assert stored[0].1.ts(1) == 2000
+                let c = State.counters().ingest[route.signal().index() * FORMAT_COUNT + format.index()]
+                assert c.requests == 1 && c.errors == 0 && c.bytes == body.len()
+            }
+        }
+    }
+}
+
+test "rejected records give a partial success in the request format" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        let proto_res = call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records_with_late())))
+        assert proto_res.status == 200
+        assert proto_res.content_type() is .Some(ct) && ct == "application/x-protobuf"
+        // Field 1 (message), its length, then rejected = 1 as field 1 varint, then the message as field 2.
+        assert proto_res.body[0] == 10 && proto_res.body[2] == 8 && proto_res.body[3] == 1 && proto_res.body[4] == 18
+        assert proto_res.body[1].to_u64() == proto_res.body.len() - 2
+
+        let logs = text(call(upload(.Logs, .Json, encoded(.Logs, .Json, records_with_late()))))
+        assert logs.starts_with("{\"partialSuccess\":{\"rejectedLogRecords\":\"1\",\"errorMessage\":\"")
+        let spans = text(call(upload(.Traces, .Json, encoded(.Traces, .Json, records_with_late()))))
+        assert spans.starts_with("{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"errorMessage\":\"")
+        let nd = text(call(upload(.Ndjson, .Ndjson, encoded(.Ndjson, .Ndjson, records_with_late()))))
+        assert nd.starts_with("{\"accepted\":2,\"rejected\":1,\"error\":\"") && !nd.ends_with("\"\"}")
+        assert Probe.get().batches.len() == 4
+    }
+}
+
+test "a batch without one good row is 200 and does not reach the engine" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        let late = records_with_late()[2..3].to_vec()
+        let res = call(upload(.Logs, .Json, encoded(.Logs, .Json, late)))
+        assert res.status == 200
+        assert text(res).contains("\"rejectedLogRecords\":\"1\"")
+        assert Probe.get().batches.len() == 0
+    }
+}
+
+test "engine refusals map to status codes and error bodies" {
+    let cases: Vec<(olly.engine.IngestError, u16, str, u8)> = [
+        (.Busy("later"), 429, "busy", 8), (.DiskFull("full"), 507, "disk_full", 8),
+        (.Io("bad disk"), 503, "io", 14), (.Closed, 503, "closed", 14),
+    ]
+    for (e, status, code, grpc) in cases {
+        provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+            Probe.fail_ingest(e)
+            let p = call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
+            assert p.status == status
+            assert p.body[0] == 8 && p.body[1] == grpc && p.body[2] == 18
+            assert p.has_header("Retry-After") == (status == 429)
+            let j = call(upload(.Traces, .Json, encoded(.Traces, .Json, records())))
+            assert j.status == status && text(j).starts_with("{\"code\":$grpc,\"message\":\"")
+            let n = call(upload(.Ndjson, .Ndjson, encoded(.Ndjson, .Ndjson, records())))
+            assert n.status == status && text(n).starts_with("{\"error\":{\"code\":\"$code\"")
+            let c = State.counters()
+            assert c.refused_429 + c.refused_503 + c.refused_507 == 3
+        }
+    }
+}
+
+test "malformed ingest bodies are client errors" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        assert call(upload(.Logs, .Proto, b"\xff\xff\xff\xff")).status == 400
+        assert call(upload(.Traces, .Proto, b"\x0a\x7f")).status == 400
+        assert call(upload(.Logs, .Json, b"{\"resourceLogs\":[")).status == 400
+        assert call(upload(.Traces, .Json, b"")).status == 400
+        for encoding in ["gzip", "zstd"] {
+            assert call(upload(.Logs, .Json, b"not compressed").header("Content-Encoding", encoding)).status == 400
+            assert call(upload(.Logs, .Json, b"").header("Content-Encoding", encoding)).status == 400
+        }
+        assert call(upload(.Logs, .Json, b"{}").header("Content-Encoding", "br")).status == 415
+        assert call(http.TestReq.post("/v1/logs").header("Content-Type", "text/plain").body_text("x")).status == 415
+        assert call(http.TestReq.post("/v1/logs").body_text("x")).status == 415
+        assert Probe.get().batches.len() == 0
+    }
+}
+
+test "oversized bodies are 413, before and after decompression" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        let big: Vec<u8> = Vec.filled(MAX_BODY + 1, ' ')
+        assert call(upload(.Ndjson, .Ndjson, big)).status == 413
+        let huge: Vec<u8> = Vec.filled(MAX_DECODED + 1, ' ')
+        let bomb = std.compress.zstd.compress(huge)
+        assert bomb.len() < 1_000_000
+        assert call(upload(.Ndjson, .Ndjson, bomb).header("Content-Encoding", "zstd")).status == 413
+    }
+}
+
+test "memory pressure and shutdown refuse uploads" {
+    provide { Probe.Memory, Fake, State.Live(1_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        let body = encoded(.Ndjson, .Ndjson, records())
+        assert call(upload(.Ndjson, .Ndjson, body)).status == 200
+        State.set_memtable_bytes(999)
+        let res = call(upload(.Ndjson, .Ndjson, body))
+        assert res.status == 429 && res.header("Retry-After") is .Some(s) && s == "1"
+        // A length near the top of u64 must not overflow the check.
+        assert State.over_memory(std.u64.MAX)
+        State.set_memtable_bytes(0)
+        assert call(upload(.Ndjson, .Ndjson, body)).status == 200
+        State.begin_stop()
+        assert call(upload(.Ndjson, .Ndjson, body)).status == 503
+        assert get("/readyz").status == 503
+        assert get("/healthz").status == 200
+    }
+}
+
+test "query answers rows and groups" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
+        let rows = post("/query", "{\"signal\":\"logs\",\"filter\":{\"eq\":[\"service\",\"db\"]}}")
+        assert rows.status == 200
+        assert rows.content_type() is .Some(ct) && ct == "application/json"
+        assert text(rows) == "{\"rows\":[{\"ts\":2000,\"seq\":2,\"service\":\"db\",\"severity_number\":17,\"severity_text\":\"ERROR\",\"body\":\"disk \\\"full\\\"\",\"attributes\":{}}]}"
+        let groups = post("/query", "{\"signal\":\"logs\",\"aggs\":[{\"fn\":\"count\"}],\"timeout_ms\":18446744073709551615,\"id\":9}")
+        assert groups.status == 200 && text(groups) == "{\"groups\":[{\"key\":[],\"values\":[3]}]}"
+        let seen = Probe.get().queries
+        // Without an id the server picks one, so that shutdown can cancel the query.
+        assert seen[0].id != 0 && seen[0].timeout_ms == DEFAULT_TIMEOUT_MS
+        assert seen[1].id == 9 && seen[1].timeout_ms == MAX_TIMEOUT_MS
+        let c = State.counters()
+        assert c.queries[0].count == 1 && c.queries[1].count == 1
+        assert State.running_queries().len() == 0
+    }
+}
+
+test "query errors map to status codes" {
+    let cases: Vec<(olly.core.QueryError, u16, str)> = [
+        (.BadQuery("no"), 400, "bad_query"), (.Timeout, 408, "timeout"), (.Cancelled, 499, "cancelled"),
+        (.MemoryExceeded, 422, "memory_exceeded"), (.Integrity("crc"), 500, "integrity"), (.Io("eio"), 500, "io"),
+    ]
+    for (e, status, code) in cases {
+        provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+            Probe.fail_queries(e)
+            let want = "{\"error\":{\"code\":\"$code\""
+            let rows = post("/query", "{\"signal\":\"logs\"}")
+            assert rows.status == status && text(rows).starts_with(want)
+            let groups = post("/query", "{\"signal\":\"logs\",\"aggs\":[{\"fn\":\"count\"}]}")
+            assert groups.status == status && text(groups).starts_with(want)
+            let trace = get("/trace/$TRACE_HEX")
+            assert trace.status == status && text(trace).starts_with(want)
+            let tail = post("/tail", "{\"signal\":\"logs\"}")
+            assert tail.status == status && text(tail).starts_with(want)
+            assert State.counters().queries[2].errors == 1
+            assert State.running_queries().len() == 0
+        }
+    }
+}
+
+test "malformed queries are 400" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        for body in ["", "{", "[]", "{\"signal\":\"metrics\"}", "{\"signal\":\"logs\",\"filter\":{\"regex\":[\"body\",\"(\"]}}"] {
+            for path in ["/query", "/tail"] {
+                let res = post(path, body)
+                assert res.status == 400 && text(res).starts_with("{\"error\":{\"code\":\"bad_query\"")
+            }
+        }
+        assert call(http.TestReq.post("/query").body_bytes(b"\xff\xfe")).status == 400
+        assert Probe.get().queries.len() == 0
+    }
+}
+
+test "a full query cap answers 503 and frees again" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+        assert State.query_start(5) is .Some(5)
+        let res = post("/query", "{\"signal\":\"logs\"}")
+        assert res.status == 503 && res.has_header("Retry-After")
+        assert get("/trace/$TRACE_HEX").status == 503
+        assert State.counters().queries_refused == 2
+        State.query_end(5, .Rows, 1, true)
+        assert post("/query", "{\"signal\":\"logs\"}").status == 200
+    }
+}
+
+test "cancel passes the id on" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+        assert post("/query/42/cancel", "").status == 202
+        assert Probe.get().cancelled == [42]
+        for id in ["0", "x", "-1", "99999999999999999999"] { assert post("/query/$id/cancel", "").status == 400 }
+        assert Probe.get().cancelled.len() == 1
+    }
+}
+
+test "trace returns spans and logs of one trace, oldest first" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+        call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
+        call(upload(.Traces, .Proto, encoded(.Traces, .Proto, records())))
+        let body = text(get("/trace/$TRACE_HEX?start=5&end=1500"))
+        assert body.starts_with("{\"spans\":[{\"ts\":1000,\"seq\":3,\"service\":\"api\",\"name\":\"INFO\",\"kind\":9")
+        assert body.contains("}],\"logs\":[{\"ts\":1000,\"seq\":1,") && body.ends_with("}]}")
+        let q = Probe.get().queries[1].clone()
+        assert !q.order_desc && q.limit == TRACE_LIMIT && q.start == 5 && q.end == 1500
+        assert text(get("/trace/$TRACE_HEX?start=1001")) == "{\"spans\":[],\"logs\":[]}"
+        for bad in ["zz", "0123", "${TRACE_HEX}00", "3031323334353637383961626364656g", "$TRACE_HEX?start=soon", "$TRACE_HEX?end=99999999999999999999", "$TRACE_HEX?end="] {
+            assert get("/trace/$bad").status == 400
+        }
+    }
+}
+
+test "tail streams matching rows and reports drops" {
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, http.SseHub.MemoryWithKey(key, http.SseHubConfig { max_pending_per_conn: 3 }), Api } {
+        let res = post("/tail", "{\"signal\":\"logs\",\"filter\":{\"eq\":[\"service\",\"db\"]}}")
+        assert res.status == 200
+        assert res.content_type() is .Some(ct) && ct.starts_with("text/event-stream")
+        call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
+        pump_tails()
+        let got = http.SseHub.drain_pending()
+        assert got.len() == 1
+        assert got[0].frame.event == "" && got[0].frame.id == "2"
+        assert got[0].frame.data.starts_with("{\"ts\":2000,\"seq\":2,") && got[0].frame.data.ends_with("\"attributes\":{}}")
+
+        // The engine dropped 4 rows, and of 5 new rows the hub takes only 3.
+        Probe.drop_tail_rows(4)
+        for _ in 0..5 { call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records()))) }
+        pump_tails()
+        assert http.SseHub.drain_pending().len() == 3
+        assert State.tails()[0].owed == 6
+        pump_tails()
+        let notice = http.SseHub.drain_pending()
+        assert notice.len() == 1 && notice[0].frame.event == "dropped" && notice[0].frame.data == "{\"dropped\":6}"
+        assert State.tails()[0].owed == 0
+        let c = State.counters()
+        assert c.tail_events == 4 && c.tail_dropped == 6 && c.tail_streams == 1
+
+        tail_closed(State.tails()[0].conn)
+        assert Probe.get().closed_tails == [FAKE_SUB] && State.tails().len() == 0
+    }
+}
+
+test "a subscription the engine closed is forgotten" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, http.SseHub.None, Api } {
+        assert post("/tail", "{\"signal\":\"logs\"}").status == 200
+        assert State.tails().len() == 1
+        Probe.close_tail(FAKE_SUB)
+        pump_tails()
+        assert State.tails().len() == 0
+    }
+}
+
+test "readiness follows read_only" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+        assert get("/readyz").status == 200
+        Probe.set_stats(olly.engine.Stats { read_only: true })
+        assert get("/readyz").status == 503
+        assert get("/healthz").status == 200
+        Probe.set_stats(olly.engine.Stats {})
+        assert get("/readyz").status == 200
+    }
+}
+
+test "metrics and stats list every series" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+        Probe.set_stats(olly.engine.Stats { ingest_rows_logs: 12, min_ts: -5, read_only: true, segments: 3 })
+        call(upload(.Traces, .Json, encoded(.Traces, .Json, records())))
+        State.query_end(1, .Groups, 7_000_000, false)
+        State.set_rss(4096)
+        let res = get("/metrics")
+        assert res.content_type() is .Some(ct) && ct.starts_with("text/plain; version=0.0.4")
+        let lines = text(res).split("\n")
+        for want in [
+            "# TYPE olly_ingest_rows_logs_total counter", "olly_ingest_rows_logs_total 12", "olly_segments 3",
+            "olly_min_ts -5", "olly_read_only 1", "olly_tail_dropped_total 0",
+            "olly_http_ingest_requests_total{signal=\"traces\",format=\"json\"} 1",
+            "olly_http_ingest_requests_total{signal=\"logs\",format=\"ndjson\"} 0",
+            "olly_http_ingest_refused_total{status=\"429\"} 0",
+            "olly_http_query_errors_total{kind=\"groups\"} 1",
+            "olly_http_query_seconds_bucket{kind=\"groups\",le=\"0.005\"} 0",
+            "olly_http_query_seconds_bucket{kind=\"groups\",le=\"0.01\"} 1",
+            "olly_http_query_seconds_bucket{kind=\"groups\",le=\"+Inf\"} 1",
+            "olly_http_query_seconds_count{kind=\"groups\"} 1",
+            "olly_http_tail_streams 0", "process_resident_memory_bytes 4096",
+        ] {
+            std.test.assert_eq(want, lines.contains(want), true)
+        }
+        let stats = text(get("/stats"))
+        assert stats.starts_with("{\"ingest_batches\":0,\"ingest_rows_logs\":12,") && stats.ends_with(",\"min_ts\":-5,\"max_ts\":0,\"read_only\":true}")
+    }
+}
+
+test "unknown paths and wrong methods" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+        assert get("/nope").status == 404
+        assert get("/v1/logs").status == 405
+        assert post("/healthz", "").status == 405
+    }
+}
+
+priv fn flags() -> Flags {
+    Flags {
+        data_dir: "/d", listen: "0.0.0.0:80", max_memory_bytes: 400, max_disk_bytes: 5, disk_full: "reject",
+        retention: 7, lookback: 60, sync: "ordered", shutdown_timeout: 3, workers: 4, max_queries: 1,
+    }
+}
+
+test "flags map onto the two configurations" {
+    let s = flags().settings()?
+    assert s.addr == 0 && s.port == 80 && s.lookback_ns == 60_000_000_000 && s.shutdown_ms == 3000 && s.workers == 4
+    let c = flags().engine_config()?
+    assert c.data_dir == "/d" && c.max_memory_bytes == 400 && c.memtable_bytes == 100 && c.max_disk_bytes == 5
+    assert !c.evict_oldest && c.ttl_ns == 7_000_000_000 && !c.stable_sync
+    let local = Flags { listen: "localhost:4318", ..flags() }
+    assert local.settings()?.addr == http.LOOPBACK
+    for bad in ["", "80", "1.2.3:80", "1.2.3.256:80", "1.2.3.4:65536", "a.b.c.d:1", ":80"] {
+        let f = Flags { listen: bad.clone(), ..flags() }
+        assert (try f.settings()).is_err()
+    }
+    let long = Flags { lookback: std.u64.MAX, ..flags() }
+    assert (try long.settings()).is_err()
+    let typo = Flags { sync: "fast", ..flags() }
+    assert (try typo.engine_config()).is_err()
+}

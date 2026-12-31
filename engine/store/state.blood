@@ -1,0 +1,302 @@
+namespace olly.store
+
+// Locks, in the order they may be nested: `maint`, `writer`, then one of the others.
+// No file I/O happens under `view`, `pending`, `tails`, `queries` or `counters`.
+// None of these structs is a `linear struct`: that would make the shared state not shareable.
+
+priv struct Core {
+    cfg: olly.engine.Config
+    wal_dir: str
+    seg_dir: str
+    /// The generation that takes new rows. Held for a whole group commit, sync included.
+    writer: Mutex<Writer>
+    /// Batches waiting for a commit, and results waiting for their callers.
+    pending: Mutex<Pending>
+    /// What readers can see.
+    view: Mutex<View>
+    /// Held by the one task that flushes or deletes files.
+    maint: Mutex<Maint>
+    tails: Mutex<Tails>
+    /// Number of open subscriptions, readable without a lock.
+    tail_count: Atomic<u64>
+    queries: Mutex<Queries>
+    counters: Mutex<olly.engine.Stats>
+    /// Ingest was refused for lack of space: the next tick freezes the active generation to make room.
+    freeze_wanted: Atomic<bool>
+}
+
+priv struct Writer {
+    wal: olly.wal.Wal
+    next_seq: u64
+    /// A newer WAL file may be on disk although `wal` is still in use. Recovery accepts a torn tail
+    /// only in the newest file, so nothing may be written before the rotation is complete.
+    must_rotate: bool
+}
+
+/// An immutable batch of rows in memory. `len`, `bytes` and `base_seq` repeat what `rows` says.
+priv struct Batch {
+    signal: olly.core.Signal
+    rows: Shared<olly.core.RowBuf>
+    base_seq: u64
+    len: u64
+    bytes: u64
+}
+
+/// The rows of one generation, in WAL order.
+priv struct MemGen {
+    gen: u64
+    batches: Vec<Batch>
+    rows: u64 = 0
+    bytes: u64 = 0
+    /// Both are meaningless when `rows` is 0.
+    min_ts: i64 = std.i64.MAX
+    max_ts: i64 = std.i64.MIN
+    wal_bytes: u64 = 0
+    /// Recovery found damage in the WAL file, so it is renamed instead of deleted.
+    damaged: bool = false
+}
+
+priv struct LiveSeg {
+    signal: olly.core.Signal
+    path: str
+    rows: u64
+    bytes: u64
+    min_ts: i64
+    max_ts: i64
+    seg: Shared<olly.seg.SegFile>
+}
+
+/// Every stored row is in exactly one of `active`, `frozen` and `segs`.
+priv struct View {
+    active: MemGen
+    /// Oldest first.
+    frozen: Vec<MemGen>
+    segs: Vec<LiveSeg>
+    /// Bytes of files on disk, including files that still have to be deleted.
+    wal_bytes: u64 = 0
+    seg_bytes: u64 = 0
+}
+
+/// A file that no reader needs any more.
+priv struct Retired {
+    dir: str
+    path: str
+    bytes: u64
+    is_wal: bool
+    /// Keep the file under the name `<path>.corrupt`.
+    keep: bool
+}
+
+priv struct Maint {
+    retired: Vec<Retired>
+}
+
+priv const CORRUPT_SUFFIX: str = ".corrupt"
+priv const TMP_SUFFIX: str = ".tmp"
+
+priv fn memgen_new(gen: u64) -> MemGen { MemGen { gen, batches: Vec.new_linear() } }
+
+priv fn batch_new(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> Batch {
+    let base_seq = rows.base_seq
+    let len = rows.len()
+    let bytes = rows.byte_len()
+    Batch { signal, rows: Shared.new(move rows), base_seq, len, bytes }
+}
+
+priv fn batch_share(b: Batch) -> Batch {
+    Batch { signal: b.signal, rows: b.rows.share(), base_seq: b.base_seq, len: b.len, bytes: b.bytes }
+}
+
+priv fn batch_release(move b: Batch) {
+    let Batch { rows, .. } = move b
+    rows.release()
+}
+
+priv fn batches_release(move v: Vec<Batch>) { v.drain_with { move b => batch_release(move b) } }
+
+priv fn memgen_push(mut g: MemGen, move b: Batch, min_ts: i64, max_ts: i64) {
+    g.rows += b.len
+    g.bytes += b.bytes
+    g.min_ts = std.num.min(g.min_ts, min_ts)
+    g.max_ts = std.num.max(g.max_ts, max_ts)
+    g.batches.push_linear(move b)
+}
+
+priv fn memgen_release(move g: MemGen) {
+    let MemGen { batches, .. } = move g
+    batches_release(move batches)
+}
+
+priv fn seg_release(move s: Shared<olly.seg.SegFile>) needs { std.sys.Fs } {
+    s.release_with { move x => x.close() }
+}
+
+priv fn liveseg_release(move s: LiveSeg) needs { std.sys.Fs } {
+    let LiveSeg { seg, .. } = move s
+    seg_release(move seg)
+}
+
+priv fn livesegs_release(move v: Vec<LiveSeg>) needs { std.sys.Fs } {
+    v.drain_with { move s => liveseg_release(move s) }
+}
+
+priv fn view_release(move v: View) needs { std.sys.Fs } {
+    let View { active, frozen, segs, .. } = move v
+    memgen_release(move active)
+    frozen.drain_with { move g => memgen_release(move g) }
+    livesegs_release(move segs)
+}
+
+/// Row bytes in memory, frozen generations included.
+priv fn view_mem_bytes(v: View) -> u64 {
+    let n = v.active.bytes
+    for g in v.frozen.view_linear() { n += g.bytes }
+    n
+}
+
+priv fn close_core(move core: Core) needs { std.sys.Fs } {
+    let Core { writer, pending, view, maint, tails, queries, counters, .. } = move core
+    let Writer { wal, .. } = writer.into_inner()
+    // Acknowledged rows are already synced. This makes them stable when `stable_sync` is off.
+    if !wal.is_broken() { wal.sync(.Stable) ?? () }
+    wal.close()
+    view_release(view.into_inner())
+    let Pending { items, .. } = pending.into_inner()
+    items.drain_with { move w =>
+        let Waiting { turn, .. } = move w
+        turn.release()
+    }
+    let _ = maint.into_inner()
+    let _ = tails.into_inner()
+    let _ = queries.into_inner()
+    let _ = counters.into_inner()
+}
+
+/// Handles to all rows of one signal at one point in time. Nothing they point to changes or goes
+/// away while the snapshot is held: deleted segments stay readable through their open file.
+pub struct Snapshot {
+    /// Memtable batches, ascending by `base_seq`.
+    pub bufs: Vec<Shared<olly.core.RowBuf>>
+    /// Live segments, in no particular order.
+    pub segs: Vec<Shared<olly.seg.SegFile>>
+}
+
+/// Gives the handles back. The last holder of a deleted segment closes its file.
+pub fn Snapshot.release(move s: Snapshot) needs { std.sys.Fs } {
+    let Snapshot { bufs, segs } = move s
+    bufs.drain_with { move b => b.release() }
+    segs.drain_with { move x => seg_release(move x) }
+}
+
+priv fn take_snapshot(core: Core, signal: olly.core.Signal) -> Snapshot {
+    core.view.with { v =>
+        let bufs: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
+        let segs: Vec<Shared<olly.seg.SegFile>> = Vec.new_linear()
+        for g in v.frozen.view_linear() { share_batches(g, signal, mut bufs) }
+        share_batches(v.active, signal, mut bufs)
+        for s in v.segs.view_linear() {
+            if s.signal == signal { segs.push_linear(s.seg.share()) }
+        }
+        Snapshot { bufs, segs }
+    }
+}
+
+priv fn share_batches(g: MemGen, signal: olly.core.Signal, mut out: Vec<Shared<olly.core.RowBuf>>) {
+    for b in g.batches.view_linear() {
+        if b.signal == signal { out.push_linear(b.rows.share()) }
+    }
+}
+
+priv fn cutoff(core: Core) -> i64 needs { std.sys.Clock } {
+    if core.cfg.ttl_ns <= 0 { return std.i64.MIN }
+    let now = std.sys.Clock.wall().ns
+    if now < std.i64.MIN + core.cfg.ttl_ns { std.i64.MIN } else { now - core.cfg.ttl_ns }
+}
+
+// ---- queries ----
+
+@derive(Copy)
+priv struct QueryState {
+    /// Running queries that use this id.
+    users: u64
+    cancelled: bool
+}
+
+priv struct Queries {
+    active: u64
+    by_id: Map<u64, QueryState>
+}
+
+priv fn begin_query(core: Core, id: u64) {
+    core.queries.with { mut q =>
+        q.active += 1
+        if id != 0 {
+            let s = q.by_id.lookup(id) ?? QueryState { users: 0, cancelled: false }
+            q.by_id.insert(id, QueryState { users: s.users + 1, cancelled: s.cancelled })
+        }
+    }
+    core.counters.with { mut c => c.queries += 1 }
+}
+
+priv fn end_query(core: Core, id: u64, ok: bool) {
+    core.queries.with { mut q =>
+        q.active -= std.num.min(q.active, 1)
+        if q.by_id.lookup(id) is .Some(s) {
+            if s.users > 1 {
+                q.by_id.insert(id, QueryState { users: s.users - 1, cancelled: s.cancelled })
+            } else {
+                let _ = q.by_id.remove(id)
+            }
+        }
+    }
+    if !ok { core.counters.with { mut c => c.query_errors += 1 } }
+}
+
+priv fn cancel_query(core: Core, id: u64) {
+    core.queries.with { mut q =>
+        if q.by_id.lookup(id) is .Some(s) { q.by_id.insert(id, QueryState { users: s.users, cancelled: true }) }
+    }
+}
+
+priv fn query_cancelled(core: Core, id: u64) -> bool {
+    if id == 0 { return false }
+    core.queries.with { q =>
+        if q.by_id.lookup(id) is .Some(s) { s.cancelled } else { false }
+    }
+}
+
+// ---- statistics ----
+
+priv fn read_stats(core: Core) -> olly.engine.Stats {
+    let s = core.counters.with { c => c.clone() }
+    core.view.with { v =>
+        let lo = std.i64.MAX
+        let hi = std.i64.MIN
+        add_gauges(mut s, v.active, mut lo, mut hi)
+        for g in v.frozen.view_linear() { add_gauges(mut s, g, mut lo, mut hi) }
+        for x in v.segs.view_linear() {
+            s.segment_rows += x.rows
+            lo = std.num.min(lo, x.min_ts)
+            hi = std.num.max(hi, x.max_ts)
+        }
+        s.frozen_generations = v.frozen.len_linear()
+        s.segments = v.segs.len_linear()
+        s.wal_bytes = v.wal_bytes
+        s.segment_bytes = v.seg_bytes
+        if lo <= hi {
+            s.min_ts = lo
+            s.max_ts = hi
+        }
+    }
+    s.active_queries = core.queries.with { q => q.active }
+    s.tail_subscribers = core.tail_count.load(.Relaxed)
+    s
+}
+
+priv fn add_gauges(mut s: olly.engine.Stats, g: MemGen, mut lo: i64, mut hi: i64) {
+    if g.rows == 0 { return }
+    s.memtable_rows += g.rows
+    s.memtable_bytes += g.bytes
+    lo = std.num.min(lo, g.min_ts)
+    hi = std.num.max(hi, g.max_ts)
+}

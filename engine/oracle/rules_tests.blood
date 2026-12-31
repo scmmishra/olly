@@ -1,0 +1,393 @@
+namespace olly.oracle
+
+// One hand-written case per rule of docs/SEMANTICS.md. The expected answers come from the text, not from any code.
+
+const ALL_TIME: i64 = std.i64.MIN
+
+priv fn attr(key: str, move val: olly.core.Value) -> olly.core.Attr { olly.core.Attr { key: key.clone(), val } }
+
+/// Five logs with one value of every kind under key `v`. Row 5 has nothing at all.
+priv fn kinds() -> Vec<olly.core.Record> {
+    [
+        olly.core.Record { ts: 1, seq: 1, num1: 9, service: "api", name: "INFO", body: "one", trace_id: b"0123456789abcdef", attrs: [attr("v", olly.core.Value.Int(1))] }
+        olly.core.Record { ts: 2, seq: 2, num1: 17, service: "db", body: "two", span_id: b"12345678", attrs: [attr("v", olly.core.Value.Float(1.5))] }
+        olly.core.Record { ts: 3, seq: 3, attrs: [attr("v", olly.core.Value.Str("1"))] }
+        olly.core.Record { ts: 4, seq: 4, attrs: [attr("v", olly.core.Value.Bool(true))] }
+        olly.core.Record { ts: 5, seq: 5 }
+    ]
+}
+
+/// One log per value, all under key `v`, with `seq` 1, 2, 3, ...
+priv fn values(vals: Vec<olly.core.Value>) -> Vec<olly.core.Record> {
+    let out: Vec<olly.core.Record> = []
+    for v in vals {
+        let n = out.len() + 1
+        out.push(olly.core.Record { ts: n.to_i64(), seq: n, attrs: [attr("v", v.clone())] })
+    }
+    out
+}
+
+priv fn bodies(texts: Vec<str>) -> Vec<olly.core.Record> {
+    let out: Vec<olly.core.Record> = []
+    for t in texts {
+        let n = out.len() + 1
+        out.push(olly.core.Record { ts: n.to_i64(), seq: n, body: t.clone() })
+    }
+    out
+}
+
+/// The `seq` of every returned row, as text: `"1 3 4"`.
+priv fn seqs(res: olly.core.RowsResult) -> str {
+    let s = ""
+    for r in res.rows {
+        if s.len() > 0 { s.push(" ") }
+        s.push("${r.seq}")
+    }
+    s
+}
+
+priv fn run_filter(records: Vec<olly.core.Record>, f: olly.core.Filter, keys: Vec<str>) -> str fails { olly.api.BadQuery } {
+    let q = olly.core.Query { start: std.i64.MIN, filter: f.clone(), keys: keys.clone(), order_desc: false }
+    seqs(run_rows(records, q, ALL_TIME)?)
+}
+
+/// The rows that pass a JSON filter, oldest first.
+priv fn hits(records: Vec<olly.core.Record>, filter: str) -> str fails { olly.api.BadQuery } {
+    let q = olly.api.parse_query("{\"signal\":\"logs\",\"order\":\"asc\",\"filter\":$filter}")?
+    seqs(run_rows(records, q, ALL_TIME)?)
+}
+
+/// `v op <value>` for a value JSON cannot hold.
+priv fn hits_v(records: Vec<olly.core.Record>, op: olly.core.Op, value: olly.core.Value) -> str fails { olly.api.BadQuery } {
+    run_filter(records, olly.core.Filter.Cmp { field: olly.core.Field.Attr(0), op, value: value.clone() }, ["v"])?
+}
+
+// ---- comparisons ----
+
+test "rules: a missing field fails every comparison, also ne" {
+    assert hits(kinds(), "{\"ne\":[\"v\",7]}")? == "1 2 3 4"
+    assert hits(kinds(), "{\"ne\":[\"absent\",7]}")? == ""
+    assert hits(kinds(), "{\"not\":{\"eq\":[\"absent\",7]}}")? == "1 2 3 4 5"
+    assert hits(kinds(), "{\"ne\":[\"service\",\"api\"]}")? == "2"
+    assert hits(kinds(), "{\"eq\":[\"service\",\"\"]}")? == ""
+}
+
+test "rules: another kind is only ever not equal" {
+    assert hits(kinds(), "{\"eq\":[\"v\",\"1\"]}")? == "3"
+    assert hits(kinds(), "{\"ne\":[\"v\",\"1\"]}")? == "1 2 4"
+    assert hits(kinds(), "{\"gte\":[\"v\",\"\"]}")? == "3"
+    assert hits(kinds(), "{\"eq\":[\"v\",true]}")? == "4"
+    assert hits(kinds(), "{\"ne\":[\"v\",false]}")? == "1 2 3 4"
+    assert hits(kinds(), "{\"lt\":[\"v\",100]}")? == "1 2"
+    assert hits(kinds(), "{\"eq\":[\"severity_number\",\"9\"]}")? == ""
+}
+
+test "rules: ints and floats compare as numbers" {
+    assert hits(kinds(), "{\"eq\":[\"v\",1.0]}")? == "1"
+    assert hits(kinds(), "{\"gt\":[\"v\",1]}")? == "2"
+    assert hits(kinds(), "{\"gte\":[\"v\",1]}")? == "1 2"
+    assert hits(kinds(), "{\"lte\":[\"v\",1.5]}")? == "1 2"
+    // 2^53 and 2^53 + 1 differ as i64 but not as f64.
+    let big = values([olly.core.Value.Int(9007199254740993)])
+    assert hits(big, "{\"eq\":[\"v\",9007199254740992]}")? == ""
+    assert hits(big, "{\"eq\":[\"v\",9007199254740992.0]}")? == "1"
+}
+
+test "rules: with a nan only ne holds" {
+    let nan = olly.core.Value.Float(std.f64.NAN)
+    let rows = values([nan.clone(), olly.core.Value.Int(1), olly.core.Value.Float(2.0)])
+    let ops: [olly.core.Op; 5] = [.Eq, .Lt, .Le, .Gt, .Ge]
+    for op in ops {
+        assert hits_v(rows, op, nan)? == ""
+        assert !hits_v(rows, op, olly.core.Value.Int(1))?.contains("1")
+    }
+    assert hits_v(rows, olly.core.Op.Ne, nan)? == "1 2 3"
+    assert hits_v(rows, olly.core.Op.Ne, olly.core.Value.Int(1))? == "1 3"
+    assert run_filter(rows, olly.core.Filter.In { field: olly.core.Field.Attr(0), values: [nan] }, ["v"])? == ""
+}
+
+test "rules: bools have no order" {
+    let rows = values([olly.core.Value.Bool(true), olly.core.Value.Bool(false)])
+    assert hits(rows, "{\"eq\":[\"v\",true]}")? == "1"
+    assert hits(rows, "{\"ne\":[\"v\",true]}")? == "2"
+    assert hits(rows, "{\"lt\":[\"v\",true]}")? == ""
+    assert hits(rows, "{\"lte\":[\"v\",true]}")? == ""
+    assert hits(rows, "{\"gt\":[\"v\",false]}")? == ""
+    assert hits(rows, "{\"gte\":[\"v\",false]}")? == ""
+}
+
+test "rules: strings compare by bytes" {
+    let rows = bodies(["B", "a", "aa", "é", "z"])
+    assert hits(rows, "{\"lt\":[\"body\",\"a\"]}")? == "1"
+    assert hits(rows, "{\"gt\":[\"body\",\"a\"]}")? == "3 4 5"
+    assert hits(rows, "{\"gt\":[\"body\",\"z\"]}")? == "4"
+}
+
+test "rules: in is eq with any of the values" {
+    assert hits(kinds(), "{\"in\":[\"v\",[1.5,\"1\"]]}")? == "2 3"
+    assert hits(kinds(), "{\"in\":[\"v\",[1.0,true]]}")? == "1 4"
+    assert hits(kinds(), "{\"in\":[\"v\",[]]}")? == ""
+    assert hits(kinds(), "{\"not\":{\"in\":[\"v\",[1]]}}")? == "2 3 4 5"
+}
+
+test "rules: ids match by bytes and are missing when empty" {
+    let hex = "30313233343536373839616263646566"
+    assert hits(kinds(), "{\"eq\":[\"trace_id\",\"$hex\"]}")? == "1"
+    assert hits(kinds(), "{\"ne\":[\"trace_id\",\"$hex\"]}")? == ""
+    assert hits(kinds(), "{\"ne\":[\"trace_id\",\"00000000000000000000000000000001\"]}")? == "1"
+    assert hits(kinds(), "{\"in\":[\"span_id\",[\"0000000000000001\",\"3132333435363738\"]]}")? == "2"
+    assert hits(kinds(), "{\"exists\":\"span_id\"}")? == "2"
+    // An empty id never equals a missing one.
+    assert run_filter(kinds(), olly.core.Filter.IdEq { field: olly.core.Field.TraceId, id: [] }, [])? == ""
+}
+
+test "rules: exists means not missing" {
+    assert hits(kinds(), "{\"exists\":\"v\"}")? == "1 2 3 4"
+    assert hits(kinds(), "{\"exists\":\"severity_text\"}")? == "1"
+    assert hits(kinds(), "{\"exists\":\"num2\"}")? == "1 2 3 4 5"
+    // An empty attribute string is present. An empty core string is missing.
+    assert hits(values([olly.core.Value.Str("")]), "{\"exists\":\"v\"}")? == "1"
+    assert hits(bodies([""]), "{\"exists\":\"body\"}")? == ""
+}
+
+test "rules: the first value of a repeated key wins" {
+    let rows: Vec<olly.core.Record> = [olly.core.Record { ts: 1, seq: 1, attrs: [attr("v", olly.core.Value.Int(1)), attr("a", olly.core.Value.Int(3)), attr("v", olly.core.Value.Int(2))] }]
+    assert hits(rows, "{\"eq\":[\"v\",1]}")? == "1"
+    assert hits(rows, "{\"eq\":[\"v\",2]}")? == ""
+    let res = run_rows(rows, olly.core.Query {}, ALL_TIME)?
+    // Returned attributes are sorted by key.
+    assert res.rows[0].attrs.len() == 2
+    assert res.rows[0].attrs[0].key == "a" && res.rows[0].attrs[1].key == "v"
+    assert res.rows[0].attrs[1].val is .Int(1)
+}
+
+// ---- string searches ----
+
+test "rules: contains and prefix" {
+    let rows = bodies(["Hello World", "hello", "wORLD hello", "É", "", "ab"])
+    assert hits(rows, "{\"contains\":[\"body\",\"hello\"]}")? == "2 3"
+    assert hits(rows, "{\"icontains\":[\"body\",\"WORLD\"]}")? == "1 3"
+    assert hits(rows, "{\"prefix\":[\"body\",\"hello\"]}")? == "2"
+    assert hits(rows, "{\"iprefix\":[\"body\",\"HELLO\"]}")? == "1 2"
+    // An empty needle matches every string. The empty body is missing, so it is not one.
+    assert hits(rows, "{\"contains\":[\"body\",\"\"]}")? == "1 2 3 4 6"
+    assert hits(rows, "{\"iprefix\":[\"body\",\"\"]}")? == "1 2 3 4 6"
+    assert hits(rows, "{\"contains\":[\"body\",\"abc\"]}")? == ""
+    // Only ASCII letters fold.
+    assert hits(rows, "{\"icontains\":[\"body\",\"é\"]}")? == ""
+    assert hits(rows, "{\"icontains\":[\"body\",\"É\"]}")? == "4"
+    assert hits(values([olly.core.Value.Str("")]), "{\"contains\":[\"v\",\"\"]}")? == "1"
+}
+
+test "rules: string searches skip values that are not strings" {
+    assert hits(kinds(), "{\"contains\":[\"v\",\"\"]}")? == "3"
+    assert hits(kinds(), "{\"prefix\":[\"v\",\"1\"]}")? == "3"
+    assert hits(kinds(), "{\"token\":[\"v\",\"1\"]}")? == "3"
+    assert hits(kinds(), "{\"regex\":[\"v\",\".*\"]}")? == "3"
+    assert hits(kinds(), "{\"contains\":[\"ts\",\"\"]}")? == ""
+    let on_id = olly.core.Filter.Contains { field: olly.core.Field.TraceId, needle: "", ci: false }
+    assert run_filter(kinds(), on_id, [])? == ""
+}
+
+test "rules: tokens are whole runs of token bytes" {
+    let rows = bodies(["user_1 failed", "USER_1", "user_12", "x-user_1.y", "éuser_1", "caf\u{e9} au", "_"])
+    assert hits(rows, "{\"token\":[\"body\",\"User_1\"]}")? == "1 2 4"
+    assert hits(rows, "{\"token\":[\"body\",\"éuser_1\"]}")? == "5"
+    assert hits(rows, "{\"token\":[\"body\",\"café\"]}")? == "6"
+    assert hits(rows, "{\"token\":[\"body\",\"caf\"]}")? == ""
+    assert hits(rows, "{\"token\":[\"body\",\"_\"]}")? == "7"
+    assert hits(rows, "{\"token\":[\"body\",\"\"]}")? == ""
+    assert hits(rows, "{\"token\":[\"body\",\"user_1 failed\"]}")? == ""
+    assert hits(rows, "{\"token\":[\"body\",\"failed\"]}")? == "1"
+}
+
+test "rules: a regex is unanchored" {
+    let rows = bodies(["id user_42 ok", "user_x", "line\nGET /"])
+    assert hits(rows, "{\"regex\":[\"body\",\"user_[0-9]+\"]}")? == "1"
+    assert hits(rows, "{\"regex\":[\"body\",\"^user\"]}")? == "2"
+    assert hits(rows, "{\"regex\":[\"body\",\"^GET\"]}")? == ""
+    let bad = olly.core.Query { patterns: ["("] }
+    assert (try run_rows(rows, bad, ALL_TIME)).is_err()
+}
+
+test "rules: boolean nodes" {
+    assert hits(kinds(), "{\"and\":[]}")? == "1 2 3 4 5"
+    assert hits(kinds(), "{\"or\":[]}")? == ""
+    assert hits(kinds(), "{\"or\":[{\"eq\":[\"ts\",1]},{\"eq\":[\"ts\",5]}]}")? == "1 5"
+    assert hits(kinds(), "{\"and\":[{\"gt\":[\"ts\",1]},{\"not\":{\"eq\":[\"ts\",5]}}]}")? == "2 3 4"
+}
+
+// ---- time, order and paging ----
+
+test "rules: the time range is half open and retention hides old rows" {
+    let q = olly.core.Query { start: 2, end: 5, order_desc: false }
+    assert seqs(run_rows(kinds(), q, ALL_TIME)?) == "2 3 4"
+    assert seqs(run_rows(kinds(), q, 4)?) == "4"
+    assert seqs(run_rows(kinds(), q, 5)?) == ""
+    let count = olly.core.Query { aggs: [olly.core.Agg { func: olly.core.AggFn.Count }] }
+    assert run_groups(kinds(), count, 4)?.groups[0].vals[0] == .Some(2.0)
+}
+
+/// Out of order, with the timestamp 10 three times.
+priv fn tied() -> Vec<olly.core.Record> {
+    [
+        olly.core.Record { ts: 10, seq: 1 }
+        olly.core.Record { ts: 30, seq: 2 }
+        olly.core.Record { ts: 10, seq: 3 }
+        olly.core.Record { ts: 20, seq: 4 }
+        olly.core.Record { ts: 10, seq: 5 }
+    ]
+}
+
+test "rules: rows sort by ts then seq, and next needs a full page" {
+    let asc = run_rows(tied(), olly.core.Query { order_desc: false, limit: 5 }, ALL_TIME)?
+    assert seqs(asc) == "1 3 5 4 2"
+    assert asc.next == .Some(olly.core.Cursor { ts: 30, seq: 2 })
+    let desc = run_rows(tied(), olly.core.Query { limit: 6 }, ALL_TIME)?
+    assert seqs(desc) == "2 4 5 3 1"
+    assert desc.next.is_none()
+    let none = run_rows(tied(), olly.core.Query { limit: 0 }, ALL_TIME)?
+    assert none.rows.len() == 0 && none.next.is_none()
+}
+
+test "rules: a cursor resumes strictly after its position" {
+    let at = olly.core.Cursor { ts: 10, seq: 3 }
+    assert seqs(run_rows(tied(), olly.core.Query { order_desc: false, cursor: .Some(at) }, ALL_TIME)?) == "5 4 2"
+    assert seqs(run_rows(tied(), olly.core.Query { cursor: .Some(at) }, ALL_TIME)?) == "1"
+    // The position does not have to be a row.
+    let between = olly.core.Cursor { ts: 10, seq: 4 }
+    assert seqs(run_rows(tied(), olly.core.Query { order_desc: false, cursor: .Some(between) }, ALL_TIME)?) == "5 4 2"
+}
+
+// ---- groups ----
+
+/// Groups as text: one `key|key=value,value` per group, separated by `; `.
+priv fn groups_text(records: Vec<olly.core.Record>, body: str) -> str fails { olly.api.BadQuery } {
+    let q = olly.api.parse_query("{\"signal\":\"logs\",$body}")?
+    let s = ""
+    for g in run_groups(records, q, ALL_TIME)?.groups {
+        if s.len() > 0 { s.push("; ") }
+        for i in 0..g.key.len() {
+            if i > 0 { s.push("|") }
+            s.push(entry_text(g.key[i]))
+        }
+        s.push("=")
+        for i in 0..g.vals.len() {
+            if i > 0 { s.push(",") }
+            if g.vals[i] is .Some(v) { std.text.push_f64_shortest_compact(mut s, v) } else { s.push("none") }
+        }
+    }
+    s
+}
+
+priv fn entry_text(k: Option<olly.core.Value>) -> str {
+    let .Some(v) = k else { return "none" }
+    match v {
+        .Str(s) => "'$s'"
+        .Int(i) => "$i"
+        .Float(f) => {
+            let s = ""
+            std.text.push_f64_shortest(mut s, f)
+            s
+        }
+        .Bool(b) => "$b"
+    }
+}
+
+const COUNT: str = "\"aggs\":[{\"fn\":\"count\"}]"
+
+test "rules: group order is none, bool, number, string" {
+    let rows = values([
+        olly.core.Value.Str("b"), olly.core.Value.Float(std.f64.NAN), olly.core.Value.Float(1.0), olly.core.Value.Int(1),
+        olly.core.Value.Bool(true), olly.core.Value.Float(-0.0), olly.core.Value.Int(-3), olly.core.Value.Str(""),
+        olly.core.Value.Bool(false), olly.core.Value.Float(0.0), olly.core.Value.Float(0.5), olly.core.Value.Float(-std.f64.NAN),
+        olly.core.Value.Float(std.f64.INFINITY), olly.core.Value.Str("B"), olly.core.Value.Int(1),
+    ])
+    rows.push(olly.core.Record { ts: 99, seq: 99 })
+    let want = "none=1; false=1; true=1; -3=1; 0.0=2; 0.5=1; 1=2; 1.0=1; inf=1; NaN=2; ''=1; 'B'=1; 'b'=1"
+    assert groups_text(rows, "\"group_by\":[\"v\"],$COUNT")? == want
+}
+
+test "rules: big ints and floats sort by exact value" {
+    let rows = values([
+        olly.core.Value.Int(9007199254740993), olly.core.Value.Float(9007199254740992.0), olly.core.Value.Int(9007199254740992),
+        olly.core.Value.Float(9223372036854775808.0), olly.core.Value.Int(std.i64.MAX), olly.core.Value.Float(-9223372036854775808.0), olly.core.Value.Int(std.i64.MIN),
+    ])
+    let q = olly.api.parse_query("{\"signal\":\"logs\",\"group_by\":[\"v\"],$COUNT}")?
+    let order: Vec<str> = []
+    for g in run_groups(rows, q, ALL_TIME)?.groups { order.push(if g.key[0] is .Some(.Int(_)) { "i" } else { "f" }) }
+    // MIN int, MIN float, 2^53 int, 2^53 float, 2^53 + 1 int, MAX int, 2^63 float.
+    assert std.text.join(order, "") == "ififiif"
+}
+
+test "rules: several group keys and buckets" {
+    let rows: Vec<olly.core.Record> = [
+        olly.core.Record { ts: -1, seq: 1, service: "b" }
+        olly.core.Record { ts: 0, seq: 2, service: "b" }
+        olly.core.Record { ts: 9, seq: 3, service: "a" }
+        olly.core.Record { ts: 10, seq: 4 }
+        olly.core.Record { ts: -10, seq: 5, service: "a" }
+        olly.core.Record { ts: 9, seq: 6, service: "a" }
+    ]
+    assert groups_text(rows, "\"start\":-100,\"group_by\":[{\"bucket\":10},\"service\"],$COUNT")? == "-10|'a'=1; -10|'b'=1; 0|'a'=2; 0|'b'=1; 10|none=1"
+    assert groups_text(rows, "\"start\":-100,\"group_by\":[\"service\"],$COUNT")? == "none=1; 'a'=3; 'b'=2"
+}
+
+test "rules: slots and ids as group keys" {
+    assert groups_text(kinds(), "\"group_by\":[\"trace_id\",\"severity_number\"],$COUNT")? == "none|0=3; none|17=1; '30313233343536373839616263646566'|9=1"
+}
+
+test "rules: no group_by gives one group even without rows" {
+    assert groups_text([], COUNT)? == "=0"
+    assert groups_text([], "\"group_by\":[\"service\"],$COUNT")? == ""
+    let all = "\"aggs\":[{\"fn\":\"count\",\"field\":\"v\"},{\"fn\":\"count_distinct\",\"field\":\"v\"},{\"fn\":\"sum\",\"field\":\"v\"},{\"fn\":\"min\",\"field\":\"v\"},{\"fn\":\"max\",\"field\":\"v\"},{\"fn\":\"avg\",\"field\":\"v\"},{\"fn\":\"quantile\",\"field\":\"v\",\"q\":0.5}]"
+    assert groups_text([], all)? == "=0,0,none,none,none,none,none"
+    // Limit and cursor do nothing here.
+    assert groups_text(kinds(), "\"limit\":1,\"cursor\":\"3:3\",$COUNT")? == "=5"
+}
+
+// ---- aggregates ----
+
+test "rules: number aggregates skip nan, missing and other kinds" {
+    let rows = values([
+        olly.core.Value.Int(4), olly.core.Value.Float(-1.5), olly.core.Value.Float(std.f64.NAN),
+        olly.core.Value.Str("100"), olly.core.Value.Bool(true), olly.core.Value.Int(2),
+    ])
+    rows.push(olly.core.Record { ts: 50, seq: 50 })
+    assert groups_text(rows, "\"aggs\":[{\"fn\":\"count\"},{\"fn\":\"count\",\"field\":\"v\"},{\"fn\":\"sum\",\"field\":\"v\"}]")? == "=7,6,4.5"
+    assert groups_text(rows, "\"aggs\":[{\"fn\":\"min\",\"field\":\"v\"},{\"fn\":\"max\",\"field\":\"v\"},{\"fn\":\"avg\",\"field\":\"v\"}]")? == "=-1.5,4,1.5"
+    assert groups_text(kinds(), "\"aggs\":[{\"fn\":\"sum\",\"field\":\"body\"},{\"fn\":\"max\",\"field\":\"absent\"}]")? == "=none,none"
+    let big = values([olly.core.Value.Int(std.i64.MAX), olly.core.Value.Int(std.i64.MAX)])
+    assert groups_text(big, "\"aggs\":[{\"fn\":\"sum\",\"field\":\"v\"}]")? == "=1.8446744073709552e19"
+}
+
+test "rules: count distinct counts kind and value" {
+    let rows = values([
+        olly.core.Value.Int(1), olly.core.Value.Float(1.0), olly.core.Value.Int(1), olly.core.Value.Str("1"), olly.core.Value.Bool(true),
+        olly.core.Value.Float(std.f64.NAN), olly.core.Value.Float(std.f64.NAN), olly.core.Value.Float(0.0), olly.core.Value.Float(-0.0), olly.core.Value.Str(""),
+    ])
+    assert groups_text(rows, "\"aggs\":[{\"fn\":\"count_distinct\",\"field\":\"v\"}]")? == "=7"
+    assert groups_text(kinds(), "\"aggs\":[{\"fn\":\"count_distinct\",\"field\":\"trace_id\"},{\"fn\":\"count_distinct\",\"field\":\"absent\"}]")? == "=1,0"
+}
+
+test "rules: quantiles use the nearest rank" {
+    let ten: Vec<olly.core.Value> = []
+    for i in 0..10 { ten.push(olly.core.Value.Int(100 - i.to_i64() * 10)) }
+    let rows = values(ten)
+    let ranks: [(str, str); 8] = [("0", "10"), ("0.1", "10"), ("0.11", "20"), ("0.5", "50"), ("0.51", "60"), ("0.9", "90"), ("0.99", "100"), ("1", "100")]
+    for (q, want) in ranks {
+        assert groups_text(rows, "\"aggs\":[{\"fn\":\"quantile\",\"field\":\"v\",\"q\":$q}]")? == "=$want"
+    }
+    assert groups_text(values([olly.core.Value.Float(7.5)]), "\"aggs\":[{\"fn\":\"quantile\",\"field\":\"v\",\"q\":0.3}]")? == "=7.5"
+}
+
+test "rules: bad aggregation queries fail" {
+    let count = olly.core.Agg { func: olly.core.AggFn.Count }
+    let v: Option<olly.core.Field> = .Some(olly.core.Field.Dur)
+    assert (try run_groups([], olly.core.Query {}, 0)).is_err()
+    assert (try run_groups([], olly.core.Query { aggs: [count.clone()], group_by: [olly.core.GroupKey.Bucket(0)] }, 0)).is_err()
+    assert (try run_groups([], olly.core.Query { aggs: [olly.core.Agg { func: olly.core.AggFn.Sum }] }, 0)).is_err()
+    assert (try run_groups([], olly.core.Query { aggs: [olly.core.Agg { func: olly.core.AggFn.Quantile, field: v, q: 1.5 }] }, 0)).is_err()
+    assert (try run_groups([], olly.core.Query { aggs: [olly.core.Agg { func: olly.core.AggFn.Quantile, field: v, q: std.f64.NAN }] }, 0)).is_err()
+    assert (try run_groups([], olly.core.Query { aggs: [count], patterns: ["("] }, 0)).is_err()
+}

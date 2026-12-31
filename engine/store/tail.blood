@@ -1,0 +1,117 @@
+namespace olly.store
+
+/// One live-tail subscription.
+priv struct Sub {
+    id: u64
+    query: olly.core.Query
+    patterns: olly.api.Patterns
+    queue: std.VecDeque<olly.core.Record>
+    dropped: u64
+}
+
+priv struct Tails {
+    next_id: u64
+    subs: Vec<Sub>
+}
+
+/// Rows that a commit has just made visible: rows `from..` of the batch.
+priv struct Fresh {
+    batch: Batch
+    from: u64
+}
+
+priv fn open_tail(core: Core, move q: olly.core.Query) -> u64 fails { olly.core.QueryError } {
+    let patterns = olly.api.Patterns.compile(q.patterns) catch {
+        olly.api.BadQuery { msg } => fail olly.core.QueryError.BadQuery(msg)
+    }
+    if !names_known(q.filter, q.keys.len(), q.patterns.len()) {
+        fail olly.core.QueryError.BadQuery("the filter names an unknown key or pattern")
+    }
+    let id = core.tails.with { mut t =>
+        let id = t.next_id
+        t.next_id += 1
+        t.subs.push(Sub { id, query: move q, patterns: move patterns, queue: std.VecDeque.new(), dropped: 0 })
+        id
+    }
+    core.tail_count.fetch_add(1, .SeqCst)
+    id
+}
+
+/// True when every key and pattern index in `f` exists, so evaluating it cannot trap.
+priv fn names_known(f: olly.core.Filter, keys: u64, patterns: u64) -> bool {
+    match f {
+        .True => true
+        .Cmp { field, .. } | .In { field, .. } | .IdEq { field, .. } | .Contains { field, .. } | .Prefix { field, .. }
+            | .Token { field, .. } | .Exists(field) => key_known(field, keys)
+        .Regex { field, re } => key_known(field, keys) && re.to_u64() < patterns
+        .And(parts) | .Or(parts) => {
+            for p in parts {
+                if !names_known(p, keys, patterns) { return false }
+            }
+            true
+        }
+        .Not(inner) => names_known(inner.view(), keys, patterns)
+    }
+}
+
+priv fn key_known(f: olly.core.Field, keys: u64) -> bool {
+    if f is .Attr(i) { i.to_u64() < keys } else { true }
+}
+
+priv fn take_tail(core: Core, id: u64, max: u64) -> olly.engine.TailBatch {
+    core.tails.with { mut t =>
+        let out = olly.engine.TailBatch { closed: true }
+        for s in mut t.subs {
+            if s.id == id {
+                out.closed = false
+                out.dropped = s.dropped
+                s.dropped = 0
+                while out.rows.len() < max {
+                    let .Some(r) = s.queue.pop_front() else { break }
+                    out.rows.push(move r)
+                }
+                break
+            }
+        }
+        out
+    }
+}
+
+priv fn close_tail(core: Core, id: u64) {
+    let closed: u64 = core.tails.with { mut t =>
+        let n = t.subs.len()
+        t.subs.retain { s => s.id != id }
+        n - t.subs.len()
+    }
+    let _ = core.tail_count.fetch_sub(closed, .SeqCst)
+}
+
+/// Offers new rows to every subscription. A full queue drops the row.
+priv fn feed_tails(core: Core, fresh: Vec<Fresh>) {
+    let max = core.cfg.tail_queue
+    let dropped = core.tails.with { mut t =>
+        let n: u64 = 0
+        for s in mut t.subs {
+            for f in fresh.view_linear() {
+                if f.batch.signal == s.query.signal {
+                    n += f.batch.rows.with { b => feed_one(mut s, b, f.from, max) }
+                }
+            }
+        }
+        n
+    }
+    if dropped > 0 { core.counters.with { mut c => c.tail_dropped += dropped } }
+}
+
+/// Queues the matching rows `from..` of `b` and returns how many were dropped.
+priv fn feed_one(mut s: Sub, b: olly.core.RowBuf, from: u64, max: u64) -> u64 {
+    let ev = olly.core.RowEval.new(s.query.keys, b)
+    let dropped: u64 = 0
+    for i in from..b.len() {
+        if olly.core.row_matches(ev, s.query.filter, b, i, { re, text => s.patterns.matches(re, text) }) {
+            if s.queue.len() < max { s.queue.push_back(b.record(i)) } else { dropped += 1 }
+        }
+    }
+    s.dropped += dropped
+    dropped
+}

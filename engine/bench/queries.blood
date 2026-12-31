@@ -1,0 +1,237 @@
+namespace olly.bench
+
+// The queries of the benchmark. Each one is made for a run number, and the runs differ in their
+// parameters. The generator is known, so services, pods, ids and phrases are ones that exist.
+
+@derive(Copy, Eq)
+pub enum QueryKind {
+    ServiceNewest
+    ServiceErrors
+    ServiceWindow
+    PodNewest
+    RareAttribute
+    SubstringInToken
+    RarePhrase
+    RareToken
+    RequestId
+    CountSubstring
+    TraceSpans
+    TraceEndpoint
+    ServicePerMinuteHour
+    ServicePerMinuteAll
+    CountBySeverity
+    SpanDuration
+    DistinctUsers
+    TopErrorServices
+}
+
+pub struct NamedQuery {
+    pub suite: str
+    pub name: str
+    pub kind: QueryKind
+}
+
+pub const QUERIES: [NamedQuery; 18] = [
+    NamedQuery { suite: "triage", name: "service_newest_100", kind: .ServiceNewest },
+    NamedQuery { suite: "triage", name: "service_errors_newest_100", kind: .ServiceErrors },
+    NamedQuery { suite: "triage", name: "service_30m_newest_100", kind: .ServiceWindow },
+    NamedQuery { suite: "triage", name: "pod_newest_100", kind: .PodNewest },
+    NamedQuery { suite: "triage", name: "rare_attribute_newest_100", kind: .RareAttribute },
+    NamedQuery { suite: "search", name: "substring_in_token_newest_100", kind: .SubstringInToken },
+    NamedQuery { suite: "search", name: "rare_phrase", kind: .RarePhrase },
+    NamedQuery { suite: "search", name: "rare_token", kind: .RareToken },
+    NamedQuery { suite: "search", name: "request_id", kind: .RequestId },
+    NamedQuery { suite: "search", name: "count_common_substring", kind: .CountSubstring },
+    NamedQuery { suite: "trace", name: "spans_by_trace_id", kind: .TraceSpans },
+    NamedQuery { suite: "trace", name: "trace_endpoint", kind: .TraceEndpoint },
+    NamedQuery { suite: "agg", name: "count_by_service_minute_1h", kind: .ServicePerMinuteHour },
+    NamedQuery { suite: "agg", name: "count_by_service_minute_all", kind: .ServicePerMinuteAll },
+    NamedQuery { suite: "agg", name: "count_by_severity", kind: .CountBySeverity },
+    NamedQuery { suite: "agg", name: "span_duration_by_service", kind: .SpanDuration },
+    NamedQuery { suite: "agg", name: "distinct_users_by_service", kind: .DistinctUsers },
+    NamedQuery { suite: "agg", name: "error_count_by_service", kind: .TopErrorServices },
+]
+
+pub fn is_suite(name: str) -> bool { name == "triage" || name == "search" || name == "trace" || name == "agg" || name == "all" }
+
+/// The rows the server holds: the log stream and the span stream of one seed.
+pub struct Corpus {
+    pub logs: Gen
+    pub spans: Gen
+    pub timeout_ms: u64
+    /// Queries over the whole range also cover this much after its end, to see rows of a load that is running.
+    pub extra_ns: i64
+}
+
+/// One request, ready to send.
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub body: std.bytes.Bytes
+    /// Spans the answer must hold, when that is known.
+    pub spans: Option<u64> = .None
+    /// Fewest rows the answer must hold.
+    pub min_rows: u64 = 0
+}
+
+/// Substrings that sit inside the words of many log lines.
+priv const INSIDE_TOKENS: [str; 5] = ["nnec", "ransac", "equest", "essio", "roduc"]
+priv const COMMON: [str; 4] = ["tion", "user", "duct", "ount"]
+/// Parts of `RARE_PHRASE`.
+priv const PHRASE_PARTS: [str; 4] = ["quorum lost during leader handover", "lost during leader handover", "leader handover, stepping down", "raft: quorum lost"]
+
+priv const SALT_QUERY: u64 = 0x7175_6572_000d
+priv const MINUTE_NS: i64 = 60 * SECOND_NS
+priv const NEWEST: u64 = 100
+/// The limit the `/trace/{id}` endpoint uses.
+priv const TRACE_LIMIT: u64 = 10_000
+
+priv fn body_contains(needle: str, ci: bool) -> olly.core.Filter {
+    olly.core.Filter.Contains { field: olly.core.Field.Body, needle: needle.clone(), ci }
+}
+
+priv fn equals(field: olly.core.Field, v: str) -> olly.core.Filter {
+    olly.core.Filter.Cmp { field, op: olly.core.Op.Eq, value: olly.core.Value.Str(v.clone()) }
+}
+
+priv fn at_least_error() -> olly.core.Filter {
+    olly.core.Filter.Cmp { field: olly.core.Field.Num1, op: olly.core.Op.Ge, value: olly.core.Value.Int(ERROR.to_i64()) }
+}
+
+/// A service that writes ERROR lines.
+priv fn pick_failing_service(mut r: std.rand.Rng) -> u64 {
+    loop {
+        let t = pick(mut r, TEMPLATES.len())
+        if TEMPLATES[t].sev == ERROR { return TEMPLATES[t].svc }
+    }
+}
+
+/// Cuts a window of `width` out of the query's range, or keeps the range when it is not longer.
+priv fn narrow(mut q: olly.core.Query, width: i64, mut r: std.rand.Rng) {
+    if q.end - q.start <= width { return }
+    q.start = q.start + r.range_i64(0, q.end - q.start - width)
+    q.end = q.start + width
+}
+
+/// The id of a request that some log line names.
+priv fn find_request_id(g: Gen, mut r: std.rand.Rng) -> Option<u64> {
+    let row = Row.new()
+    // About one line in ten has one, so this fails only for tiny streams.
+    for _ in 0..10_000 {
+        g.fill(olly.core.Signal.Logs, r.below(g.cfg.rows), mut row)
+        if row.request_id.is_some() { return row.request_id }
+    }
+    .None
+}
+
+/// The number of a trace whose spans are all in the stream. Short streams may have none; then the
+/// trace of some row.
+priv fn pick_trace(g: Gen, mut r: std.rand.Rng) -> (u64, bool) {
+    let whole = g.cfg.rows / SPAN_BLOCK
+    if whole > 0 { return (r.below(whole * PAIRS * 2), true) }
+    (span_pos(g.seed, r.below(g.cfg.rows)).trace, false)
+}
+
+priv fn hex_id(x: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_hex16(mut b, x)
+    std.text.from_utf8_lossy(b)
+}
+
+/// The typed query for run `run`. For `TraceEndpoint` it is the span query the endpoint does.
+pub fn Corpus.query(c: Corpus, kind: QueryKind, run: u64) -> (olly.core.Query, Request) {
+    let g = c.logs
+    let r = rng_of(g.seed, SALT_QUERY, run)
+    let end = g.cfg.start_ts + g.cfg.span_ns
+    // The start moves a little from run to run, so that no two runs send the same text.
+    let nudge = r.range_i64(0, std.num.min(MINUTE_NS, g.cfg.span_ns / 100))
+    let q = olly.core.Query { start: g.cfg.start_ts + nudge, end, limit: NEWEST, timeout_ms: c.timeout_ms }
+    let req = Request { method: "POST", path: "/query", body: std.bytes.Bytes.new() }
+    match kind {
+        .ServiceNewest => q.filter = equals(olly.core.Field.Service, SERVICES[pick(mut r, SERVICE_COUNT)].name)
+        .ServiceErrors => q.filter = olly.core.Filter.And([equals(olly.core.Field.Service, SERVICES[pick_failing_service(mut r)].name), at_least_error()])
+        .ServiceWindow => {
+            q.filter = equals(olly.core.Field.Service, SERVICES[pick(mut r, SERVICE_COUNT)].name)
+            narrow(mut q, 30 * MINUTE_NS, mut r)
+        }
+        .PodNewest => {
+            let key = q.attr("resource.k8s.pod.name")
+            q.filter = equals(key, g.pods[pick(mut r, g.pods.len())].name)
+        }
+        .RareAttribute => {
+            let key = q.attr(KEYS[K_RETRY_REASON.to_u64()])
+            q.filter = equals(key, RETRY_REASONS[pick(mut r, RETRY_REASONS.len())])
+        }
+        .SubstringInToken => q.filter = body_contains(INSIDE_TOKENS[pick(mut r, INSIDE_TOKENS.len())], true)
+        .RarePhrase => q.filter = body_contains(PHRASE_PARTS[pick(mut r, PHRASE_PARTS.len())], false)
+        .RareToken => q.filter = olly.core.Filter.Token { field: olly.core.Field.Body, token: RARE_TOKEN }
+        .RequestId => {
+            // The line can be anywhere, so search all of the range.
+            q.start = g.cfg.start_ts
+            if find_request_id(g, mut r) is .Some(id) {
+                q.filter = body_contains(hex_id(id), false)
+                req.min_rows = 1
+            } else {
+                q.filter = body_contains(hex_id(r.next()), false)
+            }
+        }
+        .CountSubstring => {
+            q.filter = body_contains(COMMON[pick(mut r, COMMON.len())], true)
+            q.aggs.push(count())
+        }
+        .TraceSpans | .TraceEndpoint => {
+            let (t, whole) = pick_trace(c.spans, mut r)
+            let id = trace_id(c.spans.seed, t)
+            q.signal = olly.core.Signal.Traces
+            q.start = c.spans.cfg.start_ts
+            q.order_desc = false
+            q.limit = TRACE_LIMIT
+            if whole { req.spans = .Some(trace_len(c.spans.seed, t)) }
+            if kind is .TraceEndpoint {
+                req.method = "GET"
+                req.path = "/trace/${std.enc.hex_str(id)}?start=${q.start}&end=${end + c.extra_ns}"
+            }
+            q.filter = olly.core.Filter.IdEq { field: olly.core.Field.TraceId, id }
+        }
+        .ServicePerMinuteHour => {
+            per_minute(mut q)
+            narrow(mut q, 60 * MINUTE_NS, mut r)
+        }
+        .ServicePerMinuteAll => per_minute(mut q)
+        .CountBySeverity => {
+            q.group_by.push(olly.core.GroupKey.Field(olly.core.Field.Name))
+            q.aggs.push(count())
+        }
+        .SpanDuration => {
+            q.signal = olly.core.Signal.Traces
+            by_service(mut q)
+            q.aggs.push(olly.core.Agg { func: olly.core.AggFn.Avg, field: .Some(olly.core.Field.Dur) })
+            q.aggs.push(olly.core.Agg { func: olly.core.AggFn.Quantile, field: .Some(olly.core.Field.Dur), q: 0.99 })
+        }
+        .DistinctUsers => {
+            by_service(mut q)
+            let key = q.attr(KEYS[K_USER.to_u64()])
+            q.aggs.push(olly.core.Agg { func: olly.core.AggFn.CountDistinct, field: .Some(key) })
+        }
+        .TopErrorServices => {
+            // The API sorts groups by key, so the caller picks the top ones.
+            q.filter = at_least_error()
+            by_service(mut q)
+            q.aggs.push(count())
+        }
+    }
+    // Windows were cut from the loaded range, and keep their ends.
+    if !(kind is .ServiceWindow || kind is .ServicePerMinuteHour) { q.end += c.extra_ns }
+    if !(kind is .TraceEndpoint) { olly.api.query_to_json(q, mut req.body) }
+    (q, req)
+}
+
+priv fn count() -> olly.core.Agg { olly.core.Agg { func: olly.core.AggFn.Count } }
+
+priv fn by_service(mut q: olly.core.Query) { q.group_by.push(olly.core.GroupKey.Field(olly.core.Field.Service)) }
+
+priv fn per_minute(mut q: olly.core.Query) {
+    by_service(mut q)
+    q.group_by.push(olly.core.GroupKey.Bucket(MINUTE_NS))
+    q.aggs.push(count())
+}

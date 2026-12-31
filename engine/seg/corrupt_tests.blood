@@ -1,0 +1,204 @@
+namespace olly.seg
+
+/// Reads everything in the file: `.None` on a reported error, else whether it equals `want`.
+priv fn read_outcome(path: str, want: Vec<olly.core.Record>) -> Option<bool> needs { std.sys.Fs } {
+    let s = Segment.open(path) catch { _ => return .None }
+    defer Segment.close(move s)
+    let got: Vec<olly.core.Record> = try { read_all(s)? } catch { _ => return .None }
+    let ix = s.load_trace_index() catch { _ => return .None }
+    .Some(same_all(got, want) && index_finds_all(s, ix, want, 50))
+}
+
+/// Every trace id in `want` answers "maybe" for the row group that holds it.
+priv fn index_finds_all(s: Segment, ix: TraceIndex, want: Vec<olly.core.Record>, rg_rows: u64) -> bool {
+    for i in 0..want.len() {
+        if want[i].trace_id.len() > 0 && !ix.may_contain(i / rg_rows, want[i].trace_id) { return false }
+    }
+    s.group_count() > 0
+}
+
+priv fn small_file() -> (Vec<u8>, Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let recs: Vec<olly.core.Record> = Vec.from_fn(180) { i => rec(i, 1000 + (i * 7 % 91).to_i64()) }
+    let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 40)]
+    let _ = write_segment_with("/c.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 50 })?
+    (std.sys.Fs.read("/c.seg")?, expected(bufs, std.i64.MIN, std.i64.MAX))
+}
+
+/// Flips one bit every `step` bytes. Counts (errors, wrong results).
+priv fn flip_sweep(from: u64, step: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (good, want) = small_file()?
+    let errors: u64 = 0
+    let wrong: u64 = 0
+    let at = from
+    while at < good.len() {
+        let b = good.clone()
+        b[at] ^= 1u8 << (at % 8).to_u8()
+        std.sys.Fs.write("/x.seg", b)?
+        match read_outcome("/x.seg", want) {
+            .None => errors += 1
+            .Some(same) => wrong += if same { 0 } else { 1 }
+        }
+        at += step
+    }
+    (errors, wrong)
+}
+
+test "a flipped bit is always reported" {
+    provide { std.sys.MemFs } {
+        let (good, want) = small_file()?
+        assert read_outcome("/c.seg", want) == .Some(true)
+        let (errors, wrong) = flip_sweep(0, 97)?
+        // Every byte of the file is under a checksum, so no flip may go unseen.
+        assert wrong == 0 && errors == (good.len() + 96) / 97
+    }
+}
+
+test "every trailer and late footer byte is checked" {
+    provide { std.sys.MemFs } {
+        let (good, _) = small_file()?
+        let (errors, wrong) = flip_sweep(good.len() - 80, 1)?
+        assert wrong == 0 && errors == 80
+    }
+}
+
+test "a truncated or extended file is always reported" {
+    provide { std.sys.MemFs } {
+        let (good, want) = small_file()?
+        let len: u64 = 0
+        while len < good.len() {
+            std.sys.Fs.write("/x.seg", good[0..len].to_vec())?
+            assert read_outcome("/x.seg", want) is .None
+            len += if len + 60 > good.len() || len < 60 { 1 } else { 131 }
+        }
+        let b = good.clone()
+        b.push(0)
+        std.sys.Fs.write("/x.seg", b)?
+        assert read_outcome("/x.seg", want) is .None
+    }
+}
+
+// Below: damage that checksums do not catch. Results may be wrong, but nothing may trap.
+
+priv fn mutate(mut d: Vec<u8>, mut t: std.Tape) {
+    if d.len() == 0 { return }
+    for _ in 0..1 + t.pick(3) {
+        let at = t.pick(d.len())
+        d[at] = match t.pick(4) {
+            0 => 0
+            1 => 255
+            _ => t.pick(256).to_u8()
+        }
+    }
+    if t.pick(4) == 0 { d.truncate(t.pick(d.len())) }
+}
+
+/// Replaces the footer of a segment file and gives it valid checksums.
+priv fn with_footer(file: Vec<u8>, footer: Vec<u8>) -> Vec<u8> {
+    let off = std.bytes.load_u64_le(file, file.len() - TRAILER_LEN)
+    let out = file[0..off].to_vec()
+    out.push_bytes(footer)
+    let t: Vec<u8> = []
+    t.push_u64_le(off)
+    t.push_u32_le(footer.len().to_u32())
+    t.push_u32_le(footer.len().to_u32())
+    t.push_u64_le(std.hash.xxh64(footer, 0))
+    t.push_u32_le(VERSION)
+    t.push_u32_le(MAGIC)
+    t.push_u64_le(std.hash.xxh64(t, 0))
+    out.push_bytes(t)
+    out
+}
+
+test "a damaged footer with valid checksums never traps" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let (good, want) = small_file()?
+        let s = Segment.open("/c.seg")?
+        let footer = encode_footer(s.meta)
+        Segment.close(move s)
+        std.sys.Fs.write("/x.seg", with_footer(good, footer))?
+        assert read_outcome("/x.seg", want) == .Some(true)
+        for _ in 0..20 {
+            let f = footer.clone()
+            mutate(mut f, mut t)
+            std.sys.Fs.write("/x.seg", with_footer(good, f))?
+            let _ = read_outcome("/x.seg", want)
+        }
+        assert true
+    }
+}
+
+/// Decodes `d` as `enc` and touches every row of the result.
+priv fn decode_any(enc: Enc, d: [u8], rows: u64, np: u64) -> u64 fails { SegError } {
+    let sum: u64 = 0
+    match enc {
+        .Ints => {
+            let c = IntCol {}
+            decode_ints(d, rows, np, mut c)?
+            sum += c.vals.len()
+        }
+        .Delta => {
+            let v: Vec<u64> = []
+            decode_deltas(d, rows, mut v, 0u64, { x => x }, { x => x })?
+            sum += v.len()
+        }
+        .Float => {
+            let c = FloatCol {}
+            decode_floats(d, rows, np, mut c)?
+            sum += c.vals.len()
+        }
+        .Bool => {
+            let c = BoolCol {}
+            decode_bools(d, rows, np, mut c)?
+            sum += c.vals.len()
+        }
+        .Fixed8 => {
+            let c = IdCol {}
+            decode_ids8(d, rows, np, mut c)?
+            sum += c.data.len()
+        }
+        .Trace => {
+            let c = TraceCol {}
+            decode_trace(d, rows, mut c)?
+            for i in 0..rows { sum += c.get(i).len() }
+        }
+        .Dict => {
+            let c = StrCol.new()
+            decode_dict(d, rows, np, mut c)?
+            for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
+        }
+        .Plain => {
+            let c = StrCol.new()
+            decode_plain(d, rows, np, mut c)?
+            for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
+        }
+        .Templates | .Vars => {
+            let l = StrList.new()
+            decode_counted_list(d, std.num.max(rows, d.len()), mut l)?
+            for i in 0..l.len() { sum += l.entry(i).len() }
+        }
+        _ => ()
+    }
+    sum
+}
+
+test "damaged chunk bytes never trap the decoders" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let _ = small_file()?
+        let s = Segment.open("/c.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        for g in s.meta.groups {
+            for c in g.chunks {
+                if c.enc == Enc.Const { continue }
+                let raw = load(s, c, mut sc)?.to_vec()
+                let whole = decode_any(c.enc, raw, g.rows, c.present.to_u64())?
+                assert whole > 0 || !(c.enc == Enc.Ints)
+                for _ in 0..4 {
+                    let d = raw.clone()
+                    mutate(mut d, mut t)
+                    let _ = try decode_any(c.enc, d, g.rows, c.present.to_u64())
+                }
+            }
+        }
+    }
+}

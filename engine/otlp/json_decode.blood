@@ -1,0 +1,282 @@
+namespace olly.otlp
+
+// OTLP/JSON: lowerCamelCase names, hex ids, 64-bit integers as strings or numbers, enums as
+// numbers or names. `null` means "not set". Unknown fields are skipped.
+//
+// `Pull` is Copy, so a copy can read ahead. A field that other fields depend on (the resource, the
+// scope, an attribute key) is found first that way, then the object is read in order. Exporters write
+// that field first, so there is little to read twice.
+
+/// Decodes an `ExportLogsServiceRequest` in OTLP/JSON.
+pub fn decode_logs_json(body: [u8], lim: Limits, mut rb: olly.core.RowBuilder) -> Decoded fails { BadPayload } {
+    decode_json(body, lim, olly.core.Signal.Logs, mut rb)?
+}
+
+/// Decodes an `ExportTraceServiceRequest` in OTLP/JSON.
+pub fn decode_traces_json(body: [u8], lim: Limits, mut rb: olly.core.RowBuilder) -> Decoded fails { BadPayload } {
+    decode_json(body, lim, olly.core.Signal.Traces, mut rb)?
+}
+
+priv fn decode_json(
+    body: [u8], lim: Limits, sig: olly.core.Signal, mut rb: olly.core.RowBuilder,
+) -> Decoded fails { BadPayload } {
+    // The JSON reader refuses invalid UTF-8, so repair the whole body first.
+    let fixed = std.bytes.Bytes.new()
+    let d = repaired(body, mut fixed)
+    let b = new_batch(lim)
+    let t = new_texts()
+    let m = mark_rows(rb)
+    try {
+        json_request(d, sig, mut b, mut t, mut rb)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            rewind_rows(mut rb, m)
+            fail BadPayload { msg: "invalid JSON at byte $at: expected $expected" }
+        },
+        Reject { msg } => {
+            rewind_rows(mut rb, m)
+            fail BadPayload { msg }
+        },
+    }
+    finish_batch(move b)
+}
+
+/// Consumes a `null`. Answers false, and reads nothing, when the value is something else.
+priv fn take_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Null) { return false }
+    p.read_null()?
+    true
+}
+
+/// Walks the whole request. The three nested lists are read in one function because only the owner
+/// of a `Pull` may go back to a saved copy, which is what skipping a bad record needs.
+priv fn json_request(
+    d: [u8], sig: olly.core.Signal, mut b: Batch, mut t: Texts, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    let logs = sig == olly.core.Signal.Logs
+    let resources: view str = if logs { "resourceLogs" } else { "resourceSpans" }
+    let scopes: view str = if logs { "scopeLogs" } else { "scopeSpans" }
+    let records: view str = if logs { "logRecords" } else { "spans" }
+    let p = std.json.Pull.new(d)
+    p.enter_object()?
+    while next_list(mut p, resources)? {
+        while p.next_elem_kind()? is .Some(_) {
+            start_resource(mut b)
+            json_resource(p, mut b, mut rb)?
+            let res_len = b.group.data.len()
+            let res_n = b.group.n
+            p.enter_object()?
+            while next_list(mut p, scopes)? {
+                while p.next_elem_kind()? is .Some(_) {
+                    b.group.data.truncate(res_len)
+                    b.group.n = res_n
+                    json_scope(p, mut b, mut rb)?
+                    p.enter_object()?
+                    while next_list(mut p, records)? {
+                        while p.next_elem_kind()? is .Some(_) {
+                            let q = p
+                            if json_record(mut q, sig, mut b, mut t, mut rb) {
+                                p = q
+                            } else {
+                                p.skip_value()?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !p.at_end() { fail Reject { msg: "invalid JSON: text after the top-level object" } }
+}
+
+/// Enters the next member called `name` that holds an array. Answers false when the object has ended.
+priv fn next_list(mut p: std.json.Pull, name: str) -> bool fails { std.json.Bad } {
+    while p.next_field_key()? is .Some(k) {
+        if !std.json.key_eq(k, name) {
+            p.skip_value()?
+        } else if !take_null(mut p)? {
+            p.enter_array()?
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes one log record or span. A bad one is counted and answers false, with `p` anywhere inside it.
+priv fn json_record(
+    mut p: std.json.Pull, sig: olly.core.Signal, mut b: Batch, mut t: Texts, mut rb: olly.core.RowBuilder,
+) -> bool {
+    try {
+        match sig {
+            .Logs => json_log(mut p, mut b, mut t, mut rb)?
+            .Traces => json_span(mut p, mut b, mut t, mut rb)?
+        }
+        true
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            count_reject(mut b, "malformed record at byte $at: expected $expected")
+            false
+        },
+        Reject { msg } => {
+            count_reject(mut b, msg)
+            false
+        },
+    }
+}
+
+/// Moves to the value of the first member called `name` and answers true when it is not `null`.
+/// `p` stands at an object.
+priv fn seek_field(mut p: std.json.Pull, name: str) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    seek_later(mut p, name)?
+}
+
+/// Like `seek_field`, among the members that are left of the object `p` is in.
+priv fn seek_later(mut p: std.json.Pull, name: str) -> bool fails { std.json.Bad } {
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, name) { return !take_null(mut p)? }
+        p.skip_value()?
+    }
+    false
+}
+
+/// Reads the resource of the ResourceLogs or ResourceSpans object at `group`.
+priv fn json_resource(group: std.json.Pull, mut b: Batch, mut rb: olly.core.RowBuilder) fails { std.json.Bad, Reject } {
+    let p = group
+    if !seek_field(mut p, "resource")? { return }
+    if seek_field(mut p, "attributes")? { json_attrs(mut p, "resource.", true, mut b, mut rb)? }
+}
+
+/// Reads the scope of the ScopeLogs or ScopeSpans object at `group`. Name and version are read before
+/// the attributes, so they win over scope attributes with the same key.
+priv fn json_scope(group: std.json.Pull, mut b: Batch, mut rb: olly.core.RowBuilder) fails { std.json.Bad, Reject } {
+    let p = group
+    if !seek_field(mut p, "scope")? { return }
+    let ahead = p
+    ahead.enter_object()?
+    while ahead.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "name") {
+            json_group_str(mut ahead, "scope.name", mut b, mut rb)?
+        } else if std.json.key_eq(k, "version") {
+            json_group_str(mut ahead, "scope.version", mut b, mut rb)?
+        } else {
+            ahead.skip_value()?
+        }
+    }
+    if seek_field(mut p, "attributes")? { json_attrs(mut p, "scope.", true, mut b, mut rb)? }
+}
+
+/// Adds a string attribute to the current group. Empty strings are left out.
+priv fn json_group_str(
+    mut p: std.json.Pull, key: str, mut b: Batch, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    if take_null(mut p)? { return }
+    let v = p.read_str_bytes(mut b.text)?
+    if v.len() == 0 { return }
+    let id = intern(mut rb, key)?
+    put_str(mut b.group, id, v)
+}
+
+/// Replaces `out` with a string value. `null` gives an empty string.
+priv fn json_text(mut p: std.json.Pull, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes) fails { std.json.Bad } {
+    out.clear()
+    if take_null(mut p)? { return }
+    out.push_bytes(p.read_str_bytes(mut scratch)?)
+}
+
+priv fn json_id(mut p: std.json.Pull, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    out.clear()
+    if take_null(mut p)? { return }
+    set_hex_id(mut out, p.read_str_raw()?)
+}
+
+priv fn json_log(
+    mut p: std.json.Pull, mut b: Batch, mut t: Texts, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    reset_attrs(mut b.rec)
+    clear_texts(mut t)
+    let h = Head {}
+    let time: u64 = 0
+    let observed: u64 = 0
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "timeUnixNano") {
+            time = json_u64(mut p)?
+        } else if std.json.key_eq(k, "observedTimeUnixNano") {
+            observed = json_u64(mut p)?
+        } else if std.json.key_eq(k, "severityNumber") {
+            h.num1 = json_enum(mut p, severity_by_name)?
+        } else if std.json.key_eq(k, "severityText") {
+            json_text(mut p, mut t.name, mut b.text)?
+        } else if std.json.key_eq(k, "body") {
+            json_body(mut p, mut t.body, mut b.text)?
+        } else if std.json.key_eq(k, "attributes") {
+            json_attrs(mut p, "", false, mut b, mut rb)?
+        } else if std.json.key_eq(k, "traceId") {
+            json_id(mut p, mut t.trace)?
+        } else if std.json.key_eq(k, "spanId") {
+            json_id(mut p, mut t.span)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    h.ts = to_ts(if time == 0 { observed } else { time })?
+    commit(mut b, mut rb, h, t.trace, t.span, t.parent, t.name, t.body)?
+}
+
+priv fn json_span(
+    mut p: std.json.Pull, mut b: Batch, mut t: Texts, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    reset_attrs(mut b.rec)
+    clear_texts(mut t)
+    let h = Head {}
+    let start: u64 = 0
+    let end: u64 = 0
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "traceId") {
+            json_id(mut p, mut t.trace)?
+        } else if std.json.key_eq(k, "spanId") {
+            json_id(mut p, mut t.span)?
+        } else if std.json.key_eq(k, "parentSpanId") {
+            json_id(mut p, mut t.parent)?
+        } else if std.json.key_eq(k, "name") {
+            json_text(mut p, mut t.name, mut b.text)?
+        } else if std.json.key_eq(k, "kind") {
+            h.num1 = json_enum(mut p, kind_by_name)?
+        } else if std.json.key_eq(k, "startTimeUnixNano") {
+            start = json_u64(mut p)?
+        } else if std.json.key_eq(k, "endTimeUnixNano") {
+            end = json_u64(mut p)?
+        } else if std.json.key_eq(k, "attributes") {
+            json_attrs(mut p, "", false, mut b, mut rb)?
+        } else if std.json.key_eq(k, "status") {
+            h.num2 = json_status(mut p, mut t.body, mut b.text)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    h.ts = to_ts(start)?
+    h.dur = duration(start, end)
+    commit(mut b, mut rb, h, t.trace, t.span, t.parent, t.name, t.body)?
+}
+
+/// Reads a span status. The message goes to `message`, the code is the answer.
+priv fn json_status(
+    mut p: std.json.Pull, mut message: std.bytes.Bytes, mut scratch: std.bytes.Bytes,
+) -> u8 fails { std.json.Bad, Reject } {
+    let code: u8 = 0
+    message.clear()
+    if take_null(mut p)? { return 0 }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "code") {
+            code = json_enum(mut p, status_by_name)?
+        } else if std.json.key_eq(k, "message") {
+            json_text(mut p, mut message, mut scratch)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    code
+}

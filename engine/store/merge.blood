@@ -1,0 +1,50 @@
+namespace olly.store
+
+/// Batches are only merged while the result has at most this many attribute keys. It keeps key ids
+/// far below `olly.core.MAX_KEYS` and bounds the cost of a merge.
+priv const MERGE_MAX_KEYS: u64 = 4096
+
+priv fn keys_fit(a: olly.core.RowBuf, b: olly.core.RowBuf) -> bool { a.keys.len() + b.keys.len() <= MERGE_MAX_KEYS }
+
+/// Appends the rows of `src` to `dst`. Both hold at least one row and `keys_fit` holds.
+/// Row bytes are copied as they are. Only attribute key ids change, when the key lists differ.
+priv fn append_rows(mut dst: olly.core.RowBuf, src: olly.core.RowBuf) {
+    let shift = dst.data.len()
+    let same_keys = src.keys.len() <= dst.keys.len() && keys_start_with(dst.keys, src.keys)
+    dst.data.push_bytes(src.data)
+    dst.offs.reserve(src.offs.len())
+    for o in src.offs { dst.offs.push((shift + o.to_u64()).to_u32()) }
+    if !same_keys { remap_keys(mut dst, src, shift) }
+    dst.min_ts = std.num.min(dst.min_ts, src.min_ts)
+    dst.max_ts = std.num.max(dst.max_ts, src.max_ts)
+}
+
+priv fn keys_start_with(keys: [str], head: [str]) -> bool {
+    for i in 0..head.len() {
+        if keys[i] != head[i] { return false }
+    }
+    true
+}
+
+/// Rewrites the key ids of the rows copied from `src` to `dst.data[shift..]`.
+priv fn remap_keys(mut dst: olly.core.RowBuf, src: olly.core.RowBuf, shift: u64) {
+    let known: Map<str, u16> = Map.new()
+    for i in 0..dst.keys.len() { known.insert(dst.keys[i].clone(), i.to_u16()) }
+    let ids: Vec<u16> = Vec.with_capacity(src.keys.len())
+    for k in src.keys {
+        if known.get_view(k) is .Some(id) {
+            ids.push(id)
+        } else {
+            ids.push(dst.keys.len().to_u16())
+            dst.keys.push(k.clone())
+        }
+    }
+    for i in 0..src.len() {
+        let c = src.attrs(i)
+        let at = c.at
+        while src.attr_next(mut c) is .Some(a) {
+            dst.data.put_u16_le(shift + at, ids[a.key.to_u64()])
+            at = c.at
+        }
+    }
+}

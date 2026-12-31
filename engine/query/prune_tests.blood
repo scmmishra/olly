@@ -1,0 +1,185 @@
+namespace olly.query
+
+// Every pruning rule: the result equals the oracle's (nothing matching is dropped), and the counters
+// show that row groups were skipped.
+
+/// 400 rows, 1 ns apart, for 20 row groups of 20. Values change from one row group to the next.
+priv fn stepped() -> Vec<olly.core.Record> {
+    Vec.from_fn(400) { i =>
+        let g = i / 20
+        let r = olly.core.Record { ts: 1000 + i.to_i64(), seq: i + 1, dur: (g * 100 + i % 20).to_i64(), num1: g.to_u8(), service: "svc-$g", body: "step $i" }
+        if i % 4 == 0 { r.trace_id = trace_no(i / 40) }
+        r.attrs.push(olly.core.Attr { key: "size", val: if g % 2 == 0 { olly.core.Value.Int((g * 10).to_i64()) } else { olly.core.Value.Float(g.to_f64() * 10.0) } })
+        if g == 5 { r.attrs.push(olly.core.Attr { key: "odd", val: olly.core.Value.Float(if i % 2 == 0 { std.f64.NAN } else { 3.0 }) }) }
+        if g == 6 { r.attrs.push(olly.core.Attr { key: "odd", val: if i % 2 == 0 { olly.core.Value.Str("3") } else { olly.core.Value.Bool(true) } }) }
+        r
+    }
+}
+
+priv fn trace_no(k: u64) -> Vec<u8> {
+    let id: Vec<u8> = []
+    id.push_u64_le(std.hash.mix64(k + 1))
+    id.push_u64_le(std.hash.mix64(k + 1000))
+    id
+}
+
+/// Row groups planned and scanned for `q`. Planned is `std.u64.MAX` when the result is wrong.
+priv fn read_for(q: olly.core.Query, recs: [olly.core.Record], w: World) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks, Stop } {
+    let wrong = ScanStats { planned: std.u64.MAX }
+    if !agrees(q, recs, w, std.i64.MIN) { return wrong }
+    try {
+        let pats = olly.api.Patterns.compile(q.patterns)?
+        if q.aggs.len() == 0 { run_rows_stats(q, pats, w.mem, w.segs, Ctl {})?.1 } else { run_groups_stats(q, pats, w.mem, w.segs, Ctl {})?.1 }
+    } catch { _ => wrong }
+}
+
+priv fn cmp(field: olly.core.Field, op: olly.core.Op, move value: olly.core.Value) -> olly.core.Filter { olly.core.Filter.Cmp { field, op, value } }
+
+priv fn planned(move f: olly.core.Filter, recs: [olly.core.Record], w: World) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Stop } {
+    read_for(olly.core.Query { filter: f, limit: 1000, keys: ["size", "odd"] }, recs, w).planned
+}
+
+test "time range, cursor and retention prune row groups" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = stepped()
+        let w = one_segment(dir, recs, 20)?
+        defer close_world(move w)
+        // Rows 1000..=1019 are the first row group.
+        assert read_for(olly.core.Query { start: 1019, end: 1021, limit: 1000 }, recs, w).planned == 2
+        assert read_for(olly.core.Query { start: 1020, end: 1040, limit: 1000 }, recs, w).planned == 1
+        assert read_for(olly.core.Query { start: 1399, limit: 1000 }, recs, w).planned == 1
+        assert read_for(olly.core.Query { start: 1400, limit: 1000 }, recs, w).planned == 0
+        assert read_for(olly.core.Query { start: 1100, end: 1100, limit: 1000 }, recs, w).planned == 0
+        assert read_for(olly.core.Query { end: std.i64.MIN, limit: 1000 }, recs, w).planned == 0
+        let at: Option<olly.core.Cursor> = .Some(olly.core.Cursor { ts: 1030, seq: 31 })
+        assert read_for(olly.core.Query { limit: 1000, cursor: at }, recs, w).planned == 2
+        assert read_for(olly.core.Query { limit: 1000, cursor: at, order_desc: false }, recs, w).planned == 19
+        let pats = olly.api.Patterns.compile([])?
+        let (res, st) = run_rows_stats(olly.core.Query { limit: 1000 }, pats, w.mem, w.segs, Ctl { cutoff_ts: 1385 })?
+        assert st.planned == 1 && res.rows.len() == 15
+    }
+}
+
+test "footer statistics prune row groups" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = stepped()
+        let w = one_segment(dir, recs, 20)?
+        defer close_world(move w)
+        let size = olly.core.Field.Attr(0)
+        let odd = olly.core.Field.Attr(1)
+        // Constant strings are compared exactly, so exactly one row group is left.
+        assert planned(cmp(.Service, .Eq, .Str("svc-7")), recs, w) == 1
+        assert planned(cmp(.Service, .Ne, .Str("svc-7")), recs, w) == 19
+        assert planned(cmp(.Service, .Eq, .Str("nobody")), recs, w) == 0
+        assert planned(.In { field: .Service, values: [.Str("svc-7"), .Str("svc-9"), .Str("no")] }, recs, w) == 2
+        assert planned(cmp(.Service, .Ne, .Int(1)), recs, w) == 20
+        // Integer ranges, in both number types.
+        assert planned(cmp(.Dur, .Gt, .Int(1818)), recs, w) == 2
+        assert planned(cmp(.Dur, .Ge, .Float(1819.5)), recs, w) == 1
+        assert planned(cmp(.Dur, .Eq, .Int(350)), recs, w) == 0
+        assert planned(cmp(.Dur, .Le, .Int(-1)), recs, w) == 0
+        assert planned(cmp(.Num1, .Eq, .Float(4.0)), recs, w) == 1
+        assert planned(cmp(size, .Eq, .Int(50)), recs, w) == 1
+        assert planned(cmp(size, .Lt, .Float(25.0)), recs, w) == 3
+        assert planned(cmp(size, .Eq, .Str("50")), recs, w) == 0
+        assert planned(cmp(size, .Ne, .Str("50")), recs, w) == 20
+        // NaN, and a key with several types in one row group.
+        assert planned(cmp(odd, .Le, .Float(std.f64.INFINITY)), recs, w) == 1
+        assert planned(cmp(odd, .Ne, .Float(3.0)), recs, w) == 2
+        assert planned(cmp(odd, .Eq, .Str("3")), recs, w) == 1
+        assert planned(.Exists(odd), recs, w) == 2
+        // Logic: `Not` turns "every row" into "no row".
+        assert planned(.Not(Box.new(cmp(.Num1, .Ge, .Int(3)))), recs, w) == 3
+        assert planned(.And([cmp(.Num1, .Ge, .Int(3)), cmp(.Dur, .Lt, .Int(500))]), recs, w) == 2
+        assert planned(.Or([cmp(.Num1, .Eq, .Int(3)), cmp(.Num1, .Eq, .Int(9))]), recs, w) == 2
+        assert planned(.Or([]), recs, w) == 0
+        assert planned(.And([]), recs, w) == 20
+    }
+}
+
+test "the string fingerprint prunes dictionary chunks and never a match" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs: Vec<olly.core.Record> = Vec.from_fn(400) { i => olly.core.Record { ts: i.to_i64(), seq: i + 1, service: "s${i / 20}-${i % 3}" } }
+        let w = one_segment(dir, recs, 20)?
+        defer close_world(move w)
+        let total: u64 = 0
+        for g in 0..20 {
+            let name = "s$g-1"
+            let n = planned(cmp(.Service, .Eq, .Str(name)), recs, w)
+            assert n >= 1 && n <= 20
+            total += n
+        }
+        // Without the fingerprint this would be 400. Three of 64 bits are set per row group.
+        assert total < 60
+    }
+}
+
+test "the trace index prunes row groups and never a match" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = stepped()
+        let w = one_segment(dir, recs, 20)?
+        defer close_world(move w)
+        let total: u64 = 0
+        for k in 0..10 {
+            // Trace k has rows in the two row groups 2k and 2k + 1.
+            let n = planned(.IdEq { field: .TraceId, id: trace_no(k) }, recs, w)
+            assert n >= 2 && n <= 20
+            total += n
+        }
+        assert total <= 24
+        assert planned(.IdEq { field: .TraceId, id: trace_no(77) }, recs, w) <= 1
+        // `Not` must keep row groups that hold other rows.
+        assert planned(.Not(Box.new(.IdEq { field: .TraceId, id: trace_no(3) })), recs, w) == 20
+        assert planned(.IdEq { field: .SpanId, id: b"12345678" }, recs, w) == 0
+    }
+}
+
+test "a page stops at the first row group that cannot improve it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = stepped()
+        let w = one_segment(dir, recs, 20)?
+        defer close_world(move w)
+        for desc in [true, false] {
+            let st = read_for(olly.core.Query { limit: 10, order_desc: desc }, recs, w)
+            assert st.planned == 20 && st.scanned == 1
+            // Row groups do not share a timestamp here, so a full page of one group ends the scan.
+            assert read_for(olly.core.Query { limit: 20, order_desc: desc }, recs, w).scanned == 1
+        }
+        // Workers may each hold one more row group when the page fills up.
+        let most = 3 + std.tasks.Tasks.width()
+        assert read_for(olly.core.Query { limit: 50 }, recs, w).scanned <= most
+    }
+}
+
+test "counts without a filter read no column" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = stepped()
+        let w = one_segment(dir, recs, 20)?
+        defer close_world(move w)
+        let q = olly.core.Query { aggs: [olly.core.Agg { func: .Count }] }
+        assert agrees(q, recs, w, std.i64.MIN)
+        // The file is cut to nothing after it was opened: any read would now fail.
+        overwrite(dir.join("one.seg")?, [])?
+        let pats = olly.api.Patterns.compile([])?
+        let all = run_groups(q, pats, w.mem, w.segs, Ctl {})?
+        assert all.groups[0].vals[0] == .Some(400.0)
+        // The footer answers this filter for every row group as well.
+        q.filter = cmp(.Num1, .Ge, .Int(15))
+        assert run_groups(q, pats, w.mem, w.segs, Ctl {})?.groups[0].vals[0] == .Some(100.0)
+        q.filter = cmp(.Dur, .Ge, .Int(1505))
+        let failed = try run_groups(q, pats, w.mem, w.segs, Ctl {})
+        assert failed is .Err(.Integrity(_)) || failed is .Err(.Io(_))
+    }
+}

@@ -1,0 +1,49 @@
+namespace olly
+
+/// The `olly` binary: flags in, HTTP server out.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let flags = cli.parse_versioned<olly.server.Flags>("olly", "0.1.0", std.os.args()) catch { u => return cli.report(move u) }
+        try {
+            let settings = flags.settings()?
+            let config = flags.engine_config()?
+            let lock = lock_data_dir(config.data_dir)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let query_memory_bytes = config.query_memory_bytes
+            provide { std.tasks.PoolTasks } {
+                provide { olly.store.Store.Live(config), olly.engine.Engine.Live(query_memory_bytes) } { olly.server.serve(settings)? }
+            }
+            0
+        } catch {
+            olly.server.BadFlag { msg } => fatal(msg, 2)
+            olly.server.Broken { msg } => fatal(msg, 1)
+            InUse { dir } => fatal("another olly process is using the data directory $dir", 1)
+            std.sys.IoError { path, kind } => fatal("$path: $kind", 1)
+            http.WorkerLimitExceeded { requested, limit } => fatal("--workers $requested is more than the $limit this machine allows", 2)
+        }
+    }
+}
+
+/// Another process holds the data directory.
+priv struct InUse {
+    dir: str
+}
+
+/// Creates `dir` when it is missing and locks it for this process. The kernel drops the lock when
+/// the process dies, so a crash never leaves the directory locked.
+priv fn lock_data_dir(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError, InUse } {
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(dir)?
+        // The store syncs the parent only when it creates the directory itself.
+        olly.wal.sync_dir(std.path.parent(dir) ?? ".")?
+    }
+    // The lock file is `<dir>/.olly.lock`.
+    let lock = std.sys.Fs.try_lock_path(std.path.join(dir, "olly"))?
+    if move lock is .Some(l) { return l }
+    fail InUse { dir: dir.clone() }
+}
+
+priv fn fatal(msg: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("olly: $msg")
+    code
+}

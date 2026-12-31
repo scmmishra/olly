@@ -1,0 +1,387 @@
+namespace olly.store
+
+test "ingested rows are visible with contiguous sequence numbers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+        for i in 0..40 {
+            let ack = put(LOGS, i * 5, 5)?
+            assert ack.rows == 5 && ack.first_seq == i * 5
+        }
+        let v = dump(LOGS)?
+        assert is_range(v, 0, 200)
+        assert v[0].seq == 0 && v[199].seq == 199
+        assert dump(TRACES)?.len() == 0
+        // Neighbouring small batches were merged.
+        let s = Store.snapshot(LOGS)
+        let n = s.bufs.len_linear()
+        s.release()
+        assert n <= 8
+        let st = Store.stats()
+        assert st.ingest_batches == 40 && st.ingest_rows_logs == 200 && st.memtable_rows == 200
+        assert st.min_ts == T0 && st.max_ts == T0 + 199 && st.wal_syncs == 40
+        assert st.wal_bytes == std.sys.Fs.stat("/data/olly/wal/0000000000000001.wal")?.len
+    }
+}
+
+/// Runs `Store` on the same directory again and returns what is visible of both signals.
+priv fn reopen(cfg: olly.engine.Config) -> (Vec<Seen>, Vec<Seen>, olly.engine.Stats) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, olly.seg.SegError } {
+    provide { Store.Live(cfg.clone()) } { (dump(LOGS)?, dump(TRACES)?, Store.stats()) }
+}
+
+test "a restart brings every row back once with the same seq" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg = olly.engine.Config { memtable_rows: 30, ..test_config() }
+        let logs: Vec<Seen> = []
+        let traces: Vec<Seen> = []
+        let next: u64 = 0
+        for round in 0..4 {
+            provide { Store.Live(cfg.clone()) } {
+                assert dump(LOGS)? == logs && dump(TRACES)? == traces
+                for i in 0..5 {
+                    assert put(LOGS, next, 7)?.first_seq >= next
+                    let _ = put(TRACES, next + 7, 4)?
+                    next += 11
+                }
+                if round == 1 { Store.flush()? }
+                if round == 2 { let _ = Store.tick()? }
+                logs = dump(LOGS)?
+                traces = dump(TRACES)?
+                assert logs.len() == (round + 1) * 35 && traces.len() == (round + 1) * 20
+            }
+        }
+        provide { Store.Live(cfg.clone()) } { Store.flush()? }
+        let (l, t, st) = reopen(cfg)?
+        assert l == logs && t == traces
+        assert st.integrity_errors == 0 && st.memtable_rows == 0 && st.segment_rows == 220
+        // Only the WAL file of the active generation is left.
+        assert std.sys.Fs.list("/data/olly/wal")?.len() == 1
+    }
+}
+
+test "sequence numbers never restart, even when no row is left" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg = test_config()
+        provide { Store.Live(cfg.clone()) } {
+            let _ = put(LOGS, 0, 100)?
+            Store.flush()?
+        }
+        for e in std.sys.Fs.list("/data/olly/seg")? { std.sys.Fs.remove(std.path.join("/data/olly/seg", e.name))? }
+        for _ in 0..3 { provide { Store.Live(cfg.clone()) } {} }
+        provide { Store.Live(cfg.clone()) } { assert put(LOGS, 100, 1)?.first_seq == 100 }
+    }
+}
+
+test "rows stay visible exactly once through freeze and flush" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { memtable_rows: 50, ..test_config() }) } {
+        for i in 0..20 {
+            let _ = put(LOGS, i * 10, 10)?
+            assert is_range(dump(LOGS)?, 0, (i + 1) * 10)
+            if i % 7 == 6 {
+                let before = Store.stats().frozen_generations
+                let r = Store.tick()?
+                assert r.flushed_generations == before && r.written_segments == before
+                assert is_range(dump(LOGS)?, 0, (i + 1) * 10)
+            }
+        }
+        let old = Store.snapshot(LOGS)
+        defer old.release()
+        Store.flush()?
+        let _ = put(LOGS, 200, 10)?
+        assert is_range(dump_snapshot(old)?, 0, 200)
+        assert is_range(dump(LOGS)?, 0, 210)
+        let st = Store.stats()
+        assert st.segments == 4 && st.frozen_generations == 0 && st.memtable_rows == 10 && st.segment_rows == 200
+        assert st.flushes == 4
+    }
+}
+
+test "a generation that spans hours gets one segment per hour" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+        // 40 rows, 10 minutes apart, across 7 clock hours.
+        let _ = Store.ingest(LOGS, rows_of(0, 40, T0 + 1, HOUR / 6))?
+        let _ = Store.ingest(TRACES, rows_of(40, 10, T0 + HOUR / 2, HOUR / 10))?
+        Store.flush()?
+        assert is_range(dump(LOGS)?, 0, 40) && is_range(dump(TRACES)?, 40, 50)
+        assert Store.stats().segments == 8
+        let s = Store.snapshot(LOGS)
+        let spans: u64 = 0
+        for x in s.segs.view_linear() { if x.with({ g => g.seg.meta.max_ts - g.seg.meta.min_ts < HOUR }) { spans += 1 } }
+        s.release()
+        assert spans == 7
+    }
+}
+
+test "split ranges cover every row once" {
+    let far = [rows_of(0, 3, std.i64.MIN, 1), rows_of(3, 2, -5, 10), rows_of(5, 4, T0, HOUR), rows_of(9, 1, std.i64.MAX - 1, 1)]
+    let hits: u64 = 0
+    let ranges = split_ranges(far)
+    for b in far {
+        for i in 0..b.len() {
+            for (lo, hi) in ranges { if b.ts(i) >= lo && b.ts(i) < hi { hits += 1 } }
+        }
+    }
+    assert hits == 10 && ranges.len() == 8
+    assert split_ranges([rows_of(0, 5000, T0, HOUR)]).len() <= MAX_PARTS
+    assert split_ranges([rows_of(0, 2, T0 + 5, HOUR)]).len() == 1
+}
+
+test "concurrent callers share syncs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("olly-store")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        provide { Store.Live(olly.engine.Config { data_dir: tmp.path(), memtable_rows: 700 }) } {
+            let callers: Vec<u64> = [c for c in 0..16]
+            let oks = std.tasks.par_map(callers) { c =>
+                let ok: u64 = 0
+                for i in 0..20 {
+                    let signal = olly.core.Signal.from_index(c % 2)
+                    if (try put(signal, (c * 20 + i) * 3, 3)) is .Ok(_) { ok += 1 }
+                }
+                ok
+            }
+            let ok: u64 = 0
+            for n in oks { ok += n }
+            assert ok == 320
+            let v = dump(LOGS)?
+            let t = dump(TRACES)?
+            assert v.len() == 480 && t.len() == 480
+            let all = ids(v)
+            for x in ids(t) { all.push(x) }
+            all.sort()
+            for i in 0..960 { assert all[i] == i }
+            let st = Store.stats()
+            assert st.ingest_batches == 320 && st.wal_syncs * 2 < st.ingest_batches
+        }
+    }
+}
+
+test "the memory ceiling answers Busy and a tick makes room" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { max_memory_bytes: 20_000, ..test_config() }) } {
+        let n: u64 = 0
+        let busy = false
+        while !busy && n < 1000 {
+            match (try put(LOGS, n * 10, 10)) {
+                .Ok(_) => n += 1
+                .Err(e) => { busy = e is .Busy(_) }
+            }
+        }
+        assert busy && n > 2
+        assert Store.stats().rejected_busy == 1
+        let _ = Store.tick()?
+        assert Store.stats().memtable_rows == 0
+        let _ = put(LOGS, n * 10, 10)?
+        assert is_range(dump(LOGS)?, 0, n * 10 + 10)
+    }
+}
+
+test "damage in a WAL file and in a segment is counted and set aside" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg = olly.engine.Config { memtable_rows: 40, ..test_config() }
+        provide { Store.Live(cfg.clone()) } {
+            for i in 0..4 { let _ = put(LOGS, i * 10, 10)? }
+            Store.flush()?
+            // Generation 2 is frozen and not flushed, generation 3 is active.
+            for i in 4..10 { let _ = put(LOGS, i * 10, 10)? }
+        }
+        let wal = "/data/olly/wal/0000000000000002.wal"
+        let d = std.sys.Fs.read(wal)?
+        // The second of its four entries.
+        let at = 28 + 24 + std.bytes.load_u32_le(d, 32).to_u64() + 100
+        d[at] = d[at] ^ 0xFF
+        std.sys.Fs.write_durable(wal, d, .Stable)?
+        let (v, _, st) = reopen(cfg)?
+        assert st.integrity_errors == 1 && st.frozen_generations == 0
+        assert v.len() == 90
+        for r in v { assert r.id < 50 || r.id >= 60 }
+        assert std.sys.Fs.exists("$wal.corrupt")? && !std.sys.Fs.exists(wal)?
+
+        let seg = "/data/olly/seg/logs-0000000000000001-0000.seg"
+        let g = std.sys.Fs.read(seg)?
+        g[g.len() - 20] = g[g.len() - 20] ^ 0xFF
+        std.sys.Fs.write_durable(seg, g, .Stable)?
+        let (v2, _, st2) = reopen(cfg)?
+        assert st2.integrity_errors == 1 && v2.len() == 50
+        assert std.sys.Fs.exists("$seg.corrupt")? && !std.sys.Fs.exists(seg)?
+        let (v3, _, st3) = reopen(cfg)?
+        assert st3.integrity_errors == 0 && v3 == v2
+    }
+}
+
+test "the TTL hides and deletes old segments" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { ttl_ns: HOUR, ..test_config() }) } {
+        advance(T0)
+        assert Store.retention_cutoff() == T0 - HOUR
+        let _ = put(LOGS, 0, 10)?
+        Store.flush()?
+        advance(HOUR / 2)
+        let _ = Store.ingest(LOGS, rows_of(10, 10, T0 + HOUR / 2, 1))?
+        Store.flush()?
+        assert Store.tick()?.deleted_segments == 0
+        advance(HOUR / 2 + 1000)
+        let old = Store.snapshot(LOGS)
+        defer old.release()
+        assert Store.tick()?.deleted_segments == 1
+        assert is_range(dump(LOGS)?, 10, 20)
+        // The snapshot still reads the deleted file.
+        assert is_range(dump_snapshot(old)?, 0, 20)
+        assert std.sys.Fs.list("/data/olly/seg")?.len() == 1
+        // Expired rows that never left memory go too.
+        let _ = Store.ingest(LOGS, rows_of(20, 5, T0, 1))?
+        advance(HOUR)
+        assert Store.tick()?.deleted_segments == 2
+        let st = Store.stats()
+        assert st.segments == 0 && st.segment_bytes == 0 && st.memtable_rows == 0 && st.deleted_segments == 3
+    }
+}
+
+test "no TTL keeps everything" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+        assert Store.retention_cutoff() == std.i64.MIN
+    }
+}
+
+/// Bytes of all files under the data directory.
+priv fn disk_bytes() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for d in ["/data/olly/wal", "/data/olly/seg"] {
+        for e in std.sys.Fs.list(d)? { n += std.sys.Fs.stat(std.path.join(d, e.name))?.len }
+    }
+    n
+}
+
+test "the disk ceiling deletes the oldest segments" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { max_disk_bytes: 15_000, ..test_config() }) } {
+        for i in 0..60 {
+            let _ = put(LOGS, i * 20, 20)?
+            let _ = Store.tick()?
+            let st = Store.stats()
+            assert st.wal_bytes + st.segment_bytes <= 15_000
+            assert st.wal_bytes + st.segment_bytes == disk_bytes()?
+        }
+        let v = dump(LOGS)?
+        assert Store.stats().deleted_segments > 0
+        assert v.len() < 1200 && is_range(v, v[0].id, 1200)
+    }
+}
+
+test "the disk ceiling can refuse writes instead" {
+    let cfg = olly.engine.Config { max_disk_bytes: 60_000, evict_oldest: false, ttl_ns: HOUR, ..test_config() }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(cfg) } {
+        advance(T0)
+        let n: u64 = 0
+        let full = false
+        while !full && n < 1000 {
+            match (try put(LOGS, n * 20, 20)) {
+                .Ok(_) => n += 1
+                .Err(e) => { full = e is .DiskFull(_) }
+            }
+            let _ = Store.tick()?
+        }
+        assert full && Store.stats().read_only && Store.stats().rejected_disk_full == 1
+        assert is_range(dump(LOGS)?, 0, n * 20)
+        // Retention frees space, and writes work again.
+        advance(HOUR * 2)
+        let _ = Store.tick()?
+        let _ = put(LOGS, 5000, 20)?
+        assert !Store.stats().read_only
+    }
+}
+
+test "queries can be counted and cancelled" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+        Store.cancel(7)
+        Store.query_begin(7)
+        Store.query_begin(0)
+        assert !Store.is_cancelled(7) && Store.stats().active_queries == 2
+        Store.cancel(7)
+        assert Store.is_cancelled(7) && !Store.is_cancelled(0)
+        Store.query_end(7, false)
+        Store.query_end(0, true)
+        assert !Store.is_cancelled(7)
+        let st = Store.stats()
+        assert st.queries == 2 && st.query_errors == 1 && st.active_queries == 0
+    }
+}
+
+// ---- live tail ----
+
+priv fn body_query(signal: olly.core.Signal, pattern: str) -> olly.core.Query {
+    olly.core.Query {
+        signal, patterns: [pattern.clone()]
+        filter: olly.core.Filter.Regex { field: olly.core.Field.Body, re: 0 }
+    }
+}
+
+test "a tail gets matching rows in order" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { tail_queue: 8, ..test_config() }) } {
+        let _ = put(LOGS, 0, 10)?
+        let id = Store.tail_open(body_query(LOGS, "^row [0-9]*5 "))?
+        let all = Store.tail_open(olly.core.Query { signal: TRACES })?
+        assert id != all && Store.stats().tail_subscribers == 2
+        for i in 1..5 { let _ = put(LOGS, i * 10, 10)? }
+        let b = Store.tail_take(id, 3)
+        assert !b.closed && b.dropped == 0 && b.rows.len() == 3
+        assert check_row(b.rows[0]) is .Some(s) && s.id == 15 && s.seq == 15
+        assert check_row(b.rows[2]) is .Some(s) && s.id == 35
+        assert Store.tail_take(id, 100).rows.len() == 1
+        assert Store.tail_take(id, 100).rows.len() == 0
+
+        // The queue of 8 is full after 80 rows.
+        let _ = put(LOGS, 100, 100)?
+        let full = Store.tail_take(id, 100)
+        assert full.rows.len() == 8 && full.dropped == 2
+        assert Store.tail_take(id, 100).dropped == 0
+        assert Store.stats().tail_dropped == 2
+        assert Store.tail_take(all, 100).rows.len() == 0
+
+        Store.tail_close(id)
+        Store.tail_close(id)
+        assert Store.tail_take(id, 1).closed && Store.tail_take(999, 1).closed
+        assert !Store.tail_take(all, 1).closed && Store.stats().tail_subscribers == 1
+    }
+}
+
+test "a tail refuses a bad filter" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+        assert (try Store.tail_open(body_query(LOGS, "("))) is .Err(.BadQuery(_))
+        let q = olly.core.Query { filter: olly.core.Filter.Exists(olly.core.Field.Attr(3)) }
+        assert (try Store.tail_open(q)) is .Err(.BadQuery(_))
+    }
+}
+
+/// Ticks and reads until the writers are done. False when a snapshot lost a row that an earlier one had.
+priv fn watch(done: Atomic<bool>) -> bool needs { Store, std.sys.Fs } {
+    let seen: u64 = 0
+    loop {
+        let last = done.load(.SeqCst)
+        if (try Store.tick()) is .Err(_) { return false }
+        // `dump` also checks that no row is there twice.
+        let v = dump(LOGS) catch { _ => return false }
+        if v.len() < seen { return false }
+        seen = v.len()
+        if last { return seen == 1600 }
+    }
+}
+
+test "readers see each row once while generations are flushed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("olly-store")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = olly.engine.Config { data_dir: tmp.path(), memtable_rows: 90, stable_sync: false }
+        provide { Store.Live(cfg) } {
+            let done: Atomic<bool> = Atomic.new(false)
+            scope {
+                let watcher = fork { watch(done) }
+                let callers: Vec<u64> = [c for c in 0..4]
+                let oks = std.tasks.par_map(callers) { c =>
+                    let ok = true
+                    for i in 0..80 { if (try put(LOGS, (c * 80 + i) * 5, 5)) is .Err(_) { ok = false } }
+                    ok
+                }
+                done.store(true, .SeqCst)
+                assert watcher.join_ok()
+                for ok in oks { assert ok }
+            }
+            assert Store.stats().segments > 3
+        }
+    }
+}

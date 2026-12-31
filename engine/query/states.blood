@@ -1,0 +1,335 @@
+namespace olly.query
+
+// Aggregation state: what a worker accumulates, and how a value becomes a group key.
+//
+// Encoded key entry: a tag, then the value. Two values belong to the same group exactly when their
+// encodings are equal, and the distinct count uses the hash of the same encoding.
+priv const E_NONE: u8 = 0
+priv const E_BOOL: u8 = 1
+priv const E_INT: u8 = 2
+priv const E_FLOAT: u8 = 3
+priv const E_STR: u8 = 4
+
+priv fn put_int(mut out: Vec<u8>, v: i64) {
+    out.push_byte(E_INT)
+    out.push_u64_le(v.to_u64())
+}
+
+/// One bit pattern for every NaN and one for both zeros.
+@inline
+priv fn float_key(v: f64) -> u64 { if v.is_nan() { 0x7FF8_0000_0000_0000 } else if v == 0.0 { 0 } else { std.f64.to_bits(v) } }
+
+priv fn put_float(mut out: Vec<u8>, v: f64) {
+    out.push_byte(E_FLOAT)
+    out.push_u64_le(float_key(v))
+}
+
+priv fn put_bool(mut out: Vec<u8>, v: bool) {
+    out.push_byte(E_BOOL)
+    out.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn put_str(mut out: Vec<u8>, s: [u8]) {
+    out.push_byte(E_STR)
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+/// An id as its lowercase hex string.
+priv fn put_id(mut out: Vec<u8>, id: [u8]) {
+    out.push_byte(E_STR)
+    out.push_u32_le((id.len() * 2).to_u32())
+    for b in id {
+        out.push(std.enc.hex_digit_lower(b.to_u64() >> 4))
+        out.push(std.enc.hex_digit_lower(b.to_u64() & 15))
+    }
+}
+
+/// Start of the bucket of `ts`. Wraps instead of trapping near the ends of i64.
+@inline
+@overflow(wrap)
+priv fn bucket_of(ts: i64, w: i64) -> i64 {
+    let past = ts % w
+    if past < 0 { ts - past - w } else { ts - past }
+}
+
+/// Reads the entry at `at` and moves `at` past it. `d` was written by the functions above.
+priv fn take_entry(d: [u8], mut at: u64) -> Option<olly.core.Value> {
+    let tag = d[at]
+    at += 1
+    match tag {
+        E_BOOL => {
+            at += 1
+            .Some(olly.core.Value.Bool(d[at - 1] != 0))
+        }
+        E_INT => {
+            at += 8
+            .Some(olly.core.Value.Int(std.bytes.load_i64_le(d, at - 8)))
+        }
+        E_FLOAT => {
+            at += 8
+            .Some(olly.core.Value.Float(std.f64.from_bits(std.bytes.load_u64_le(d, at - 8))))
+        }
+        E_STR => {
+            let n = std.bytes.load_u32_le(d, at).to_u64()
+            let from = at + 4
+            at = from + n
+            .Some(olly.core.Value.Str(std.text.from_utf8_lossy(d[from..from + n])))
+        }
+        _ => .None
+    }
+}
+
+// ---- hashes for CountDistinct ----
+
+@inline
+@overflow(wrap)
+priv fn hash_word(tag: u8, x: u64, seed: u64) -> u64 { std.hash.mix64(std.hash.mix64(x + seed) + tag.to_u64()) }
+
+/// Hash of one encoded entry that is not `E_NONE`.
+priv fn hash_entry(e: [u8], seed: u64) -> u64 {
+    match e[0] {
+        E_INT | E_FLOAT => hash_word(e[0], std.bytes.load_u64_le(e, 1), seed)
+        E_BOOL => hash_word(E_BOOL, e[1].to_u64(), seed)
+        _ => hash_str(e[5..], seed)
+    }
+}
+
+@inline
+priv fn hash_str(s: [u8], seed: u64) -> u64 { std.hash.wyhash(s, seed) }
+
+// ---- states ----
+
+// What to accumulate. Aggregates over the same field share a state.
+priv const S_ROWS: u8 = 0
+priv const S_PRESENT: u8 = 1
+priv const S_NUMBERS: u8 = 2
+priv const S_DISTINCT: u8 = 3
+priv const S_VALUES: u8 = 4
+
+@derive(Copy)
+priv struct Want {
+    kind: u8
+    /// Unused for `S_ROWS`.
+    field: olly.core.Field
+}
+
+/// Count, sum, minimum and maximum of the numbers of one group.
+@derive(Copy)
+priv struct Num {
+    n: u64
+    sum: f64
+    lo: f64
+    hi: f64
+}
+
+priv const NO_NUM: Num = Num { n: 0, sum: 0.0, lo: 0.0, hi: 0.0 }
+
+@inline
+@overflow(wrap)
+priv fn add_num(mut a: Num, x: f64) {
+    if a.n == 0 {
+        a.lo = x
+        a.hi = x
+    }
+    a.n += 1
+    a.sum += x
+    a.lo = if x < a.lo { x } else { a.lo }
+    a.hi = if x > a.hi { x } else { a.hi }
+}
+
+/// One `Want` for every group. Only the member of its kind is used.
+priv struct State {
+    counts: Vec<u64> = []
+    nums: Vec<Num> = []
+    set: PairSet
+    quants: Quants
+}
+
+/// Groups found by one worker.
+priv struct Partial {
+    keys: KeyTable
+    states: Vec<State>
+}
+
+/// The states a query needs, and for each aggregate the index of its state.
+priv struct AggPlan {
+    wants: Vec<Want>
+    of_agg: Vec<u64>
+    seed: u64
+}
+
+priv fn agg_plan(q: olly.core.Query) -> AggPlan {
+    let wants: Vec<Want> = []
+    let of_agg: Vec<u64> = []
+    for a in q.aggs {
+        let kind = match a.func {
+            .Count => if a.field.is_none() { S_ROWS } else { S_PRESENT }
+            .CountDistinct => S_DISTINCT
+            .Sum | .Min | .Max | .Avg => S_NUMBERS
+            .Quantile => S_VALUES
+        }
+        let field = a.field ?? olly.core.Field.Ts
+        let at = wants.find_index({ w => w.kind == kind && w.field == field }) ?? wants.len()
+        if at == wants.len() { wants.push(Want { kind, field }) }
+        of_agg.push(at)
+    }
+    AggPlan { wants, of_agg, seed: std.hash.mix64(std.perf.now_ns()) }
+}
+
+priv fn new_partial(p: AggPlan) -> Partial {
+    Partial {
+        keys: key_table(p.seed)
+        states: Vec.from_fn(p.wants.len()) { _ => State { set: PairSet {}, quants: Quants {} } }
+    }
+}
+
+/// Makes room for every group in every state.
+priv fn fit_states(p: AggPlan, mut t: Partial) {
+    let n = t.keys.len()
+    for i in 0..p.wants.len() {
+        match p.wants[i].kind {
+            S_ROWS | S_PRESENT => {
+                while t.states[i].counts.len() < n { t.states[i].counts.push(0) }
+            }
+            S_NUMBERS => {
+                while t.states[i].nums.len() < n { t.states[i].nums.push(NO_NUM) }
+            }
+            S_VALUES => t.states[i].quants.set_groups(n)
+            _ => ()
+        }
+    }
+}
+
+/// Rough heap size, including the result rows the groups will become.
+priv fn partial_bytes(t: Partial) -> u64 {
+    let n = t.keys.bytes() + t.keys.len() * 128
+    for s in t.states { n += s.counts.len() * 8 + s.nums.len() * 32 + s.set.bytes() + s.quants.bytes() }
+    n
+}
+
+@overflow(wrap)
+priv fn merge_num(mut a: Num, b: Num) {
+    if b.n == 0 { return }
+    if a.n == 0 {
+        a = b
+        return
+    }
+    a.n += b.n
+    a.sum += b.sum
+    if b.lo < a.lo { a.lo = b.lo }
+    if b.hi > a.hi { a.hi = b.hi }
+}
+
+/// Adds the groups of `o` to `t`.
+priv fn merge_partial(p: AggPlan, mut t: Partial, o: Partial) {
+    let to: Vec<u64> = Vec.from_fn(o.keys.len()) { g => t.keys.add(o.keys.key(g)) }
+    fit_states(p, mut t)
+    for i in 0..p.wants.len() {
+        match p.wants[i].kind {
+            S_ROWS | S_PRESENT => {
+                for g in 0..to.len() { t.states[i].counts[to[g]] += o.states[i].counts[g] }
+            }
+            S_NUMBERS => {
+                for g in 0..to.len() { merge_num(mut t.states[i].nums[to[g]], o.states[i].nums[g]) }
+            }
+            S_VALUES => {
+                for g in 0..to.len() { t.states[i].quants.merge(to[g], o.states[i].quants, g) }
+            }
+            _ => {
+                for k in 0..o.states[i].set.groups.len() {
+                    let g = o.states[i].set.groups[k]
+                    if g != 0 { t.states[i].set.add(to[(g - 1).to_u64()].to_u32(), o.states[i].set.hashes[k]) }
+                }
+            }
+        }
+    }
+}
+
+// ---- results ----
+
+priv fn finish(q: olly.core.Query, p: AggPlan, move t: Partial) -> olly.core.GroupsResult {
+    // Distinct counts are spread over the table, so count them once for all groups.
+    for i in 0..p.wants.len() {
+        if p.wants[i].kind == S_DISTINCT {
+            t.states[i].counts = Vec.filled(t.keys.len(), 0u64)
+            for k in 0..t.states[i].set.groups.len() {
+                let g = t.states[i].set.groups[k]
+                if g != 0 { t.states[i].counts[(g - 1).to_u64()] += 1 }
+            }
+        }
+    }
+    let groups: Vec<olly.core.Group> = []
+    for g in 0..t.keys.len() {
+        let key: Vec<Option<olly.core.Value>> = []
+        let d = t.keys.key(g)
+        let at: u64 = 0
+        while at < d.len() { key.push(take_entry(d, mut at)) }
+        let vals: Vec<Option<f64>> = []
+        for a in 0..q.aggs.len() { vals.push(agg_value(q.aggs[a], mut t.states[p.of_agg[a]], g)) }
+        groups.push(olly.core.Group { key, vals })
+    }
+    groups.sort_unstable_by { a, b => cmp_keys(a.key, b.key) }
+    olly.core.GroupsResult { groups }
+}
+
+priv fn agg_value(a: olly.core.Agg, mut s: State, g: u64) -> Option<f64> {
+    match a.func {
+        .Count | .CountDistinct => .Some(s.counts[g].to_f64())
+        .Quantile => s.quants.quantile(g, a.q)
+        _ => {
+            let x = s.nums[g]
+            if x.n == 0 { return .None }
+            match a.func {
+                .Sum => .Some(x.sum)
+                .Min => .Some(x.lo)
+                .Max => .Some(x.hi)
+                _ => .Some(x.sum / x.n.to_f64())
+            }
+        }
+    }
+}
+
+priv fn cmp_keys(a: Vec<Option<olly.core.Value>>, b: Vec<Option<olly.core.Value>>) -> Ordering {
+    for i in 0..a.len() {
+        let c = cmp_entry(a[i], b[i])
+        if !(c is .Equal) { return c }
+    }
+    Ordering.Equal
+}
+
+priv fn cmp_entry(a: Option<olly.core.Value>, b: Option<olly.core.Value>) -> Ordering {
+    if a is .Some(x) && b is .Some(y) { return cmp_value(x, y) }
+    a.is_some().cmp(b.is_some())
+}
+
+priv fn value_rank(v: olly.core.Value) -> u64 {
+    match v {
+        .Bool(_) => 0
+        .Int(_) | .Float(_) => 1
+        .Str(_) => 2
+    }
+}
+
+priv fn cmp_value(a: olly.core.Value, b: olly.core.Value) -> Ordering {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => x.cmp(y)
+        (.Str(x), .Str(y)) => std.bytes.cmp(x, y)
+        (.Int(x), .Int(y)) => x.cmp(y)
+        (.Float(x), .Float(y)) => if x.is_nan() || y.is_nan() { x.is_nan().cmp(y.is_nan()) } else { f64_ord(x, y) }
+        (.Int(x), .Float(y)) => int_before_float(x, y)
+        (.Float(x), .Int(y)) => if int_before_float(y, x) is .Less { Ordering.Greater } else { Ordering.Less }
+        _ => value_rank(a).cmp(value_rank(b))
+    }
+}
+
+/// `Less` when `x` sorts before `y`, else `Greater`. Exact: `x` is never rounded. On a tie the int is first.
+priv fn int_before_float(x: i64, y: f64) -> Ordering {
+    // 2^63: every i64 is smaller, and every float in [-2^63, 2^63) truncates to an i64 without loss.
+    let limit = 9223372036854775808.0
+    if y.is_nan() || y >= limit { return Ordering.Less }
+    if y < -limit { return Ordering.Greater }
+    let whole = y.to_i64()
+    if x != whole { return x.cmp(whole) }
+    if y < whole.to_f64() { Ordering.Greater } else { Ordering.Less }
+}

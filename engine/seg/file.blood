@@ -1,0 +1,17 @@
+namespace olly.seg
+
+/// An open segment as the store holds it and queries use it. It keeps the trace index after the
+/// first trace lookup. Share it as `std.sync.Shared<SegFile>` and end it with
+/// `Shared.release_with(move s) { move f => SegFile.close(move f) }`.
+pub struct SegFile {
+    pub seg: Segment
+    pub trace: std.sync.Mutex<Option<TraceIndex>>
+}
+
+pub fn SegFile.new(move seg: Segment) -> SegFile { SegFile { seg, trace: std.sync.Mutex.new(Option<TraceIndex>.None) } }
+
+pub fn SegFile.close(move f: SegFile) needs { std.sys.Fs } {
+    let SegFile { seg, trace } = f
+    let _ = std.sync.Mutex.into_inner(move trace)
+    Segment.close(move seg)
+}

@@ -1,0 +1,311 @@
+namespace olly.bench
+
+@derive(Copy, Eq)
+pub enum Encoding {
+    Plain
+    Gzip
+    Zstd
+}
+
+pub fn Encoding.parse(s: str) -> Option<Encoding> {
+    match s {
+        "none" => .Some(Encoding.Plain)
+        "gzip" => .Some(Encoding.Gzip)
+        "zstd" => .Some(Encoding.Zstd)
+        _ => .None
+    }
+}
+
+/// One run of `ollybench load`.
+@derive(Copy)
+pub struct LoadPlan {
+    pub target: Target
+    pub signal: olly.core.Signal
+    pub format: Format
+    pub encoding: Encoding
+    pub first_row: u64
+    pub rows: u64
+    pub batch: u64
+    pub conns: u64
+    /// Rows per second over all connections. 0 means as fast as possible.
+    pub rate: u64
+    /// Stop taking new batches after this time. 0 means no limit.
+    pub max_seconds: u64
+}
+
+/// What one connection did.
+priv struct Tally {
+    rows_sent: u64 = 0
+    rows_acked: u64 = 0
+    rows_rejected: u64 = 0
+    batches: u64 = 0
+    /// Batches that never got a 200.
+    failed_batches: u64 = 0
+    retries_429: u64 = 0
+    retries_503: u64 = 0
+    body_bytes: u64 = 0
+    wire_bytes: u64 = 0
+    ack_ns: Vec<u64> = []
+    /// `std.perf.now_ns` at the end of the work.
+    ended: u64 = 0
+}
+
+/// What the connections share.
+struct LoadShared {
+    next_batch: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>
+    error_printed: std.sync.Atomic<bool>
+}
+
+/// A batch is given up after this many 429 and 503 replies.
+priv const MAX_RETRIES: u64 = 300
+/// A connection stops the run after this many requests in a row without any reply.
+priv const MAX_DEAD_REQUESTS: u64 = 5
+
+pub struct LoadReport {
+    pub json: str
+    pub ok: bool
+}
+
+/// Sends the rows and reports. SIGINT and SIGTERM end the run early, but the report still comes.
+pub fn run_load(g: Gen, p: LoadPlan) -> LoadReport needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { ToolError } {
+    let shared = LoadShared { next_batch: std.sync.Atomic.new(0), stop: std.sync.Atomic.new(false), error_printed: std.sync.Atomic.new(false) }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail ToolError { msg: "cannot watch signals: ${e.kind}" } }
+    defer signals.close() ?? ()
+    let cpu = cpu_seconds()
+    let start = std.perf.now_ns()
+    let tallies: Vec<Tally> = scope {
+        let work = fork { std.tasks.run_workers(p.conns) { _ => send_batches(g, p, shared, start) } }
+        while !work.is_finished() {
+            let got = std.sys.Signals.wait(signals, .Some(50_000_000)) ?? .None
+            if got.is_some() { shared.stop.store(true, std.sync.Ordering.Relaxed) }
+        }
+        work.join_ok()
+    }
+    let used = cpu_since(cpu)
+    let sum = Tally {}
+    for t in tallies { add_tally(mut sum, t) }
+    let secs = (std.num.max(sum.ended, start + 1) - start).to_f64() / 1e9
+    let ok = sum.failed_batches == 0
+    LoadReport { json: load_json(p, move sum, secs, used), ok }
+}
+
+priv fn add_tally(mut sum: Tally, t: Tally) {
+    sum.rows_sent += t.rows_sent
+    sum.rows_acked += t.rows_acked
+    sum.rows_rejected += t.rows_rejected
+    sum.batches += t.batches
+    sum.failed_batches += t.failed_batches
+    sum.retries_429 += t.retries_429
+    sum.retries_503 += t.retries_503
+    sum.body_bytes += t.body_bytes
+    sum.wire_bytes += t.wire_bytes
+    sum.ack_ns.append_copy(t.ack_ns)
+    sum.ended = std.num.max(sum.ended, t.ended)
+}
+
+priv fn load_json(p: LoadPlan, move t: Tally, secs: f64, used: Option<f64>) -> str {
+    let o = JsonOut.new()
+    o.text("signal", p.signal.name())
+    o.text("format", p.format.name())
+    o.int("rows_sent", t.rows_sent)
+    o.int("rows_acked", t.rows_acked)
+    o.int("rows_rejected", t.rows_rejected)
+    o.int("batches", t.batches)
+    o.int("failed_batches", t.failed_batches)
+    o.int("retries_429", t.retries_429)
+    o.int("retries_503", t.retries_503)
+    o.num("seconds", secs)
+    o.num("rows_per_sec", t.rows_acked.to_f64() / secs)
+    o.num("payload_mb", t.body_bytes.to_f64() / 1e6)
+    o.num("payload_mb_per_sec", t.body_bytes.to_f64() / 1e6 / secs)
+    o.num("wire_mb_per_sec", t.wire_bytes.to_f64() / 1e6 / secs)
+    let ack = JsonOut.new()
+    put_latency(mut ack, mut t.ack_ns)
+    o.raw("ack", ack.finish())
+    if used is .Some(cpu) { o.num("client_cpu_seconds", cpu) }
+    o.finish()
+}
+
+/// Prints the first error of the run.
+priv fn report_error(shared: LoadShared, msg: str) needs { std.sys.Stdio } {
+    if !shared.error_printed.swap(true, std.sync.Ordering.Relaxed) { std.sys.Stdio.eprintln("ollybench: first error: $msg") }
+}
+
+/// The work of one connection: takes batches until there are none left.
+priv fn send_batches(g: Gen, p: LoadPlan, shared: LoadShared, start: u64) -> Tally needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let t = Tally {}
+    let conn = Conn.open(p.target) catch {
+        NoReply { why } => {
+            report_error(shared, why)
+            t.failed_batches += 1
+            return t
+        }
+    }
+    let e = Encoder.new()
+    let body = std.bytes.Bytes.new()
+    let packed: Vec<u8> = []
+    let headers = request_headers(p)
+    let dead: u64 = 0
+    while !shared.stop.load(std.sync.Ordering.Relaxed) {
+        let k = shared.next_batch.fetch_add(1, std.sync.Ordering.Relaxed)
+        if k * p.batch >= p.rows { break }
+        if !wait_for_turn(p, k, start, shared) { break }
+        let n = std.num.min(p.batch, p.rows - k * p.batch)
+        body.clear()
+        g.encode(p.signal, p.format, p.first_row + k * p.batch, n, mut e, mut body)
+        packed.clear()
+        match p.encoding {
+            .Plain => ()
+            .Gzip => { let _ = std.compress.gzip.compress_level_into(body, 1, mut packed) }
+            .Zstd => { let _ = std.compress.zstd.compress_into(body, mut packed) }
+        }
+        let wire: [u8] = if p.encoding is .Plain { body.view_of() } else { packed.view_of() }
+        t.batches += 1
+        t.rows_sent += n
+        t.body_bytes += body.len()
+        t.wire_bytes += wire.len()
+        if send_one(p, shared, mut conn, headers, wire, n, mut t) { dead = 0 } else { dead += 1 }
+        if dead >= MAX_DEAD_REQUESTS {
+            shared.stop.store(true, std.sync.Ordering.Relaxed)
+            break
+        }
+    }
+    t.ended = std.perf.now_ns()
+    conn.close()
+    t
+}
+
+/// With a fixed rate, waits until batch `k` is due. Returns false when the run ends first.
+priv fn wait_for_turn(p: LoadPlan, k: u64, start: u64, shared: LoadShared) -> bool needs { std.tasks.Tasks } {
+    let limit = p.max_seconds.to_f64()
+    if p.max_seconds > 0 && seconds_since(start) >= limit { return false }
+    if p.rate == 0 { return true }
+    let due = (k * p.batch).to_f64() / p.rate.to_f64()
+    if p.max_seconds > 0 && due >= limit { return false }
+    loop {
+        let left = due - seconds_since(start)
+        if left <= 0.0 { return true }
+        if shared.stop.load(std.sync.Ordering.Relaxed) { return false }
+        // Short naps, so that a stop request is seen soon.
+        std.tasks.sleep(std.time.nanos((std.f64.min(left, 0.1) * 1e9).to_u64())) catch { _ => return false }
+    }
+}
+
+priv fn request_path(p: LoadPlan) -> str {
+    if p.format is .Ndjson { return "/v1/ndjson" }
+    if p.signal is .Logs { "/v1/logs" } else { "/v1/traces" }
+}
+
+priv fn request_headers(p: LoadPlan) -> str {
+    let h = match p.format {
+        .Proto => "Content-Type: application/x-protobuf\r\n"
+        .Json => "Content-Type: application/json\r\n"
+        .Ndjson => "Content-Type: application/x-ndjson\r\n"
+    }
+    match p.encoding {
+        .Plain => ()
+        .Gzip => h.push("Content-Encoding: gzip\r\n")
+        .Zstd => h.push("Content-Encoding: zstd\r\n")
+    }
+    h
+}
+
+/// Sends one batch until it gets a final answer. Returns false when the server did not answer at all.
+///
+/// A request without a reply is not sent again: the server may have stored it, and a second copy
+/// would make the row counts wrong.
+priv fn send_one(
+    p: LoadPlan, shared: LoadShared, mut conn: Conn, headers: str, wire: [u8], rows: u64, mut t: Tally,
+) -> bool needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    for _ in 0..MAX_RETRIES {
+        let sent = std.perf.now_ns()
+        let reply = conn.request("POST", request_path(p), headers, wire) catch {
+            NoReply { why } => {
+                report_error(shared, why)
+                t.failed_batches += 1
+                // When this fails, the next request fails too, and that one is counted.
+                conn.reopen() catch { NoReply { .. } => () }
+                return false
+            }
+        }
+        if reply.status == 200 {
+            t.ack_ns.push(std.perf.now_ns() - sent)
+            let rejected = std.num.min(rejected_rows(p, reply.body), rows)
+            t.rows_rejected += rejected
+            t.rows_acked += rows - rejected
+            return true
+        }
+        if !is_backpressure(reply.status) {
+            report_error(shared, "HTTP ${reply.status}: ${excerpt(reply.body)}")
+            t.failed_batches += 1
+            return true
+        }
+        if reply.status == 429 { t.retries_429 += 1 } else { t.retries_503 += 1 }
+        if shared.stop.load(std.sync.Ordering.Relaxed) {
+            // The server refused the batch and the run is over, so it counts as never sent.
+            t.batches -= 1
+            t.rows_sent -= rows
+            return true
+        }
+        std.tasks.sleep(retry_wait(reply)) catch { std.tasks.Cancelled { .. } => break }
+    }
+    report_error(shared, "gave up on a batch after 429 or 503 replies")
+    t.failed_batches += 1
+    true
+}
+
+/// The start of a reply body, for an error message.
+priv fn excerpt(body: [u8]) -> str { std.text.from_utf8_lossy(body[0..std.num.min(body.len(), 300)]) }
+
+/// Rows a 200 reply reports as rejected.
+priv fn rejected_rows(p: LoadPlan, body: [u8]) -> u64 {
+    match p.format {
+        .Proto => rejected_in_proto(body) catch { proto.Error { .. } => 0 }
+        .Json => {
+            let key = if p.signal is .Logs { "rejectedLogRecords" } else { "rejectedSpans" }
+            rejected_in_json(body, key) catch { std.json.Bad { .. } => 0 }
+        }
+        .Ndjson => rejected_in_json(body, "rejected") catch { std.json.Bad { .. } => 0 }
+    }
+}
+
+/// Field 1 of `partial_success`, which is field 1 of the response, for both signals.
+priv fn rejected_in_proto(body: [u8]) -> u64 fails { proto.Error } {
+    let r = proto.Reader.new(body, proto.Options.standard())?
+    let n: u64 = 0
+    while r.next(body)? is .Some(f) {
+        if f.number() != 1 { continue }
+        let part = r.child(body, f)?
+        while part.next(body)? is .Some(x) {
+            if x.number() == 1 { n = std.num.max(part.int64(body, x)?, 0).to_u64() }
+        }
+    }
+    n
+}
+
+/// The member `key` of the response, or of its `partialSuccess`. OTLP/JSON writes it as a string or a number.
+priv fn rejected_in_json(body: [u8], key: str) -> u64 fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    let n: u64 = 0
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "partialSuccess") && p.peek_kind()? is .Object {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(inner) {
+                if std.json.key_eq(inner, key) { n = read_count(mut p)? } else { p.skip_value()? }
+            }
+        } else if std.json.key_eq(k, key) {
+            n = read_count(mut p)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    n
+}
+
+priv fn read_count(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    let raw = if p.peek_kind()? is .Str { p.read_str_raw()? } else { p.read_raw()? }
+    let at: u64 = 0
+    std.bytes.parse_u64(raw, 10, mut at) catch { _ => 0 }
+}

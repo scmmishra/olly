@@ -1,0 +1,197 @@
+namespace olly.otlp
+
+/// Appends an `ExportLogsServiceRequest` in OTLP/JSON. `seq` is not part of OTLP and is left out.
+pub fn encode_logs_json(records: [olly.core.Record], mut out: std.bytes.Bytes) {
+    encode_json(records, olly.core.Signal.Logs, mut out)
+}
+
+/// Appends an `ExportTraceServiceRequest` in OTLP/JSON.
+pub fn encode_traces_json(records: [olly.core.Record], mut out: std.bytes.Bytes) {
+    encode_json(records, olly.core.Signal.Traces, mut out)
+}
+
+priv fn encode_json(records: [olly.core.Record], sig: olly.core.Signal, mut out: std.bytes.Bytes) {
+    let logs = sig == olly.core.Signal.Logs
+    out.push_str(if logs { "{\"resourceLogs\":[" } else { "{\"resourceSpans\":[" })
+    let at: u64 = 0
+    while at < records.len() {
+        if at > 0 { out.push_byte(',') }
+        let end = resource_end(records, at)
+        out.push_str("{\"resource\":{\"attributes\":[")
+        let some = records[at].service.len() > 0
+        if some { json_kv(mut out, "service.name", olly.core.Value.Str(records[at].service.clone())) }
+        json_part(mut out, records[at].attrs, Part.Resource, some)
+        out.push_str(if logs { "]},\"scopeLogs\":[" } else { "]},\"scopeSpans\":[" })
+        let start = at
+        while at < end {
+            if at > start { out.push_byte(',') }
+            let stop = scope_end(records, at, end)
+            json_scope_out(mut out, records[at])
+            out.push_str(if logs { ",\"logRecords\":[" } else { ",\"spans\":[" })
+            for i in at..stop {
+                if i > at { out.push_byte(',') }
+                if logs { json_log_out(mut out, records[i]) } else { json_span_out(mut out, records[i]) }
+            }
+            out.push_str("]}")
+            at = stop
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+}
+
+/// Opens a scope group and writes its `scope` field.
+priv fn json_scope_out(mut out: std.bytes.Bytes, r: olly.core.Record) {
+    out.push_str("{\"scope\":{")
+    for a in r.attrs {
+        if !is_scope_field(a) { continue }
+        if a.val is .Str(s) {
+            out.push_str(if a.key == "scope.name" { "\"name\":" } else { "\"version\":" })
+            std.json.push_str(mut out, s)
+            out.push_byte(',')
+        }
+    }
+    out.push_str("\"attributes\":[")
+    json_part(mut out, r.attrs, Part.Scope, false)
+    out.push_str("]}")
+}
+
+priv fn json_log_out(mut out: std.bytes.Bytes, r: olly.core.Record) {
+    out.push_str("{\"timeUnixNano\":\"")
+    out.push_u64(r.ts.to_u64())
+    out.push_str("\",\"severityNumber\":")
+    out.push_u64(r.num1.to_u64())
+    out.push_str(",\"severityText\":")
+    std.json.push_str(mut out, r.name)
+    out.push_str(",\"body\":{\"stringValue\":")
+    std.json.push_str(mut out, r.body)
+    out.push_str("},\"attributes\":[")
+    json_part(mut out, r.attrs, Part.Own, false)
+    out.push_str("],\"traceId\":")
+    json_hex(mut out, r.trace_id)
+    out.push_str(",\"spanId\":")
+    json_hex(mut out, r.span_id)
+    out.push_byte('}')
+}
+
+priv fn json_span_out(mut out: std.bytes.Bytes, r: olly.core.Record) {
+    out.push_str("{\"traceId\":")
+    json_hex(mut out, r.trace_id)
+    out.push_str(",\"spanId\":")
+    json_hex(mut out, r.span_id)
+    out.push_str(",\"parentSpanId\":")
+    json_hex(mut out, r.parent_id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, r.name)
+    out.push_str(",\"kind\":")
+    out.push_u64(r.num1.to_u64())
+    out.push_str(",\"startTimeUnixNano\":\"")
+    out.push_u64(r.ts.to_u64())
+    out.push_str("\",\"endTimeUnixNano\":\"")
+    out.push_u64(end_time(r))
+    out.push_str("\",\"attributes\":[")
+    json_part(mut out, r.attrs, Part.Own, false)
+    out.push_str("],\"status\":{\"message\":")
+    std.json.push_str(mut out, r.body)
+    out.push_str(",\"code\":")
+    out.push_u64(r.num2.to_u64())
+    out.push_str("}}")
+}
+
+/// Appends the attributes of one part as KeyValue objects. `some` tells that the list has entries already.
+priv fn json_part(mut out: std.bytes.Bytes, attrs: [olly.core.Attr], part: Part, some: bool) {
+    let comma = some
+    for a in attrs {
+        if part_of(a.key) != part || is_scope_field(a) { continue }
+        if comma { out.push_byte(',') }
+        comma = true
+        json_kv(mut out, bare_key(a.key, part), a.val)
+    }
+}
+
+priv fn json_kv(mut out: std.bytes.Bytes, key: str, v: olly.core.Value) {
+    out.push_str("{\"key\":")
+    std.json.push_str(mut out, key)
+    match v {
+        .Str(s) => {
+            out.push_str(",\"value\":{\"stringValue\":")
+            std.json.push_str(mut out, s)
+        },
+        .Bool(x) => out.push_str(if x { ",\"value\":{\"boolValue\":true" } else { ",\"value\":{\"boolValue\":false" }),
+        .Int(x) => {
+            out.push_str(",\"value\":{\"intValue\":\"")
+            out.push_i64(x)
+            out.push_byte('"')
+        },
+        .Float(x) => {
+            out.push_str(",\"value\":{\"doubleValue\":")
+            push_proto_f64(mut out, x)
+        },
+    }
+    out.push_str("}}")
+}
+
+/// A double in protobuf JSON: NaN and infinities are strings.
+priv fn push_proto_f64(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_nan(x) {
+        out.push_str("\"NaN\"")
+    } else if std.f64.is_infinite(x) {
+        out.push_str(if x > 0.0 { "\"Infinity\"" } else { "\"-Infinity\"" })
+    } else {
+        push_json_f64(mut out, x)
+    }
+}
+
+priv fn json_hex(mut out: std.bytes.Bytes, id: [u8]) {
+    out.push_byte('"')
+    for c in id {
+        out.push_byte(std.enc.hex_digit_lower((c / 16).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((c % 16).to_u64()))
+    }
+    out.push_byte('"')
+}
+
+/// Appends log records as NDJSON, one flat object per line. JSON has no NaN or infinities,
+/// so attributes with those values are written as `null`, which the decoder skips.
+pub fn encode_ndjson(records: [olly.core.Record], mut out: std.bytes.Bytes) {
+    for r in records {
+        // Every recognised slot is written, even when empty. An attribute with the name of a slot
+        // comes after it, so the decoder keeps it as an attribute.
+        out.push_str("{\"ts\":")
+        push_ndjson_ts(mut out, r.ts)
+        out.push_str(",\"severity_text\":")
+        std.json.push_str(mut out, r.name)
+        out.push_str(",\"severity_number\":")
+        out.push_u64(r.num1.to_u64())
+        out.push_str(",\"service\":")
+        std.json.push_str(mut out, r.service)
+        out.push_str(",\"trace_id\":")
+        json_hex(mut out, r.trace_id)
+        out.push_str(",\"span_id\":")
+        json_hex(mut out, r.span_id)
+        out.push_str(",\"body\":")
+        std.json.push_str(mut out, r.body)
+        for a in r.attrs {
+            out.push_byte(',')
+            std.json.push_str(mut out, a.key)
+            out.push_byte(':')
+            match a.val {
+                .Str(s) => std.json.push_str(mut out, s)
+                .Int(x) => out.push_i64(x)
+                .Float(x) => push_json_f64(mut out, x)
+                .Bool(x) => out.push_str(if x { "true" } else { "false" })
+            }
+        }
+        out.push_str("}\n")
+    }
+}
+
+/// Writes a timestamp so that the decoder reads the same nanoseconds. The unit of an integer is
+/// guessed from its size, so times that are too small to be nanoseconds are written as RFC 3339.
+priv fn push_ndjson_ts(mut out: std.bytes.Bytes, ts: i64) {
+    if ts >= 100_000_000_000_000_000 {
+        out.push_i64(ts)
+    } else {
+        std.json.push_str(mut out, std.time.format_rfc3339(std.time.Timestamp { ns: ts }))
+    }
+}

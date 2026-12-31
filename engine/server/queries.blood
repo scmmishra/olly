@@ -1,0 +1,138 @@
+namespace olly.server
+
+// Queries, trace lookup and cancel.
+
+/// Rows of each signal that a trace lookup returns.
+priv const TRACE_LIMIT: u64 = 10_000
+/// Deadline of a query that names none. A client that goes away does not stop its query, so a
+/// query without a deadline could hold its slot for ever.
+priv const DEFAULT_TIMEOUT_MS: u64 = 60_000
+/// Longer deadlines are cut to a day, which keeps deadline arithmetic in nanoseconds far from overflow.
+priv const MAX_TIMEOUT_MS: u64 = 86_400_000
+/// Largest JSON answer. The worker pool gets the same limit plus room for the head.
+pub const MAX_ANSWER: u64 = 268_435_456
+
+/// `POST /query`
+priv fn query(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
+    let q = olly.api.parse_query(req.body_bytes()) catch {
+        olly.api.BadQuery { msg } => return error_response(400, "bad_query", msg)
+    }
+    let kind = if q.aggs.len() == 0 { QueryKind.Rows } else { QueryKind.Groups }
+    let Some(id) = State.query_start(q.id) else { return no_slot() }
+    q.id = id
+    q.timeout_ms = effective_timeout(q.timeout_ms)
+    let started = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let error = run_query(q, mut out)
+    State.query_end(id, kind, std.sys.Clock.now() - started, error.is_none())
+    answer(error, move out)
+}
+
+/// `GET /trace/{trace_id}?start=&end=`
+priv fn trace(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
+    let hex = req.param(0) ?? ""
+    let trace_id = std.enc.hex_decode_vec(hex) ?? []
+    if trace_id.len() != 16 { return error_response(400, "bad_query", "the trace id must be 32 hex digits") }
+    let args = std.bytes.to_str(req.query()) ?? ""
+    let Some(start) = time_arg(args, "start", 0) else { return bad_time("start") }
+    let Some(end) = time_arg(args, "end", std.i64.MAX) else { return bad_time("end") }
+    let Some(id) = State.query_start(0) else { return no_slot() }
+    let started = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let error = run_trace(trace_id, start, end, id, mut out)
+    State.query_end(id, QueryKind.Trace, std.sys.Clock.now() - started, error.is_none())
+    answer(error, move out)
+}
+
+/// `POST /query/{id}/cancel`
+priv fn cancel(req: http.Request) -> http.Response needs { olly.engine.Engine } {
+    let id = std.num.parse_u64(req.param(0) ?? "") ?? 0
+    if id == 0 { return error_response(400, "bad_query", "the query id must be a whole number greater than 0") }
+    olly.engine.Engine.cancel(id)
+    http.Response.empty(202)
+}
+
+priv fn effective_timeout(wanted: u64) -> u64 {
+    if wanted == 0 { DEFAULT_TIMEOUT_MS } else { std.num.min(wanted, MAX_TIMEOUT_MS) }
+}
+
+/// Runs `q` and writes its JSON result to `out`. Answers the error, if there was one.
+priv fn run_query(q: olly.core.Query, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine } {
+    try {
+        if q.aggs.len() == 0 {
+            olly.api.rows_to_json(q.signal, olly.engine.Engine.query_rows(q)?, mut out)
+        } else {
+            olly.api.groups_to_json(olly.engine.Engine.query_groups(q)?, mut out)
+        }
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn run_trace(trace_id: Vec<u8>, start: i64, end: i64, id: u64, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine } {
+    try {
+        out.push_str("{\"spans\":")
+        push_trace_rows(olly.core.Signal.Traces, trace_id, start, end, id, mut out)?
+        out.push_str(",\"logs\":")
+        push_trace_rows(olly.core.Signal.Logs, trace_id, start, end, id, mut out)?
+        out.push_byte('}')
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn push_trace_rows(signal: olly.core.Signal, trace_id: Vec<u8>, start: i64, end: i64, id: u64, mut out: std.bytes.Bytes) needs { olly.engine.Engine } fails { olly.core.QueryError } {
+    let res = olly.engine.Engine.query_rows(olly.core.Query {
+        signal, start, end, id
+        filter: olly.core.Filter.IdEq { field: olly.core.Field.TraceId, id: trace_id.clone() }
+        order_desc: false
+        limit: TRACE_LIMIT
+        timeout_ms: DEFAULT_TIMEOUT_MS
+    })?
+    push_rows_array(signal, move res, mut out)
+}
+
+/// Writes only the JSON array of rows. `rows_to_json` wraps it as `{"rows":[...]}`.
+priv fn push_rows_array(signal: olly.core.Signal, move res: olly.core.RowsResult, mut out: std.bytes.Bytes) {
+    res.next = .None
+    let whole = std.bytes.Bytes.new()
+    olly.api.rows_to_json(signal, res, mut whole)
+    out.push_bytes(whole.view_range(ROWS_PREFIX, whole.len() - 1))
+}
+
+/// Length of `{"rows":`.
+priv const ROWS_PREFIX: u64 = 8
+
+priv fn time_arg(args: str, name: str, missing: i64) -> Option<i64> {
+    let text = std.url.query_param(args, name) catch {
+        NotFound { .. } => return .Some(missing)
+        _ => return .None
+    }
+    (try std.num.parse_i64(text)).ok()
+}
+
+priv fn bad_time(name: str) -> http.Response {
+    let msg = "\"$name\" must be unix nanoseconds"
+    error_response(400, "bad_query", msg)
+}
+
+priv fn no_slot() -> http.Response {
+    error_response(503, "busy", "too many queries are running, retry later").with_header("Retry-After", "1")
+}
+
+priv fn answer(error: Option<olly.core.QueryError>, move out: std.bytes.Bytes) -> http.Response {
+    if error is .Some(e) { return query_error(e) }
+    if out.len() > MAX_ANSWER {
+        return error_response(422, "memory_exceeded", "the result is larger than $MAX_ANSWER bytes: use a smaller limit")
+    }
+    json_response(200, move out)
+}
+
+priv fn query_error(e: olly.core.QueryError) -> http.Response {
+    match e {
+        .BadQuery(msg) => error_response(400, "bad_query", msg)
+        .Timeout => error_response(408, "timeout", "the query passed its deadline")
+        .Cancelled => error_response(499, "cancelled", "the query was cancelled")
+        .MemoryExceeded => error_response(422, "memory_exceeded", "the query passed its memory budget")
+        .Integrity(msg) => error_response(500, "integrity", msg)
+        .Io(msg) => error_response(500, "io", msg)
+    }
+}

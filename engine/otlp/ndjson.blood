@@ -1,0 +1,254 @@
+namespace olly.otlp
+
+/// What the recognised keys of one line gave so far.
+@derive(Copy)
+priv struct Line {
+    ts: Option<i64> = .None
+    /// From `severity_number`. Wins over the number implied by the severity text.
+    number: Option<u8> = .None
+    has_severity: bool = false
+    has_body: bool = false
+    has_service: bool = false
+    has_trace: bool = false
+    has_span: bool = false
+}
+
+/// Decodes logs with one JSON object per line. Empty lines are ignored.
+///
+/// Time: `ts`, `timestamp`, `time`, `@timestamp`. Body: `body`, `message`, `msg`.
+/// Severity: `severity`, `level`, `severity_text`, and `severity_number`.
+/// Also `service`, `service.name`, `trace_id`, `span_id`. Every other key is an attribute.
+/// When two keys name the same slot, the first one fills it and the later one is an attribute.
+/// So is a key whose value has a type its slot cannot hold.
+///
+/// A bad line is counted as rejected, so this never fails `BadPayload`.
+pub fn decode_ndjson(body: [u8], lim: Limits, mut rb: olly.core.RowBuilder) -> Decoded fails { BadPayload } {
+    let fixed = std.bytes.Bytes.new()
+    let d = repaired(body, mut fixed)
+    let b = new_batch(lim)
+    let t = new_texts()
+    let at: u64 = 0
+    while at < d.len() {
+        let start = at
+        let end = std.bytes.next_line(d, mut at)
+        let line = d[start..end]
+        if is_blank(line) { continue }
+        try {
+            ndjson_line(line, lim.now_ns, mut b, mut t, mut rb)?
+        } catch {
+            std.json.Bad { at: pos, expected, .. } => count_reject(mut b, "malformed line at column $pos: expected $expected"),
+            Reject { msg } => count_reject(mut b, msg),
+        }
+    }
+    finish_batch(move b)
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for c in line {
+        if c != ' ' && c != '\t' && c != '\r' { return false }
+    }
+    true
+}
+
+priv fn ndjson_line(
+    line: [u8], now_ns: i64, mut b: Batch, mut t: Texts, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    start_resource(mut b)
+    reset_attrs(mut b.rec)
+    clear_texts(mut t)
+    b.key.clear()
+    let l = Line {}
+    let p = std.json.Pull.new(line)
+    ndjson_object(mut p, 1, mut l, mut b, mut t, mut rb)?
+    if !p.at_end() { fail Reject { msg: "text after the JSON object" } }
+    let h = Head { ts: l.ts ?? now_ns, num1: l.number ?? severity_of_text(t.name) }
+    commit(mut b, mut rb, h, t.trace, t.span, t.parent, t.name, t.body)?
+}
+
+/// Reads the members of an object. `b.key` holds the path of the object, and is the same afterwards.
+priv fn ndjson_object(
+    mut p: std.json.Pull, depth: u64, mut l: Line, mut b: Batch, mut t: Texts, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    if depth > MAX_NESTING { fail too_deep() }
+    let base = b.key.len()
+    p.enter_object()?
+    while p.next_field_key_bytes(mut b.text)? is .Some(k) {
+        if depth > 1 { b.key.push_byte('.') }
+        b.key.push_bytes(k)
+        if b.key.len() > MAX_KEY_LEN { fail Reject { msg: "attribute key is longer than 4096 bytes" } }
+        let kind = p.peek_kind()?
+        if kind is .Null {
+            p.read_null()?
+        } else if !ndjson_slot(mut p, kind, mut l, mut b, mut t)? {
+            if kind is .Object {
+                ndjson_object(mut p, depth + 1, mut l, mut b, mut t, mut rb)?
+            } else {
+                ndjson_attr(mut p, kind, mut b, mut rb)?
+            }
+        }
+        b.key.truncate(base)
+    }
+}
+
+/// The row fields that recognised keys fill.
+@derive(Copy, Eq)
+priv enum Slot {
+    Time
+    Body
+    Severity
+    Number
+    Service
+    Trace
+    Span
+    None
+}
+
+priv fn slot_of(key: [u8]) -> Slot {
+    if key.eq("ts") || key.eq("timestamp") || key.eq("time") || key.eq("@timestamp") { return Slot.Time }
+    if key.eq("body") || key.eq("message") || key.eq("msg") { return Slot.Body }
+    if key.eq("severity") || key.eq("level") || key.eq("severity_text") { return Slot.Severity }
+    if key.eq("severity_number") { return Slot.Number }
+    if key.eq("service") || key.eq("service.name") { return Slot.Service }
+    if key.eq("trace_id") { return Slot.Trace }
+    if key.eq("span_id") { return Slot.Span }
+    Slot.None
+}
+
+/// Reads the value into a row field when `b.key` names a free one. Answers false, and reads nothing,
+/// when the value is an attribute.
+priv fn ndjson_slot(
+    mut p: std.json.Pull, kind: std.json.Kind, mut l: Line, mut b: Batch, mut t: Texts,
+) -> bool fails { std.json.Bad, Reject } {
+    let is_str = kind is .Str
+    match slot_of(b.key) {
+        .Time => {
+            if l.ts.is_some() || !(is_str || kind is .Number) { return false }
+            l.ts = .Some(ndjson_time(mut p, is_str)?)
+        },
+        .Body => {
+            if l.has_body { return false }
+            l.has_body = true
+            if is_str {
+                t.body.push_bytes(p.read_str_bytes(mut b.text)?)
+            } else {
+                t.body.push_bytes(p.read_raw()?)
+            }
+        },
+        .Severity => {
+            if l.has_severity || !is_str { return false }
+            l.has_severity = true
+            t.name.push_bytes(p.read_str_bytes(mut b.text)?)
+        },
+        .Number => {
+            if l.number.is_some() || !(kind is .Number) { return false }
+            let q = p
+            let raw = q.read_raw()?
+            let .Some(n) = small_int(raw) else { return false }
+            p.skip_value()?
+            l.number = .Some(n)
+        },
+        .Service => {
+            if l.has_service || !is_str { return false }
+            l.has_service = true
+            b.service.push_bytes(p.read_str_bytes(mut b.text)?)
+        },
+        .Trace => {
+            if l.has_trace || !is_str { return false }
+            l.has_trace = true
+            set_hex_id(mut t.trace, p.read_str_raw()?)
+        },
+        .Span => {
+            if l.has_span || !is_str { return false }
+            l.has_span = true
+            set_hex_id(mut t.span, p.read_str_raw()?)
+        },
+        .None => return false,
+    }
+    true
+}
+
+/// The integer in `raw` when it is in 0..=255.
+priv fn small_int(raw: [u8]) -> Option<u8> {
+    let n = std.num.parse_i64_bytes(raw) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    if n < 0 || n > 255 { return .None }
+    .Some(n.to_u8())
+}
+
+priv fn ndjson_attr(
+    mut p: std.json.Pull, kind: std.json.Kind, mut b: Batch, mut rb: olly.core.RowBuilder,
+) fails { std.json.Bad, Reject } {
+    let id = intern(mut rb, b.key)?
+    match kind {
+        .Str => put_str(mut b.rec, id, p.read_str_bytes(mut b.text)?),
+        .Bool => put_bool(mut b.rec, id, p.read_bool()?),
+        .Number => put_number(mut b.rec, id, p.read_raw()?)?,
+        _ => put_str(mut b.rec, id, p.read_raw()?),
+    }
+}
+
+/// A number without `.`, `e` or `E` that fits i64 is an Int. Any other number is a Float.
+priv fn put_number(mut out: AttrBuf, id: u16, raw: [u8]) fails { Reject } {
+    if is_integer(raw) {
+        if parse_int(raw) is .Some(n) {
+            put_int(mut out, id, n)
+            return
+        }
+    }
+    put_f64(mut out, id, finite(raw)?)
+}
+
+priv fn is_integer(raw: [u8]) -> bool {
+    for c in raw {
+        if c == '.' || c == 'e' || c == 'E' { return false }
+    }
+    true
+}
+
+priv fn parse_int(raw: [u8]) -> Option<i64> {
+    let n = std.num.parse_i64_bytes(raw) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    .Some(n)
+}
+
+priv fn finite(raw: [u8]) -> f64 fails { Reject } {
+    let x = std.num.parse_f64_bytes(raw) catch { std.Malformed { .. } => std.f64.INFINITY }
+    if !std.f64.is_finite(x) { fail Reject { msg: "number is out of range" } }
+    x
+}
+
+priv fn ndjson_time(mut p: std.json.Pull, is_str: bool) -> i64 fails { std.json.Bad, Reject } {
+    if is_str {
+        let s = p.read_str()?
+        let ts = std.time.parse_rfc3339(s) catch { _ => fail Reject { msg: "timestamp is not RFC 3339" } }
+        return ts.ns
+    }
+    let raw = p.read_raw()?
+    if is_integer(raw) {
+        let .Some(n) = parse_int(raw) else { fail Reject { msg: "timestamp is outside the accepted window" } }
+        return std.i64.saturating_mul(n, time_unit(n))
+    }
+    // Fractional seconds, as many loggers write them. Float to integer conversion saturates.
+    let x = finite(raw)?
+    (x * time_unit(x.to_i64()).to_f64()).to_i64()
+}
+
+/// Nanoseconds per unit, guessed from the size of the number.
+priv fn time_unit(x: i64) -> i64 {
+    if x >= 100_000_000_000_000_000 { return 1 }
+    if x >= 100_000_000_000_000 { return 1000 }
+    if x >= 100_000_000_000 { return 1_000_000 }
+    1_000_000_000
+}
+
+priv fn severity_of_text(s: [u8]) -> u8 {
+    if same_word(s, "trace") { return 1 }
+    if same_word(s, "debug") { return 5 }
+    if same_word(s, "info") { return 9 }
+    if same_word(s, "warn") || same_word(s, "warning") { return 13 }
+    if same_word(s, "error") { return 17 }
+    if same_word(s, "fatal") || same_word(s, "critical") { return 21 }
+    0
+}
+
+priv fn same_word(s: [u8], word: str) -> bool {
+    s.len() == word.len() && std.bytes.eq_ignore_ascii_case(s, 0, s.len(), word)
+}

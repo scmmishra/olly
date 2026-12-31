@@ -1,0 +1,112 @@
+namespace olly.server
+
+// Command line flags, and the two configurations they map onto.
+
+priv const SECOND_NS: i64 = 1_000_000_000
+
+@derive(cli.Command)
+pub struct Flags {
+    @cli.Command(help: "Directory that holds all persistent state")
+    data_dir: str,
+    @cli.Command(help: "IPv4 address and port to listen on", default: "127.0.0.1:4318")
+    listen: str,
+    @cli.Command(help: "Ceiling for row data held in memory", default: "1073741824")
+    max_memory_bytes: u64,
+    @cli.Command(help: "Ceiling for bytes on disk, 0 for none", default: "0")
+    max_disk_bytes: u64,
+    @cli.Command(help: "At the disk ceiling: evict the oldest data, or reject writes", default: "evict")
+    disk_full: str,
+    @cli.Command(help: "Delete rows older than this many seconds, 0 keeps them forever", default: "0")
+    retention: u64,
+    @cli.Command(help: "Accept timestamps at most this many seconds away from now", default: "86400")
+    lookback: u64,
+    @cli.Command(help: "WAL sync mode: stable survives power loss, ordered is faster", default: "stable")
+    sync: str,
+    @cli.Command(help: "Seconds that in-flight requests get to finish on shutdown", default: "10")
+    shutdown_timeout: u64,
+    @cli.Command(help: "Worker threads for ingest and queries, 0 for two per CPU", default: "0")
+    workers: u64,
+    @cli.Command(help: "Queries that may run at once, 0 for half the workers", default: "0")
+    max_queries: u64,
+}
+
+/// A flag value that cannot be used. `msg` is written for the person who typed it.
+pub struct BadFlag {
+    pub msg: str
+}
+
+/// What the HTTP server itself needs to know.
+@derive(Copy)
+pub struct Settings {
+    /// IPv4 address in host byte order.
+    pub addr: u32 = http.LOOPBACK
+    /// 0 asks the system for a free port.
+    pub port: u16 = 0
+    pub max_memory_bytes: u64 = 1_073_741_824
+    pub lookback_ns: i64 = 86_400_000_000_000
+    pub shutdown_ms: u64 = 10_000
+    /// 0 means two per CPU.
+    pub workers: u64 = 0
+    /// 0 means half the workers.
+    pub max_queries: u64 = 0
+}
+
+pub fn Flags.settings(f: Flags) -> Settings fails { BadFlag } {
+    let (addr, port) = parse_listen(f.listen)?
+    Settings {
+        addr
+        port
+        max_memory_bytes: f.max_memory_bytes
+        lookback_ns: seconds_to_ns(f.lookback, "--lookback")?
+        shutdown_ms: (seconds_to_ns(f.shutdown_timeout, "--shutdown-timeout")? / 1_000_000).to_u64()
+        workers: f.workers
+        max_queries: f.max_queries
+    }
+}
+
+pub fn Flags.engine_config(f: Flags) -> olly.engine.Config fails { BadFlag } {
+    if f.data_dir.len() == 0 { fail BadFlag { msg: "--data-dir must not be empty" } }
+    if f.max_memory_bytes == 0 { fail BadFlag { msg: "--max-memory-bytes must be greater than 0" } }
+    let base = olly.engine.Config { data_dir: f.data_dir.clone() }
+    // The active memtable must freeze well before the ceiling, or ingest would stay `Busy` for ever.
+    let share = std.num.max(f.max_memory_bytes / 4, 1)
+    olly.engine.Config {
+        max_memory_bytes: f.max_memory_bytes
+        memtable_bytes: std.num.min(base.memtable_bytes, share)
+        query_memory_bytes: std.num.min(base.query_memory_bytes, share)
+        max_disk_bytes: f.max_disk_bytes
+        evict_oldest: one_of(f.disk_full, "evict", "reject", "--disk-full")?
+        ttl_ns: seconds_to_ns(f.retention, "--retention")?
+        stable_sync: one_of(f.sync, "stable", "ordered", "--sync")?
+        ..base
+    }
+}
+
+/// True for `yes`, false for `no`, a failure for anything else.
+priv fn one_of(text: str, yes: str, no: str, flag: str) -> bool fails { BadFlag } {
+    if text == yes { return true }
+    if text == no { return false }
+    fail BadFlag { msg: "$flag must be \"$yes\" or \"$no\", not \"$text\"" }
+}
+
+priv fn seconds_to_ns(secs: u64, flag: str) -> i64 fails { BadFlag } {
+    if secs > (std.i64.MAX / SECOND_NS).to_u64() { fail BadFlag { msg: "$flag is too large" } }
+    secs.to_i64() * SECOND_NS
+}
+
+/// `ADDR:PORT` with a dotted IPv4 address or `localhost`.
+priv fn parse_listen(text: str) -> (u32, u16) fails { BadFlag } {
+    let parts = text.split(":")
+    if parts.len() != 2 { fail BadFlag { msg: "--listen must look like 127.0.0.1:4318, not \"$text\"" } }
+    let port = std.num.parse_u64(parts[1]) ?? 65_536
+    if port > 65_535 { fail BadFlag { msg: "--listen has a bad port: \"$text\"" } }
+    if parts[0] == "localhost" { return (http.LOOPBACK, port.to_u16()) }
+    let octets = parts[0].split(".")
+    let addr: u32 = 0
+    for o in octets {
+        let v = std.num.parse_u64(o) ?? 256
+        if v > 255 || octets.len() != 4 { fail BadFlag { msg: "--listen has a bad IPv4 address: \"$text\"" } }
+        addr = (addr << 8) | v.to_u32()
+    }
+    (addr, port.to_u16())
+}

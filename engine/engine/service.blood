@@ -1,0 +1,125 @@
+namespace olly.engine
+
+// The embeddable API of Olly Engine. The HTTP server is a thin layer over this service.
+// `Engine.Live` (engine/live.blood) is the real implementation.
+
+pub struct Config {
+    /// Root of all persistent state: `<data_dir>/wal` and `<data_dir>/seg`.
+    pub data_dir: str
+    /// Ceiling for row data held in memory (active and frozen memtables). Above it, ingest answers `Busy`.
+    pub max_memory_bytes: u64 = 1_073_741_824
+    /// The active memtable is frozen and queued for flush at this many bytes ...
+    pub memtable_bytes: u64 = 268_435_456
+    /// ... or at this many rows.
+    pub memtable_rows: u64 = 1_000_000
+    /// Ceiling for bytes on disk (WAL plus segments). 0 means no ceiling.
+    pub max_disk_bytes: u64 = 0
+    /// At the disk ceiling: true deletes the oldest segments, false rejects writes with `DiskFull`.
+    pub evict_oldest: bool = true
+    /// Rows older than `now - ttl_ns` are invisible and their segments are deleted. 0 keeps data forever.
+    pub ttl_ns: i64 = 0
+    /// True syncs the WAL with `SyncMode.Stable` (power-loss safe). False uses `SyncMode.Ordered`.
+    pub stable_sync: bool = true
+    /// Default memory budget of one query.
+    pub query_memory_bytes: u64 = 268_435_456
+    /// Rows a live-tail subscriber may have waiting before newer rows are dropped.
+    pub tail_queue: u64 = 4096
+}
+
+pub struct IngestAck {
+    pub rows: u64
+    /// Sequence number of the first row. Row `i` of the batch got `first_seq + i`.
+    pub first_seq: u64
+}
+
+/// Why a batch was not stored. Nothing of the batch is stored in any of these cases.
+pub enum IngestError {
+    /// Memory ceiling or flush backlog. The client should retry later (HTTP 429).
+    Busy(str)
+    /// Disk ceiling reached or the filesystem is full (HTTP 507).
+    DiskFull(str)
+    /// Any other storage failure (HTTP 503).
+    Io(str)
+    /// The engine is shutting down (HTTP 503).
+    Closed
+}
+
+pub struct TailBatch {
+    /// New rows that match the subscription, oldest first.
+    pub rows: Vec<olly.core.Record> = []
+    /// Rows dropped since the last call because the queue was full.
+    pub dropped: u64 = 0
+    /// True when the subscription id is unknown or closed.
+    pub closed: bool = false
+}
+
+pub struct TickReport {
+    pub flushed_generations: u64 = 0
+    pub written_segments: u64 = 0
+    pub deleted_segments: u64 = 0
+}
+
+/// Counters are totals since start. Gauges are current values.
+pub struct Stats {
+    pub ingest_batches: u64 = 0
+    pub ingest_rows_logs: u64 = 0
+    pub ingest_rows_traces: u64 = 0
+    pub ingest_bytes: u64 = 0
+    pub rejected_busy: u64 = 0
+    pub rejected_disk_full: u64 = 0
+    pub ingest_io_errors: u64 = 0
+    pub wal_syncs: u64 = 0
+    pub flushes: u64 = 0
+    pub flush_errors: u64 = 0
+    pub integrity_errors: u64 = 0
+    pub deleted_segments: u64 = 0
+    pub queries: u64 = 0
+    pub query_errors: u64 = 0
+    pub tail_dropped: u64 = 0
+    // gauges
+    pub memtable_rows: u64 = 0
+    pub memtable_bytes: u64 = 0
+    pub frozen_generations: u64 = 0
+    pub segments: u64 = 0
+    pub segment_rows: u64 = 0
+    pub wal_bytes: u64 = 0
+    pub segment_bytes: u64 = 0
+    pub active_queries: u64 = 0
+    pub tail_subscribers: u64 = 0
+    /// Oldest and newest `ts` held, over all signals. Both 0 when empty.
+    pub min_ts: i64 = 0
+    pub max_ts: i64 = 0
+    /// True when writes are being rejected because the disk ceiling was hit or the last write failed.
+    pub read_only: bool = false
+}
+
+pub shareable service Engine {
+    /// Stores a batch. Returns only after the batch is durable (WAL synced) and visible to queries.
+    fn ingest(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> IngestAck fails { IngestError }
+
+    /// Runs a row query (`q.aggs` empty). See docs/SEMANTICS.md.
+    fn query_rows(q: olly.core.Query) -> olly.core.RowsResult fails { olly.core.QueryError }
+
+    /// Runs an aggregation query (`q.aggs` non-empty).
+    fn query_groups(q: olly.core.Query) -> olly.core.GroupsResult fails { olly.core.QueryError }
+
+    /// Asks the running query with this `Query.id` to stop. It then fails with `Cancelled`.
+    fn cancel(query_id: u64)
+
+    /// Opens a live-tail subscription for rows that pass `q.filter` on `q.signal`. Returns its id.
+    fn tail_open(q: olly.core.Query) -> u64 fails { olly.core.QueryError }
+
+    /// Takes up to `max` waiting rows of a subscription. Never blocks.
+    fn tail_take(id: u64, max: u64) -> TailBatch
+
+    fn tail_close(id: u64)
+
+    /// One round of background work: flush frozen memtables, apply TTL and the disk ceiling.
+    /// A background loop calls it a few times per second. Safe to call from tests.
+    fn tick() -> TickReport fails { std.sys.IoError }
+
+    /// Freezes the active memtable and flushes everything to segments. For tests, tools and shutdown.
+    fn flush() fails { std.sys.IoError }
+
+    fn stats() -> Stats
+}

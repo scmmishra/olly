@@ -1,0 +1,265 @@
+namespace olly.bench
+
+priv fn corpus(rows: u64) -> Corpus {
+    let c = GenConfig { rows, start_ts: 1_767_139_200_000_000_000, span_ns: 3 * 86_400 * SECOND_NS, span_rows: rows }
+    Corpus { logs: Gen.new(1, c), spans: Gen.new(1, c), timeout_ms: 60_000, extra_ns: 0 }
+}
+
+test "every query the driver makes parses" {
+    for rows in [10u64, 5000, 100_000_000] {
+        let c = corpus(rows)
+        for k in 0..QUERIES.len() {
+            for run in 0..25u64 {
+                let (want, req) = c.query(QUERIES[k].kind, run)
+                if QUERIES[k].kind is .TraceEndpoint {
+                    assert req.method == "GET" && req.path.starts_with("/trace/") && req.body.is_empty()
+                    continue
+                }
+                let q = olly.api.parse_query(req.body)?
+                assert q.signal == want.signal && q.start == want.start && q.end == want.end
+                assert q.start < q.end && q.limit == want.limit && q.order_desc == want.order_desc
+                assert q.aggs.len() == want.aggs.len() && q.group_by.len() == want.group_by.len()
+                // Written again, it is the same text, so nothing was lost.
+                let again = std.bytes.Bytes.new()
+                olly.api.query_to_json(q, mut again)
+                assert again.view_of().eq(req.body.view_of())
+            }
+        }
+    }
+}
+
+test "runs of one query differ" {
+    let c = corpus(1_000_000)
+    for q in QUERIES {
+        let seen: Set<str> = Set.new()
+        for run in 0..20u64 {
+            let (_, req) = c.query(q.kind, run)
+            seen.insert("${req.path}${std.text.from_utf8_lossy(req.body)}")
+        }
+        assert seen.len() >= 19
+    }
+}
+
+test "extra time moves the end of whole-range queries only" {
+    let c = corpus(1_000_000)
+    let wide = Corpus { extra_ns: 5 * SECOND_NS, ..corpus(1_000_000) }
+    let (a, _) = c.query(QueryKind.ServiceNewest, 3)
+    let (b, _) = wide.query(QueryKind.ServiceNewest, 3)
+    assert b.start == a.start && b.end == a.end + 5 * SECOND_NS
+    let (x, _) = c.query(QueryKind.ServiceWindow, 3)
+    let (y, _) = wide.query(QueryKind.ServiceWindow, 3)
+    assert y.start == x.start && y.end == x.end && x.end - x.start == 30 * MINUTE_NS
+}
+
+/// How many of the first `n` rows of a stream match a query.
+priv fn matches(g: Gen, q: olly.core.Query, n: u64) -> u64 {
+    let rb = olly.core.RowBuilder.new()
+    for i in 0..n { rb.push_record(g.record(q.signal, i)) }
+    let rows = rb.finish()
+    let ev = olly.core.RowEval.new(q.keys.clone(), rows)
+    let hits: u64 = 0
+    for i in 0..n {
+        if rows.ts(i) >= q.start && rows.ts(i) < q.end && olly.core.row_matches(ev, q.filter, rows, i, { _, _ => false }) { hits += 1 }
+    }
+    hits
+}
+
+test "the queries find what the generator made" {
+    let n: u64 = 4096
+    let c = corpus(n)
+    for run in 0..6u64 {
+        let (spans, req) = c.query(QueryKind.TraceSpans, run)
+        assert req.spans == .Some(matches(c.spans, spans, n))
+        let (by_id, _) = c.query(QueryKind.RequestId, run)
+        assert matches(c.logs, by_id, n) == 1
+        let (inside, _) = c.query(QueryKind.SubstringInToken, run)
+        assert matches(c.logs, inside, n) > 0
+        let (common, _) = c.query(QueryKind.CountSubstring, run)
+        assert matches(c.logs, common, n) > n / 20
+    }
+    assert RARE_PHRASE.contains(PHRASE_PARTS[0]) && RARE_PHRASE.contains(PHRASE_PARTS[1])
+    assert RARE_PHRASE.contains(PHRASE_PARTS[2]) && RARE_PHRASE.contains(PHRASE_PARTS[3])
+    assert olly.core.has_token("x core=$RARE_TOKEN", RARE_TOKEN)
+}
+
+// ---- small parts ----
+
+test "result counts" {
+    let c = count_results("{\"rows\":[{\"a\":[1,2]},{}],\"next_cursor\":\"1:2\"}")?
+    assert c.rows == 2 && c.spans == 0 && c.groups == 0
+    let t = count_results("{\"spans\":[{},{},{}],\"logs\":[{}]}")?
+    assert t.rows == 1 && t.spans == 3
+    assert count_results("{\"groups\":[]}")?.groups == 0
+    assert (try count_results("{\"rows\":[")).is_err()
+}
+
+test "partial success replies" {
+    assert rejected_in_proto("")? == 0
+    let w = proto.Writer.new()
+    let m = w.begin_message(1)
+    w.int64(1, 17)
+    w.string(2, "too old")
+    w.end_message(1, m)
+    assert rejected_in_proto(w.finish())? == 17
+    assert rejected_in_json("{}", "rejectedSpans")? == 0
+    assert rejected_in_json("{\"partialSuccess\":{\"rejectedSpans\":\"12\",\"errorMessage\":\"x\"}}", "rejectedSpans")? == 12
+    assert rejected_in_json("{\"partialSuccess\":{\"rejectedLogRecords\":3}}", "rejectedLogRecords")? == 3
+    assert rejected_in_json("{\"accepted\":5,\"rejected\":2}", "rejected")? == 2
+}
+
+test "quantiles use the nearest rank" {
+    let xs: Vec<u64> = [10, 20, 30, 40]
+    assert quantile_ns(xs, 0.5) == 20 && quantile_ns(xs, 0.95) == 40 && quantile_ns(xs, 1.0) == 40
+    let none: Vec<u64> = []
+    assert quantile_ns(none, 0.5) == 0
+}
+
+test "cpu time text" {
+    assert parse_cpu_time("0:01.50") == .Some(1.5)
+    assert parse_cpu_time("1:02:03") == .Some(3723.0)
+    assert parse_cpu_time("2-00:00:01") == .Some(172_801.0)
+    assert parse_cpu_time("") == .None
+}
+
+test "server addresses" {
+    assert Target.parse("http://127.0.0.1:4318")?.addr == Target.parse("http://localhost:4318/")?.addr
+    for bad in ["127.0.0.1:80", "https://127.0.0.1:80", "http://", "http:///", "http://example.com:80", "http://127.0.0.1", "http://127.0.0.1:99999"] {
+        assert (try Target.parse(bad)).is_err()
+    }
+}
+
+// ---- the HTTP client against a scripted server ----
+
+/// Accepts connections one after the other and answers request `k` with `replies[k]`. A reply that
+/// starts with `!` is sent without the mark, and the connection is closed after it.
+priv fn scripted_server(listener: std.os.Fd, replies: [str]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let k: u64 = 0
+    while k < replies.len() {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        while k < replies.len() {
+            if !read_request(fd)? { break }
+            let reply: str = replies[k].clone()
+            k += 1
+            if reply.starts_with("!") {
+                std.sys.Net.send(fd, reply[1..reply.len()])?
+                break
+            }
+            std.sys.Net.send(fd, reply)?
+        }
+    }
+}
+
+/// Reads one request with a Content-Length. Returns false when the client closed the connection.
+priv fn read_request(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let end = std.bytes.find(rx, 0, rx.len(), "\r\n\r\n")
+        if end < rx.len() {
+            let head = std.text.from_utf8_lossy(rx.view_range(0, end))
+            let len = std.num.parse_u64(header_value(head, "content-length")) ?? 0
+            if rx.len() >= end + 4 + len { return true }
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return false }
+    }
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn target_of(listener: std.os.Fd) -> Target needs { std.sys.Net } fails { std.sys.IoError } {
+    Target { addr: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?) }
+}
+
+priv fn check_framings(t: Target) needs { std.sys.Net } fails { NoReply } {
+    let c = Conn.open(t)?
+    defer c.close()
+    let big: Vec<u8> = Vec.filled(3_000_000, 'x')
+    let a = c.request("POST", "/v1/logs", "Content-Type: x\r\n", big)?
+    assert a.status == 200 && a.body.view_of().eq("hello") && !a.last
+    assert c.request("GET", "/x", "", "")?.body.view_of().eq("abcde")
+    let busy = c.request("GET", "/x", "", "")?
+    assert busy.status == 429 && busy.retry_after == .Some(7)
+    assert c.request("GET", "/x", "", "")?.last
+    let down = c.request("GET", "/x", "", "")?
+    assert down.status == 503 && down.body.view_of().eq("until the end")
+    assert c.request("GET", "/x", "", "")?.status == 204
+}
+
+priv fn check_lost(t: Target, times: u64) needs { std.sys.Net } fails { NoReply } {
+    let c = Conn.open(t)?
+    defer c.close()
+    for _ in 0..times {
+        assert (try c.request("GET", "/", "", "")).is_err()
+        c.reopen()?
+    }
+}
+
+test "the client reads every framing and keeps the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies: Vec<str> = [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nretry-AFTER: 7\r\nContent-Length: 0\r\n\r\n",
+            "!HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+            "!HTTP/1.1 503 Service Unavailable\r\n\r\nuntil the end",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+        ]
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let t = target_of(listener)?
+        scope {
+            let server = fork { try scripted_server(listener, replies) }
+            assert (try check_framings(t)).is_ok()
+            assert server.join_ok().is_ok()
+        }
+    }
+}
+
+test "a lost connection is a failure, not a hang or a trap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies: Vec<str> = ["!HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort", "!", "!not http at all\r\n\r\n"]
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let t = target_of(listener)?
+        scope {
+            let server = fork { try scripted_server(listener, replies) }
+            assert (try check_lost(t, replies.len())).is_ok()
+            let _ = server.join_ok()
+        }
+    }
+}
+
+priv fn plan(t: Target) -> LoadPlan {
+    LoadPlan {
+        target: t, signal: olly.core.Signal.Logs, format: Format.Proto, encoding: Encoding.Gzip, first_row: 0, rows: 250, batch: 100, conns: 1, rate: 0,
+        max_seconds: 0,
+    }
+}
+
+test "load retries a refused batch and counts rejected rows and errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The second reply is a partial success with 3 rejected rows.
+        let replies: Vec<str> = [
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\n\u{2}\u{8}\u{3}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\n\r\nbad",
+        ]
+        let shared = LoadShared { next_batch: std.sync.Atomic.new(0), stop: std.sync.Atomic.new(false), error_printed: std.sync.Atomic.new(true) }
+        let g = corpus(250).logs
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let p = plan(target_of(listener)?)
+        let t = scope {
+            let server = fork { try scripted_server(listener, replies) }
+            let t = send_batches(g, p, shared, std.perf.now_ns())
+            assert server.join_ok().is_ok()
+            t
+        }
+        assert t.rows_sent == 250 && t.rows_rejected == 3 && t.rows_acked == 197
+        assert t.batches == 3 && t.failed_batches == 1 && t.retries_429 == 1 && t.ack_ns.len() == 2
+        assert t.wire_bytes < t.body_bytes
+    }
+}

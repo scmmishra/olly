@@ -1,0 +1,142 @@
+namespace olly.server
+
+// An in-memory engine for the server tests. `Probe` holds its state, so a test can plant errors
+// and look at what the handlers called.
+
+pub struct ProbeState {
+    pub batches: Vec<(olly.core.Signal, olly.core.RowBuf)> = []
+    pub next_seq: u64 = 1
+    pub ingest_error: Option<olly.engine.IngestError> = .None
+    pub query_error: Option<olly.core.QueryError> = .None
+    pub queries: Vec<olly.core.Query> = []
+    pub cancelled: Vec<u64> = []
+    pub tail: Option<olly.core.Query> = .None
+    pub waiting: Vec<olly.core.Record> = []
+    pub dropped: u64 = 0
+    pub closed_tails: Vec<u64> = []
+    pub ticks: u64 = 0
+    pub stats: olly.engine.Stats = olly.engine.Stats {}
+}
+
+pub shareable service Probe {
+    fn get() -> ProbeState
+    fn fail_ingest(e: olly.engine.IngestError)
+    fn fail_queries(e: olly.core.QueryError)
+    fn set_stats(s: olly.engine.Stats)
+    fn drop_tail_rows(n: u64)
+
+    fn ingest(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck fails { olly.engine.IngestError }
+    fn start_query(q: olly.core.Query) fails { olly.core.QueryError }
+    fn cancel(id: u64)
+    fn open_tail(q: olly.core.Query)
+    fn take_tail(max: u64) -> olly.engine.TailBatch
+    fn close_tail(id: u64)
+    fn tick()
+}
+
+pub layer Probe.Memory: Probe {
+    let st: std.sync.Mutex<ProbeState> = new_probe()
+
+    fn get() -> ProbeState { st.with { s => s.clone() } }
+    fn fail_ingest(e: olly.engine.IngestError) { st.with { mut s => s.ingest_error = .Some(e.clone()) } }
+    fn fail_queries(e: olly.core.QueryError) { st.with { mut s => s.query_error = .Some(e.clone()) } }
+    fn set_stats(v: olly.engine.Stats) { st.with { mut s => s.stats = v.clone() } }
+    fn drop_tail_rows(n: u64) { st.with { mut s => s.dropped += n } }
+
+    fn ingest(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck fails { olly.engine.IngestError } {
+        let batch = move rows
+        st.with { mut s =>
+            if s.ingest_error is .Some(e) { fail e.clone() }
+            batch.base_seq = s.next_seq
+            let ack = olly.engine.IngestAck { rows: batch.len(), first_seq: s.next_seq }
+            s.next_seq += batch.len()
+            if s.tail is .Some(q) && q.signal == signal {
+                let found = matching(q, batch)
+                for i in found { s.waiting.push(batch.record(i)) }
+            }
+            s.batches.push((signal, batch.clone()))
+            ack
+        }
+    }
+    fn start_query(q: olly.core.Query) fails { olly.core.QueryError } {
+        st.with { mut s =>
+            s.queries.push(q.clone())
+            if s.query_error is .Some(e) { fail e.clone() }
+        }
+    }
+    fn cancel(id: u64) { st.with { mut s => s.cancelled.push(id) } }
+    fn open_tail(q: olly.core.Query) { st.with { mut s => s.tail = .Some(q.clone()) } }
+    fn take_tail(max: u64) -> olly.engine.TailBatch {
+        st.with { mut s =>
+            let rows: Vec<olly.core.Record> = []
+            let rest: Vec<olly.core.Record> = []
+            for r in s.waiting {
+                if rows.len() < max { rows.push(r.clone()) } else { rest.push(r.clone()) }
+            }
+            s.waiting = move rest
+            let dropped = s.dropped
+            s.dropped = 0
+            olly.engine.TailBatch { rows, dropped, closed: s.tail.is_none() }
+        }
+    }
+    fn close_tail(id: u64) {
+        st.with { mut s =>
+            s.closed_tails.push(id)
+            s.tail = .None
+        }
+    }
+    fn tick() { st.with { mut s => s.ticks += 1 } }
+}
+
+priv fn new_probe() -> std.sync.Mutex<ProbeState> { std.sync.Mutex.new(ProbeState {}) }
+
+/// The only subscription id the fake hands out.
+pub const FAKE_SUB: u64 = 77
+
+pub layer Fake: olly.engine.Engine needs { Probe } {
+    fn ingest(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck fails { olly.engine.IngestError } {
+        Probe.ingest(signal, move rows)?
+    }
+    fn query_rows(q: olly.core.Query) -> olly.core.RowsResult fails { olly.core.QueryError } {
+        Probe.start_query(q)?
+        let res = olly.core.RowsResult {}
+        for (signal, b) in Probe.get().batches {
+            if signal != q.signal { continue }
+            for i in matching(q, b) {
+                if res.rows.len() < q.limit { res.rows.push(b.record(i)) }
+            }
+        }
+        if res.rows.len() == q.limit { res.next = .Some(olly.core.Cursor { ts: 5, seq: 6 }) }
+        res
+    }
+    fn query_groups(q: olly.core.Query) -> olly.core.GroupsResult fails { olly.core.QueryError } {
+        Probe.start_query(q)?
+        olly.core.GroupsResult { groups: [olly.core.Group { key: [], vals: [.Some(3.0)] }] }
+    }
+    fn cancel(query_id: u64) { Probe.cancel(query_id) }
+    fn tail_open(q: olly.core.Query) -> u64 fails { olly.core.QueryError } {
+        Probe.start_query(q)?
+        Probe.open_tail(q)
+        FAKE_SUB
+    }
+    fn tail_take(_id: u64, max: u64) -> olly.engine.TailBatch { Probe.take_tail(max) }
+    fn tail_close(id: u64) { Probe.close_tail(id) }
+    fn tick() -> olly.engine.TickReport fails { std.sys.IoError } {
+        Probe.tick()
+        olly.engine.TickReport {}
+    }
+    fn flush() fails { std.sys.IoError } {}
+    fn stats() -> olly.engine.Stats { Probe.get().stats }
+}
+
+/// Indexes of the rows of `b` that pass the filter and the time range of `q`.
+priv fn matching(q: olly.core.Query, b: olly.core.RowBuf) -> Vec<u64> {
+    let ev = olly.core.RowEval.new(q.keys, b)
+    let out: Vec<u64> = []
+    let pats = olly.api.Patterns.compile(q.patterns) catch { _ => return out }
+    for i in 0..b.len() {
+        let ts = b.ts(i)
+        if ts >= q.start && ts < q.end && olly.core.row_matches(ev, q.filter, b, i, { re, s => pats.matches(re, s) }) { out.push(i) }
+    }
+    out
+}

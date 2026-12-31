@@ -1,0 +1,81 @@
+namespace olly.oracle
+
+// Compares results of an engine with results of the oracle.
+
+pub fn same_value(a: olly.core.Value, b: olly.core.Value) -> bool {
+    match (a, b) {
+        (.Str(x), .Str(y)) => x == y
+        (.Int(x), .Int(y)) => x == y
+        // By bits, so that `-0.0` and `0.0` differ.
+        (.Float(x), .Float(y)) => std.f64.to_bits(x) == std.f64.to_bits(y)
+        (.Bool(x), .Bool(y)) => x == y
+        _ => false
+    }
+}
+
+pub fn same_record(a: olly.core.Record, b: olly.core.Record) -> bool {
+    if a.ts != b.ts || a.seq != b.seq || a.dur != b.dur || a.num1 != b.num1 || a.num2 != b.num2 { return false }
+    if a.trace_id != b.trace_id || a.span_id != b.span_id || a.parent_id != b.parent_id { return false }
+    if a.service != b.service || a.name != b.name || a.body != b.body || a.attrs.len() != b.attrs.len() { return false }
+    for i in 0..a.attrs.len() {
+        if a.attrs[i].key != b.attrs[i].key || !same_value(a.attrs[i].val, b.attrs[i].val) { return false }
+    }
+    true
+}
+
+/// Same rows in the same order, and the same next page.
+pub fn same_rows(a: olly.core.RowsResult, b: olly.core.RowsResult) -> bool {
+    if a.rows.len() != b.rows.len() || a.next != b.next { return false }
+    for i in 0..a.rows.len() {
+        if !same_record(a.rows[i], b.rows[i]) { return false }
+    }
+    true
+}
+
+/// Up to this many values per group the engine answers exact quantiles (docs/SEMANTICS.md).
+priv const EXACT_QUANTILE_VALUES: u64 = 4096
+
+/// Allowed relative error. Sums may add their rows in another order. Quantiles are exact unless a group
+/// can hold more than `EXACT_QUANTILE_VALUES` values.
+priv fn slack(func: olly.core.AggFn, rows: u64) -> f64 {
+    match func {
+        .Sum | .Avg => 1e-9
+        .Quantile => if rows > EXACT_QUANTILE_VALUES { 0.01 } else { 0.0 }
+        _ => 0.0
+    }
+}
+
+priv fn same_number(a: Option<f64>, b: Option<f64>, slack: f64) -> bool {
+    if a is .Some(x) && b is .Some(y) { return x == y || (x - y).abs() <= slack * std.num.max(x.abs(), y.abs()) }
+    a.is_none() && b.is_none()
+}
+
+/// Same groups in the same order. `rows` is the number of rows the query could see.
+pub fn same_groups(q: olly.core.Query, rows: u64, a: olly.core.GroupsResult, b: olly.core.GroupsResult) -> bool {
+    if a.groups.len() != b.groups.len() { return false }
+    for i in 0..a.groups.len() {
+        let x = a.groups[i]
+        let y = b.groups[i]
+        if x.key.len() != y.key.len() || x.vals.len() != y.vals.len() { return false }
+        for k in 0..x.key.len() {
+            if x.key[k] is .Some(v) && y.key[k] is .Some(w) {
+                // NaN keys may differ in their bits.
+                let nan = if v is .Float(f) && w is .Float(g) { f.is_nan() && g.is_nan() } else { false }
+                if !nan && !same_value(v, w) { return false }
+            } else if x.key[k].is_some() || y.key[k].is_some() {
+                return false
+            }
+        }
+        for k in 0..x.vals.len() {
+            if !same_number(x.vals[k], y.vals[k], slack(q.aggs[k].func, rows)) { return false }
+        }
+    }
+    true
+}
+
+/// The query as JSON, for test output.
+pub fn query_text(q: olly.core.Query) -> str {
+    let out = std.bytes.Bytes.new()
+    olly.api.query_to_json(q, mut out)
+    std.text.from_utf8_lossy(out)
+}

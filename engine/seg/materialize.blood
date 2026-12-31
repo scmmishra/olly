@@ -1,0 +1,111 @@
+namespace olly.seg
+
+/// Full records of the listed rows of row group `rg`, in the order of `rows`.
+/// Attributes are sorted by key bytes. A row index past the end of the group fails.
+pub fn Segment.materialize(s: Segment, rg: u64, rows: [u32]) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let n = rows_of(s, rg)?
+    for r in rows {
+        if r >= n { fail bad("row index out of range") }
+    }
+    let sc = Scratch.new()
+    let out: Vec<olly.core.Record> = Vec.from_fn(rows.len()) { _ => olly.core.Record { ts: 0 } }
+    if rows.len() == 0 { return out }
+    fill_numbers(s, rg, rows, mut sc, mut out)?
+    fill_ids(s, rg, rows, mut sc, mut out)?
+    fill_strings(s, rg, rows, mut sc, mut out)?
+    for col in s.meta.groups[rg].cols {
+        if col >= C_ATTRS { fill_attr(s, rg, col, rows, mut sc, mut out)? }
+    }
+    out
+}
+
+priv fn fill_numbers(s: Segment, rg: u64, rows: [u32], mut sc: Scratch, mut out: Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let ts: Vec<i64> = []
+    s.read_ts(rg, mut sc, mut ts)?
+    let seq: Vec<u64> = []
+    s.read_seq(rg, mut sc, mut seq)?
+    let dur = IntCol {}
+    s.read_int(rg, C_DUR, mut sc, mut dur)?
+    let num1: Vec<u8> = []
+    s.read_u8(rg, C_NUM1, mut sc, mut num1)?
+    let num2: Vec<u8> = []
+    s.read_u8(rg, C_NUM2, mut sc, mut num2)?
+    for k in 0..rows.len() {
+        let r = rows[k].to_u64()
+        out[k].ts = ts[r]
+        out[k].seq = seq[r]
+        out[k].dur = dur.vals[r]
+        out[k].num1 = num1[r]
+        out[k].num2 = num2[r]
+    }
+}
+
+priv fn fill_ids(s: Segment, rg: u64, rows: [u32], mut sc: Scratch, mut out: Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let trace = TraceCol {}
+    s.read_trace(rg, mut sc, mut trace)?
+    let span = IdCol {}
+    s.read_id(rg, C_SPAN, mut sc, mut span)?
+    let parent = IdCol {}
+    s.read_id(rg, C_PARENT, mut sc, mut parent)?
+    for k in 0..rows.len() {
+        let r = rows[k].to_u64()
+        out[k].trace_id = trace.get(r).to_vec()
+        if bit(span.present, r) { out[k].span_id = span.data.view_range(r * 8, r * 8 + 8).to_vec() }
+        if bit(parent.present, r) { out[k].parent_id = parent.data.view_range(r * 8, r * 8 + 8).to_vec() }
+    }
+}
+
+priv fn fill_strings(s: Segment, rg: u64, rows: [u32], mut sc: Scratch, mut out: Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let col = StrCol.new()
+    s.read_str(rg, C_SERVICE, mut sc, mut col)?
+    for k in 0..rows.len() {
+        if col.get(rows[k].to_u64()) is .Some(v) { out[k].service = std.text.from_utf8_lossy(v) }
+    }
+    s.read_str(rg, C_NAME, mut sc, mut col)?
+    for k in 0..rows.len() {
+        if col.get(rows[k].to_u64()) is .Some(v) { out[k].name = std.text.from_utf8_lossy(v) }
+    }
+    let body = BodyCol.new()
+    s.read_body(rg, mut sc, mut body)?
+    let text: Vec<u8> = []
+    for k in 0..rows.len() {
+        text.clear()
+        body.append_row(rows[k].to_u64(), mut text)
+        out[k].body = std.text.from_utf8_lossy(text)
+    }
+}
+
+priv fn fill_attr(s: Segment, rg: u64, col: u32, rows: [u32], mut sc: Scratch, mut out: Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let at = (col - C_ATTRS).to_u64()
+    let ty = s.meta.attrs[at].ty
+    if ty == olly.core.T_STR {
+        let c = StrCol.new()
+        s.read_str(rg, col, mut sc, mut c)?
+        for k in 0..rows.len() {
+            if c.get(rows[k].to_u64()) is .Some(v) { add_attr(s, at, olly.core.Value.Str(std.text.from_utf8_lossy(v)), mut out[k]) }
+        }
+    } else if ty == olly.core.T_INT {
+        let c = IntCol {}
+        s.read_int(rg, col, mut sc, mut c)?
+        for k in 0..rows.len() {
+            if bit(c.present, rows[k].to_u64()) { add_attr(s, at, olly.core.Value.Int(c.vals[rows[k].to_u64()]), mut out[k]) }
+        }
+    } else if ty == olly.core.T_FLOAT {
+        let c = FloatCol {}
+        s.read_float(rg, col, mut sc, mut c)?
+        for k in 0..rows.len() {
+            if bit(c.present, rows[k].to_u64()) { add_attr(s, at, olly.core.Value.Float(c.vals[rows[k].to_u64()]), mut out[k]) }
+        }
+    } else {
+        let c = BoolCol {}
+        s.read_bool(rg, col, mut sc, mut c)?
+        for k in 0..rows.len() {
+            let r = rows[k].to_u64()
+            if bit(c.present, r) { add_attr(s, at, olly.core.Value.Bool(bit(c.vals, r)), mut out[k]) }
+        }
+    }
+}
+
+priv fn add_attr(s: Segment, at: u64, move val: olly.core.Value, mut r: olly.core.Record) {
+    r.attrs.push(olly.core.Attr { key: s.meta.attrs[at].key.clone(), val: move val })
+}

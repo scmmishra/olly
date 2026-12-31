@@ -1,0 +1,256 @@
+namespace olly.query
+
+// String filters. `str_holds` is the only definition of a match. The rest of this file decides, from the
+// template of a body, for which rows the answer is already known and which rows must be rebuilt.
+
+/// Decides a string filter (`Cmp`, `In`, or a search) for a present string value.
+priv fn str_holds(f: olly.core.Filter, pats: olly.api.Patterns, s: [u8]) -> bool {
+    match f {
+        .Cmp { op, value, .. } => {
+            if value is .Str(v) { olly.core.op_holds(op, std.bytes.cmp(s, v)) } else { op is .Ne }
+        }
+        .In { values, .. } => {
+            for v in values {
+                if v is .Str(x) && s.eq(x) { return true }
+            }
+            false
+        }
+        .Contains { needle, ci, .. } => needle.len() == 0 || olly.core.find_sub(s, needle, ci) < s.len()
+        .Prefix { needle, ci, .. } => olly.core.has_prefix(s, needle, ci)
+        .Token { token, .. } => olly.core.has_token(s, token)
+        .Regex { re, .. } => pats.matches(re, s)
+        _ => false
+    }
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `s` with every token that holds a digit replaced by `VAR_MARK`: the template `olly.seg` gives `s`.
+priv fn mask_vars(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let start = at
+        let digit = false
+        while at < s.len() && olly.core.is_token_byte(s[at]) {
+            digit = digit || is_digit(s[at])
+            at += 1
+        }
+        if digit { out.push(olly.seg.VAR_MARK) } else { out.push_bytes(s[start..at]) }
+        if at < s.len() {
+            out.push(s[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// How the variables of a row group take part in a search.
+@derive(Copy)
+priv enum VarSearch {
+    /// Not at all: templates decide, or rows must be rebuilt.
+    None
+    /// A row whose template does not decide matches when one of its variables contains the needle.
+    Inside
+    /// ... when one of its variables equals the needle.
+    Whole
+}
+
+/// A string filter prepared for template-encoded bodies.
+priv struct Needle {
+    vars: VarSearch
+    /// Bytes searched for in the variables. Only for `Inside` and `Whole`.
+    text: Vec<u8> = []
+    ci: bool = false
+    // For `Contains` and `Prefix` with a separator: token bytes before the first separator, then the
+    // masked part from the first to the last separator, then the token bytes after it.
+    left: Vec<u8> = []
+    core: Vec<u8> = []
+    right: Vec<u8> = []
+    /// Masked values of an equality or `In` filter.
+    masked: Vec<Vec<u8>> = []
+}
+
+priv fn has_digit(s: [u8]) -> bool {
+    for c in s {
+        if is_digit(c) { return true }
+    }
+    false
+}
+
+priv fn all_token_bytes(s: [u8]) -> bool {
+    for c in s {
+        if !olly.core.is_token_byte(c) { return false }
+    }
+    true
+}
+
+priv fn prepare(f: olly.core.Filter) -> Needle {
+    let n = Needle { vars: VarSearch.None }
+    match f {
+        .Cmp { value, .. } => {
+            if value is .Str(v) { n.masked.push(mask_vars(v)) }
+        }
+        .In { values, .. } => {
+            for v in values {
+                if v is .Str(x) { n.masked.push(mask_vars(x)) }
+            }
+        }
+        .Contains { needle, ci, .. } => {
+            n.ci = ci
+            if all_token_bytes(needle) {
+                n.vars = VarSearch.Inside
+                n.text = std.bytes.of_str(needle)
+            } else {
+                split_needle(needle, false, mut n)
+            }
+        }
+        .Prefix { needle, ci, .. } => {
+            n.ci = ci
+            split_needle(needle, true, mut n)
+        }
+        .Token { token, .. } => {
+            n.ci = true
+            // A variable always holds a digit, so a token without one can only be static text.
+            if has_digit(token) && all_token_bytes(token) {
+                n.vars = VarSearch.Whole
+                n.text = std.bytes.of_str(token)
+            }
+        }
+        _ => ()
+    }
+    n
+}
+
+/// Cuts a needle into `left`, `core` and `right`. At the start of a body the first token is whole, so a
+/// prefix has no `left`.
+priv fn split_needle(s: [u8], prefix: bool, mut n: Needle) {
+    let from: u64 = 0
+    while !prefix && from < s.len() && olly.core.is_token_byte(s[from]) { from += 1 }
+    let to = s.len()
+    while to > from && olly.core.is_token_byte(s[to - 1]) { to -= 1 }
+    n.left = s[..from].to_vec()
+    n.core = mask_vars(s[from..to])
+    n.right = s[to..].to_vec()
+}
+
+// What a template says about its rows.
+priv const NO_ROW: u8 = 0
+priv const EVERY_ROW: u8 = 1
+/// Rebuild the row and ask `str_holds`.
+priv const REBUILD: u8 = 2
+
+priv fn has_mark(t: [u8]) -> bool { std.bytes.find_byte(t, 0, t.len(), olly.seg.VAR_MARK) < t.len() }
+
+/// Classifies one template. `NO_ROW` leaves room for a hit in the variables when `n.vars` is not `None`.
+priv fn classify(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, t: [u8]) -> u8 {
+    if !has_mark(t) { return if str_holds(f, pats, t) { EVERY_ROW } else { NO_ROW } }
+    match f {
+        .Cmp { op, value, .. } => {
+            if !(value is .Str(_)) { return if op is .Ne { EVERY_ROW } else { NO_ROW } }
+            match op {
+                .Eq => if n.masked[0].view_of().eq(t) { REBUILD } else { NO_ROW }
+                .Ne => if n.masked[0].view_of().eq(t) { REBUILD } else { EVERY_ROW }
+                _ => REBUILD
+            }
+        }
+        .In { .. } => {
+            for m in n.masked {
+                if m.view_of().eq(t) { return REBUILD }
+            }
+            NO_ROW
+        }
+        .Contains { needle, ci, .. } => {
+            if needle.len() == 0 || olly.core.find_sub(t, needle, ci) < t.len() { return EVERY_ROW }
+            if n.core.len() > 0 && aligns(n, t) { REBUILD } else { NO_ROW }
+        }
+        .Prefix { .. } => classify_prefix(n, t)
+        .Token { token, .. } => if olly.core.has_token(t, token) { EVERY_ROW } else { NO_ROW }
+        .Regex { .. } => REBUILD
+        _ => NO_ROW
+    }
+}
+
+priv fn classify_prefix(n: Needle, t: [u8]) -> u8 {
+    if !olly.core.has_prefix(t, n.core, n.ci) { return NO_ROW }
+    let rest = t[n.core.len()..]
+    let known = if has_mark(n.core) { REBUILD } else { EVERY_ROW }
+    if olly.core.has_prefix(rest, n.right, n.ci) { return known }
+    if rest.len() > 0 && rest[0] == olly.seg.VAR_MARK { REBUILD } else { NO_ROW }
+}
+
+/// True when some row of template `t` may contain the needle. The core must occur in the template: its
+/// inner tokens are whole tokens of the body, so they are static text or variables by the same rule.
+/// The outer pieces may be cut out of a longer static token or a variable.
+priv fn aligns(n: Needle, t: [u8]) -> bool {
+    let at: u64 = 0
+    while at < t.len() {
+        let rest = t[at..]
+        let hit = olly.core.find_sub(rest, n.core, n.ci)
+        if hit == rest.len() { return false }
+        let from = at + hit
+        if left_fits(n, t[..from]) && right_fits(n, t[from + n.core.len()..]) { return true }
+        at = from + 1
+    }
+    false
+}
+
+priv fn left_fits(n: Needle, before: [u8]) -> bool {
+    let k = n.left.len()
+    if k == 0 { return true }
+    if before.len() == 0 { return false }
+    if before[before.len() - 1] == olly.seg.VAR_MARK { return true }
+    k <= before.len() && olly.core.has_prefix(before[before.len() - k..], n.left, n.ci)
+}
+
+priv fn right_fits(n: Needle, after: [u8]) -> bool {
+    if n.right.len() == 0 { return true }
+    if after.len() == 0 { return false }
+    after[0] == olly.seg.VAR_MARK || olly.core.has_prefix(after, n.right, n.ci)
+}
+
+/// Largest `i >= from` with `offs[i] <= x`. Needs `offs[from] <= x` and ascending offsets.
+priv fn seek(offs: [u32], from: u64, x: u64) -> u64 {
+    let step: u64 = 1
+    let lo = from
+    while lo + step < offs.len() && offs[lo + step].to_u64() <= x {
+        lo += step
+        step *= 2
+    }
+    while step > 0 {
+        if lo + step < offs.len() && offs[lo + step].to_u64() <= x { lo += step }
+        step /= 2
+    }
+    lo
+}
+
+/// Marks the rows that have a variable holding the needle. One pass over the variable bytes.
+priv fn var_hits(b: olly.seg.BodyCol, n: Needle, mut out: Vec<u64>) {
+    let d = b.vars.data.view_of()
+    let offs = b.vars.offs.view_of()
+    let first = b.first_var.view_of()
+    let len = n.text.len()
+    if len == 0 || d.len() < len { return }
+    let icase = regex.fast_icase_pair_new(n.text)
+    let starts = d.len() - len + 1
+    let at: u64 = 0
+    let v: u64 = 0
+    let row: u64 = 0
+    while at < starts {
+        let hit = if n.ci { regex.fast_icase_find_from(d, at, starts, n.text, icase) } else { std.bytes.find(d, at, d.len(), n.text) }
+        if hit >= starts { return }
+        v = seek(offs, v, hit)
+        let end = offs[v + 1].to_u64()
+        // Variables lie back to back, so a hit may run into the next one.
+        let whole = hit == offs[v].to_u64() && hit + len == end
+        if hit + len > end || (n.vars is .Whole && !whole) {
+            at = hit + 1
+            continue
+        }
+        row = seek(first, row, v)
+        set_one(mut out, row)
+        // Nothing more to learn about this row: continue with the first variable of the next one.
+        at = offs[first[row + 1].to_u64()].to_u64()
+    }
+}

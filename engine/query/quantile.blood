@@ -1,0 +1,175 @@
+namespace olly.query
+
+// Quantiles per group: all values up to EXACT_VALUES, then a histogram with logarithmic buckets.
+//
+// The bucket of a number is its exponent and the top 6 bits of its mantissa. A bucket is at most 1/64
+// of its lower bound wide and answers its middle, so the relative error is below 0.79%.
+// Subnormal numbers (below 2.3e-308) are the exception: there the absolute error is tiny, but not the relative one.
+
+priv const EXACT_VALUES: u64 = 4096
+priv const BUCKET_SHIFT: u64 = 46
+/// Bucket of infinity.
+priv const INF_BUCKET: u64 = 131008
+
+/// Counts of the buckets `base..base + counts.len()`.
+pub struct Buckets {
+    base: u64 = 0
+    counts: Vec<u64> = []
+}
+
+pub fn Buckets.add(mut b: Buckets, at: u64, n: u64) {
+    if b.counts.len() == 0 { b.base = at }
+    if at < b.base {
+        // Room on the left for a few more, so that falling values do not move the array each time.
+        let base = if at < 64 { 0 } else { at - 64 }
+        let wider: Vec<u64> = Vec.filled(b.base - base, 0u64)
+        wider.append_copy(b.counts)
+        b.counts = wider
+        b.base = base
+    }
+    while b.counts.len() <= at - b.base { b.counts.push(0) }
+    b.counts[at - b.base] += n
+}
+
+pub fn Buckets.merge(mut b: Buckets, other: Buckets) {
+    for i in 0..other.counts.len() {
+        if other.counts[i] != 0 { b.add(other.base + i, other.counts[i]) }
+    }
+}
+
+/// Middle of a bucket of positive numbers.
+priv fn bucket_middle(at: u64) -> f64 {
+    if at >= INF_BUCKET { return std.f64.INFINITY }
+    let lo = std.f64.from_bits(at << BUCKET_SHIFT)
+    let hi = std.f64.from_bits((at + 1) << BUCKET_SHIFT)
+    if hi == std.f64.INFINITY { lo } else { lo + (hi - lo) / 2.0 }
+}
+
+pub struct Sketch {
+    n: u64 = 0
+    zeros: u64 = 0
+    lo: f64
+    hi: f64
+    pos: Buckets
+    /// Buckets of the absolute values of the negative numbers.
+    neg: Buckets
+}
+
+priv fn new_sketch() -> Sketch { Sketch { lo: std.f64.INFINITY, hi: std.f64.NEG_INFINITY, pos: Buckets {}, neg: Buckets {} } }
+
+/// `x` is not NaN.
+pub fn Sketch.add(mut s: Sketch, x: f64) {
+    s.n += 1
+    if x < s.lo { s.lo = x }
+    if x > s.hi { s.hi = x }
+    if x == 0.0 {
+        s.zeros += 1
+    } else if x > 0.0 {
+        s.pos.add(std.f64.to_bits(x) >> BUCKET_SHIFT, 1)
+    } else {
+        s.neg.add(std.f64.to_bits(-x) >> BUCKET_SHIFT, 1)
+    }
+}
+
+pub fn Sketch.merge(mut s: Sketch, o: Sketch) {
+    s.n += o.n
+    s.zeros += o.zeros
+    if o.lo < s.lo { s.lo = o.lo }
+    if o.hi > s.hi { s.hi = o.hi }
+    s.pos.merge(o.pos)
+    s.neg.merge(o.neg)
+}
+
+/// Index of the answer among `n` sorted values, from 1.
+priv fn rank_of(q: f64, n: u64) -> u64 {
+    std.num.min(std.num.max(std.f64.ceil(q * n.to_f64()).to_u64(), 1), n)
+}
+
+pub fn Sketch.quantile(s: Sketch, q: f64) -> f64 {
+    let rank = rank_of(q, s.n)
+    if rank == 1 { return s.lo }
+    if rank == s.n { return s.hi }
+    let x = s.value_at(rank)
+    if x < s.lo { s.lo } else if x > s.hi { s.hi } else { x }
+}
+
+pub fn Sketch.value_at(s: Sketch, rank: u64) -> f64 {
+    let seen: u64 = 0
+    let i = s.neg.counts.len()
+    while i > 0 {
+        i -= 1
+        seen += s.neg.counts[i]
+        if seen >= rank { return -bucket_middle(s.neg.base + i) }
+    }
+    seen += s.zeros
+    if seen >= rank { return 0.0 }
+    for k in 0..s.pos.counts.len() {
+        seen += s.pos.counts[k]
+        if seen >= rank { return bucket_middle(s.pos.base + k) }
+    }
+    s.hi
+}
+
+pub fn Sketch.bytes(s: Sketch) -> u64 { 112 + (s.pos.counts.len() + s.neg.counts.len()) * 8 }
+
+/// The values of every group of one field.
+pub struct Quants {
+    /// Exact values, empty once the group has a sketch.
+    small: Vec<Vec<f64>> = []
+    /// Index in `big`, or `NO_ENTRY`.
+    big_of: Vec<u32> = []
+    big: Vec<Sketch> = []
+    held: u64 = 0
+}
+
+pub fn Quants.set_groups(mut s: Quants, n: u64) {
+    while s.small.len() < n {
+        s.small.push([])
+        s.big_of.push(NO_ENTRY)
+    }
+}
+
+@inline
+pub fn Quants.add(mut s: Quants, g: u64, x: f64) {
+    let b = s.big_of[g]
+    if b != NO_ENTRY {
+        s.big[b.to_u64()].add(x)
+        return
+    }
+    s.small[g].push(x)
+    s.held += 1
+    if s.small[g].len() > EXACT_VALUES { s.to_sketch(g) }
+}
+
+pub fn Quants.to_sketch(mut s: Quants, g: u64) {
+    let vals = std.mem.take(mut s.small[g])
+    let k = new_sketch()
+    for x in vals { k.add(x) }
+    s.held -= vals.len()
+    s.big_of[g] = s.big.len().to_u32()
+    s.big.push(k)
+}
+
+/// Adds group `from` of `o` to group `g`.
+pub fn Quants.merge(mut s: Quants, g: u64, o: Quants, from: u64) {
+    for x in o.small[from] { s.add(g, x) }
+    let b = o.big_of[from]
+    if b == NO_ENTRY { return }
+    if s.big_of[g] == NO_ENTRY { s.to_sketch(g) }
+    s.big[s.big_of[g].to_u64()].merge(o.big[b.to_u64()])
+}
+
+pub fn Quants.quantile(mut s: Quants, g: u64, q: f64) -> Option<f64> {
+    let b = s.big_of[g]
+    if b != NO_ENTRY { return .Some(s.big[b.to_u64()].quantile(q)) }
+    let n = s.small[g].len()
+    if n == 0 { return .None }
+    std.slice.sort_f64(mut s.small[g])
+    .Some(s.small[g][rank_of(q, n) - 1])
+}
+
+pub fn Quants.bytes(s: Quants) -> u64 {
+    let n = s.held * 8 + s.small.len() * 28
+    for b in s.big { n += b.bytes() }
+    n
+}

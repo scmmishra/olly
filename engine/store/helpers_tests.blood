@@ -1,0 +1,135 @@
+namespace olly.store
+
+// Rows used by the tests are derived from an id, so a stored row can be checked without a copy of it.
+
+priv const LOGS: olly.core.Signal = olly.core.Signal.Logs
+priv const TRACES: olly.core.Signal = olly.core.Signal.Traces
+priv const HOUR: i64 = 3_600_000_000_000
+/// A time that starts an hour.
+priv const T0: i64 = 1_700_000_000_000_000_000 - 1_700_000_000_000_000_000 % 3_600_000_000_000
+
+priv fn row(id: u64, ts: i64) -> olly.core.Record {
+    let attrs: Vec<olly.core.Attr> = []
+    attrs.push(olly.core.Attr { key: "a", val: olly.core.Value.Int(id.to_i64() * 3) })
+    // Different rows use different keys, so merged batches need their key ids rewritten.
+    attrs.push(olly.core.Attr { key: "k${id % 7}", val: olly.core.Value.Str("v$id") })
+    if id % 3 == 0 { attrs.push(olly.core.Attr { key: "z", val: olly.core.Value.Bool(id % 2 == 0) }) }
+    let trace: Vec<u8> = []
+    if id % 2 == 0 {
+        trace.push_u64_le(id + 1)
+        trace.push_u64_le(id * 77 + 5)
+    }
+    olly.core.Record {
+        ts, dur: id.to_i64() * 10, num1: (id % 24).to_u8(), trace_id: trace
+        service: "svc-${id % 5}", name: if id % 4 == 0 { "" } else { "INFO" }, body: "row $id from host-${id % 11}", attrs
+    }
+}
+
+/// Rows `id0 .. id0 + n` with `ts` = `ts0 + i * step`.
+priv fn rows_of(id0: u64, n: u64, ts0: i64, step: i64) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    for i in 0..n { rb.push_record(row(id0 + i, ts0 + i.to_i64() * step)) }
+    rb.finish()
+}
+
+/// One visible row: its id is read from the body.
+@derive(Copy, Eq)
+priv struct Seen {
+    seq: u64
+    id: u64
+    ts: i64
+}
+
+/// Everything about a record except `seq`, as text.
+priv fn text_of(r: olly.core.Record) -> str {
+    let out = "${r.ts} ${r.dur} ${r.num1} ${r.num2} ${r.trace_id.len()} ${r.span_id.len()} ${r.service} ${r.name} ${r.body}"
+    if r.trace_id.len() == 16 { out.push(" ${std.bytes.load_u64_le(r.trace_id, 0)} ${std.bytes.load_u64_le(r.trace_id, 8)}") }
+    for a in r.attrs {
+        out.push(" ${a.key}=")
+        match a.val {
+            .Str(s) => out.push(s)
+            .Int(v) => out.push("$v")
+            .Float(v) => out.push("$v")
+            .Bool(v) => out.push("$v")
+        }
+    }
+    out
+}
+
+/// The row as `Seen`, or `.None` when any field differs from what `row` made.
+priv fn check_row(r: olly.core.Record) -> Option<Seen> {
+    if !r.body.starts_with("row ") { return .None }
+    let end = std.bytes.find_byte(r.body, 4, r.body.len(), ' ')
+    let digits: view str = r.body[4..end]
+    let id = std.num.parse_u64(digits.to_owned()) ?? return .None
+    if text_of(r) != text_of(row(id, r.ts)) { return .None }
+    .Some(Seen { seq: r.seq, id, ts: r.ts })
+}
+
+/// Checked rows of a snapshot in `seq` order. Traps on a damaged row or a repeated `seq`.
+priv fn dump_snapshot(s: Snapshot) -> Vec<Seen> needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    let out: Vec<Seen> = []
+    let bad: u64 = 0
+    for b in s.bufs.view_linear() {
+        b.with { x =>
+            for i in 0..x.len() {
+                if check_row(x.record(i)) is .Some(r) { out.push(r) } else { bad += 1 }
+            }
+        }
+    }
+    for g in s.segs.view_linear() {
+        for rg in 0..g.with({ x => x.seg.group_count() }) {
+            let recs: Result<Vec<olly.core.Record>, str> = g.with { x =>
+                let all: Vec<u32> = []
+                for i in 0..x.seg.meta.groups[rg].rows { all.push(i.to_u32()) }
+                try { .Ok(x.seg.materialize(rg, all)?) } catch {
+                    olly.seg.SegError { msg } => .Err(msg)
+                    std.sys.IoError { path, .. } => .Err(path)
+                }
+            }
+            match recs {
+                .Ok(v) => { for r in v { if check_row(r) is .Some(x) { out.push(x) } else { bad += 1 } } }
+                .Err(msg) => fail olly.seg.SegError { msg: msg.clone() }
+            }
+        }
+    }
+    assert bad == 0
+    out.sort_by { a, b => a.seq.cmp(b.seq) }
+    for i in 1..out.len() { assert out[i].seq > out[i - 1].seq }
+    out
+}
+
+priv fn dump(signal: olly.core.Signal) -> Vec<Seen> needs { Store, std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    let s = Store.snapshot(signal)
+    let r: Result<Vec<Seen>, str> = try { .Ok(dump_snapshot(s)?) } catch {
+        olly.seg.SegError { msg } => .Err(msg)
+        std.sys.IoError { path, .. } => .Err(path)
+    }
+    s.release()
+    match r {
+        .Ok(v) => v.clone()
+        .Err(msg) => fail olly.seg.SegError { msg: msg.clone() }
+    }
+}
+
+/// Ids in `seq` order.
+priv fn ids(v: Vec<Seen>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in v { out.push(s.id) }
+    out
+}
+
+/// True when the ids are `from .. to` in order.
+priv fn is_range(v: Vec<Seen>, from: u64, to: u64) -> bool {
+    if v.len() != to - from { return false }
+    for i in 0..v.len() { if v[i].id != from + i { return false } }
+    true
+}
+
+priv fn put(signal: olly.core.Signal, id0: u64, n: u64) -> olly.engine.IngestAck needs { Store } fails { olly.engine.IngestError } {
+    Store.ingest(signal, rows_of(id0, n, T0 + id0.to_i64(), 1))?
+}
+
+priv fn test_config() -> olly.engine.Config { olly.engine.Config { data_dir: "/data/olly" } }
+
+priv fn advance(ns: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.nanos(ns.to_u64())) }

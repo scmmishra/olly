@@ -1,0 +1,721 @@
+namespace olly.seg
+
+pub struct WriteStats {
+    pub rows: u64 = 0
+    pub row_groups: u64 = 0
+    pub file_bytes: u64 = 0
+    pub min_ts: i64 = 0
+    pub max_ts: i64 = 0
+}
+
+pub struct WriteOptions {
+    /// Rows per row group, kept within 1..=1048576. Tests use small values.
+    pub rg_rows: u64 = RG_ROWS
+}
+
+/// Constant strings up to this length live in the footer. Longer ones use a dictionary chunk.
+priv const MAX_CONST_STR: u64 = 256
+/// String columns with at most this many distinct values get a real fingerprint.
+priv const FINGERPRINT_MAX: u64 = 32
+/// A body column falls back to plain strings above max(16, rows / 4) templates.
+priv const MIN_TEMPLATE_CAP: u64 = 16
+/// Encoded bytes are handed to the file in blocks of about this size.
+priv const WRITE_BLOCK: u64 = 1_048_576
+
+/// One selected row: row `row` of `bufs[buf]`.
+@derive(Copy)
+priv struct RowRef {
+    ts: i64
+    seq: u64
+    buf: u32
+    row: u32
+}
+
+/// String bytes inside `bufs[buf].data`.
+@derive(Copy)
+priv struct StrRef {
+    at: u64
+    len: u32
+    buf: u32
+}
+
+/// Values of one attribute column in the current row group.
+priv struct AttrVals {
+    /// Row index inside the row group of each value, ascending.
+    rows: Vec<u32>
+    /// Int: biased value. Float: bits. Bool: 0 or 1. Empty for strings.
+    nums: Vec<u64>
+    strs: Vec<StrRef>
+}
+
+/// Numbers distinct byte strings from 0 in order of first use.
+priv struct Interner {
+    /// Open addressing table of entry index + 1, 0 when free.
+    slots: Vec<u32>
+    used: Vec<u32>
+    hashes: Vec<u64>
+    list: StrList
+    seed: u64
+}
+
+/// Buffers of one `write_segment` call, reused for every chunk.
+priv struct Enc1 {
+    /// Encoded bytes not yet written. `buf[0]` is at file offset `base`.
+    buf: Vec<u8>
+    base: u64
+    raw: Vec<u8>
+    alt: Vec<u8>
+    tmp: Vec<u64>
+    dict: Interner
+    ids: Vec<u64>
+    present: Vec<u64>
+    zs: std.compress.zstd.CompressScratch
+    cls: Vec<u8>
+    vars: StrList
+    index: TraceIndex
+    group: RowGroup
+}
+
+priv fn interner_reset(mut t: Interner, rows: u64) {
+    let want: u64 = 64
+    while want < rows * 2 { want *= 2 }
+    if t.slots.len() < want {
+        t.slots = Vec.filled(want, 0u32)
+    } else {
+        for s in t.used { t.slots[s.to_u64()] = 0 }
+    }
+    t.used.clear()
+    t.hashes.clear()
+    list_clear(mut t.list)
+}
+
+/// Entry number of `s`. At most the `rows` given to `interner_reset` distinct strings may be added.
+priv fn intern(mut t: Interner, s: [u8]) -> u64 {
+    let h = std.hash.wyhash(s, t.seed)
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    loop {
+        let e = t.slots[at].to_u64()
+        if e == 0 { break }
+        if t.hashes[e - 1] == h && t.list.entry(e - 1).eq(s) { return e - 1 }
+        at = (at + 1) & mask
+    }
+    list_push(mut t.list, s)
+    t.hashes.push(h)
+    t.slots[at] = t.list.len().to_u32()
+    t.used.push(at.to_u32())
+    t.list.len() - 1
+}
+
+priv fn enc_new() -> Enc1 {
+    Enc1 {
+        buf: [], base: 0, raw: [], alt: [], tmp: []
+        dict: Interner { slots: [], used: [], hashes: [], list: StrList.new(), seed: std.perf.now_ns() }
+        ids: [], present: []
+        zs: std.compress.zstd.CompressScratch.new()
+        cls: byte_classes(), vars: StrList.new(), index: index_new()
+        group: RowGroup { rows: 0, min_ts: 0, max_ts: 0, cols: [], chunks: [] }
+    }
+}
+
+/// Appends `raw` to `buf`, as a zstd frame when that is smaller. Returns whether it is a frame.
+priv fn pack(raw: [u8], mut zs: std.compress.zstd.CompressScratch, mut buf: Vec<u8>) -> bool {
+    let mark = buf.len()
+    // The chunk checksum covers the frame, so the frame carries none.
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: std.compress.zstd.ONESHOT_WINDOW_LOG, checksum: false, content_size: .Some(raw.len())
+    }
+    let n = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut zs, mut buf)
+    if n < raw.len() { return true }
+    buf.truncate(mark)
+    buf.push_bytes(raw)
+    false
+}
+
+/// Compresses `e.raw` and adds it to the current row group as the chunk of `col`.
+priv fn emit(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u64) {
+    let mark = e.buf.len()
+    let zstd = pack(e.raw, mut e.zs, mut e.buf)
+    let sum = std.hash.xxh64(e.buf.view_range(mark, e.buf.len()), 0)
+    add_chunk(mut e.group, col, Chunk {
+        enc, present: present.to_u32(), lo, hi, value: []
+        stored_len: (e.buf.len() - mark).to_u32(), raw_len: clamp_len(e.raw.len())
+        off: e.base + mark, zstd, sum
+    })
+}
+
+/// Lengths above the limit become a value `write_group` refuses, so they never reach a file.
+priv fn clamp_len(n: u64) -> u32 { std.num.min(n, std.u32.MAX.to_u64()).to_u32() }
+
+priv fn emit_const(mut e: Enc1, col: u32, value: Vec<u8>, lo: u64, hi: u64) {
+    let rows = e.group.rows.to_u32()
+    add_chunk(mut e.group, col, Chunk {
+        enc: Enc.Const, present: rows, lo, hi, value: value.clone()
+        stored_len: 0, raw_len: 0, off: 0, zstd: false, sum: 0
+    })
+}
+
+priv fn add_chunk(mut g: RowGroup, col: u32, move c: Chunk) {
+    g.cols.push(col)
+    g.chunks.push(move c)
+}
+
+priv fn le8(x: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u64_le(x)
+    v
+}
+
+/// Starts `e.raw` with the presence bitmap when some row has no value.
+priv fn begin_raw(mut e: Enc1, rows: [u32]) {
+    e.raw.clear()
+    if rows.len() == e.group.rows { return }
+    fill_all(mut e.present, words_for(e.group.rows), 0u64)
+    for r in rows { set_bit(mut e.present, r.to_u64()) }
+    put_words(mut e.raw, e.present)
+}
+
+/// Writes biased integers. `rows` lists the rows that have one.
+priv fn put_int_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
+    let lo = vals[0]
+    let hi = vals[0]
+    for v in vals {
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+    }
+    let lo_bits = lo ^ SIGN
+    let hi_bits = hi ^ SIGN
+    if lo == hi && vals.len() == e.group.rows {
+        emit_const(mut e, col, le8(lo_bits), lo_bits, hi_bits)
+        return
+    }
+    begin_raw(mut e, rows)
+    put_ints(mut e.raw, vals)
+    emit(mut e, col, Enc.Ints, vals.len(), lo_bits, hi_bits)
+}
+
+priv fn put_float_col(mut e: Enc1, col: u32, rows: [u32], bits: [u64]) {
+    let lo = std.f64.from_bits(bits[0])
+    let hi = lo
+    let nan = false
+    let same = true
+    for b in bits {
+        let v = std.f64.from_bits(b)
+        if v.is_nan() { nan = true }
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        if b != bits[0] { same = false }
+    }
+    if nan {
+        lo = -1.0 / 0.0
+        hi = 1.0 / 0.0
+    }
+    let lo_bits = std.f64.to_bits(lo)
+    let hi_bits = std.f64.to_bits(hi)
+    if same && bits.len() == e.group.rows {
+        emit_const(mut e, col, le8(bits[0]), lo_bits, hi_bits)
+        return
+    }
+    begin_raw(mut e, rows)
+    put_words(mut e.raw, bits)
+    emit(mut e, col, Enc.Float, bits.len(), lo_bits, hi_bits)
+}
+
+priv fn put_bool_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
+    let ones: u64 = 0
+    for v in vals { ones += v }
+    if vals.len() == e.group.rows && (ones == 0 || ones == vals.len()) {
+        emit_const(mut e, col, [vals[0].to_u8()], 0, 0)
+        return
+    }
+    begin_raw(mut e, rows)
+    fill_all(mut e.present, words_for(e.group.rows), 0u64)
+    for i in 0..rows.len() {
+        if vals[i] != 0 { set_bit(mut e.present, rows[i].to_u64()) }
+    }
+    put_words(mut e.raw, e.present)
+    emit(mut e, col, Enc.Bool, vals.len(), 0, 0)
+}
+
+@inline
+priv fn str_of(bufs: [olly.core.RowBuf], s: StrRef) -> [u8] from { bufs } {
+    bufs[s.buf.to_u64()].data.view_range(s.at, s.at + s.len.to_u64())
+}
+
+/// Fingerprint of the strings in `l`: one bit per distinct value, or all ones when there are many.
+priv fn list_fingerprint(l: StrList) -> u64 {
+    if l.len() > FINGERPRINT_MAX { return std.u64.MAX }
+    let fp: u64 = 0
+    for i in 0..l.len() { fp |= fingerprint(l.entry(i)) }
+    fp
+}
+
+/// Writes a string column as a constant, a dictionary or plain strings, whichever is smaller.
+priv fn put_str_col(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) {
+    let n = strs.len()
+    interner_reset(mut e.dict, n)
+    e.ids.clear()
+    for s in strs { e.ids.push(intern(mut e.dict, str_of(bufs, s))) }
+    let distinct = e.dict.list.len()
+    let fp = list_fingerprint(e.dict.list)
+    if distinct == 1 && n == e.group.rows && strs[0].len.to_u64() <= MAX_CONST_STR {
+        emit_const(mut e, col, str_of(bufs, strs[0]).to_vec(), fp, 0)
+        return
+    }
+    if distinct * 4 <= n * 3 {
+        dict_raw(mut e, rows)
+        emit(mut e, col, Enc.Dict, n, fp, 0)
+        if distinct * 4 <= n { return }
+        // In between the two clear cases: try both and keep the smaller chunk.
+        plain_raw(mut e, rows, strs, bufs)
+        e.alt.clear()
+        let _ = pack(e.raw, mut e.zs, mut e.alt)
+        let last = e.group.chunks.len() - 1
+        let dict_len = e.group.chunks[last].stored_len.to_u64()
+        if e.alt.len() >= dict_len { return }
+        e.buf.truncate(e.buf.len() - dict_len)
+        e.group.chunks.truncate(last)
+        e.group.cols.truncate(last)
+    } else {
+        plain_raw(mut e, rows, strs, bufs)
+    }
+    emit(mut e, col, Enc.Plain, n, fp, 0)
+}
+
+priv fn dict_raw(mut e: Enc1, rows: [u32]) {
+    let none = e.dict.list.len()
+    e.raw.clear()
+    e.raw.push_u32_le(none.to_u32())
+    put_list(mut e.raw, e.dict.list, mut e.tmp)
+    put_row_ids(mut e, rows, none)
+}
+
+/// Writes one id per row: `e.ids[k]` for row `rows[k]`, `none` for the other rows.
+priv fn put_row_ids(mut e: Enc1, rows: [u32], none: u64) {
+    if rows.len() == e.group.rows {
+        put_ints(mut e.raw, e.ids)
+        return
+    }
+    fill_all(mut e.tmp, e.group.rows, none)
+    for k in 0..rows.len() { e.tmp[rows[k].to_u64()] = e.ids[k] }
+    put_ints(mut e.raw, e.tmp)
+}
+
+priv fn plain_raw(mut e: Enc1, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) {
+    begin_raw(mut e, rows)
+    e.tmp.clear()
+    for s in strs { e.tmp.push(s.len.to_u64()) }
+    put_ints(mut e.raw, e.tmp)
+    for s in strs { e.raw.push_bytes(str_of(bufs, s)) }
+}
+
+/// Writes the body as templates. Returns false, with nothing written, when the rows do not suit it.
+priv fn put_templates(mut e: Enc1, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) -> bool {
+    let cap = std.num.max(MIN_TEMPLATE_CAP, strs.len() / 4)
+    interner_reset(mut e.dict, strs.len())
+    e.ids.clear()
+    list_clear(mut e.vars)
+    for s in strs {
+        let body = str_of(bufs, s)
+        if std.bytes.find_byte(body, 0, body.len(), VAR_MARK) < body.len() { return false }
+        split_body(body, e.cls, mut e.alt, mut e.vars)
+        e.ids.push(intern(mut e.dict, e.alt))
+        if e.dict.list.len() > cap { return false }
+    }
+    let n = strs.len()
+    let templates = e.dict.list.len()
+    e.raw.clear()
+    e.raw.push_u32_le(templates.to_u32())
+    put_list(mut e.raw, e.dict.list, mut e.tmp)
+    emit(mut e, C_BODY, Enc.Templates, n, std.u64.MAX, 0)
+    e.raw.clear()
+    put_row_ids(mut e, rows, templates)
+    emit(mut e, C_BODY_IDS, Enc.TemplateIds, n, 0, 0)
+    if e.vars.len() > 0 {
+        e.raw.clear()
+        e.raw.push_u32_le(e.vars.len().to_u32())
+        put_list(mut e.raw, e.vars, mut e.tmp)
+        emit(mut e, C_BODY_VARS, Enc.Vars, n, 0, 0)
+    }
+    true
+}
+
+// ---- gathering ----
+
+/// Maps each batch's attribute key ids to segment-wide key numbers and collects values per column.
+/// Raw column number = key number * 4 + type.
+priv struct Gather {
+    keys: Vec<str>
+    /// Per batch: batch key id to key number.
+    key_of: Vec<Vec<u32>>
+    /// Per key number: 1 + global index of the last row that used it. Drops duplicate keys in a row.
+    last_row: Vec<u64>
+    vals: Vec<AttrVals>
+    /// Raw columns that have a value in the current row group.
+    touched: Vec<u32>
+    /// Raw column number to final column id. Only raw columns with a value in the segment are set.
+    final_id: Vec<u32>
+    rows: Vec<u32>
+    nums: Vec<u64>
+    strs: Vec<StrRef>
+}
+
+priv fn gather_new(bufs: [olly.core.RowBuf]) -> Gather {
+    let keys: Vec<str> = []
+    let ids: Map<Vec<u8>, u32> = Map.new()
+    let key_of: Vec<Vec<u32>> = []
+    for b in bufs {
+        let map: Vec<u32> = Vec.with_capacity(b.keys.len())
+        for k in b.keys {
+            if ids.index_of_slice_opt(k) is .Some(at) {
+                map.push(at.to_u32())
+            } else {
+                map.push(keys.len().to_u32())
+                ids.insert(std.bytes.of_str(k), keys.len().to_u32())
+                keys.push(k.clone())
+            }
+        }
+        key_of.push(move map)
+    }
+    let n = keys.len()
+    Gather {
+        keys, key_of, last_row: Vec.filled(n, 0u64)
+        vals: Vec.from_fn(n * 4) { _ => AttrVals { rows: [], nums: [], strs: [] } }
+        touched: [], final_id: Vec.filled(n * 4, 0u32), rows: [], nums: [], strs: []
+    }
+}
+
+/// Finds which (key, type) columns the rows use and gives them ids in (key bytes, type) order.
+priv fn assign_columns(mut g: Gather, refs: [RowRef], bufs: [olly.core.RowBuf]) -> Vec<Column> {
+    let used: Vec<bool> = Vec.filled(g.vals.len(), false)
+    for i in 0..refs.len() {
+        let b = refs[i].buf.to_u64()
+        let c = bufs[b].attrs(refs[i].row.to_u64())
+        while bufs[b].attr_next(mut c) is .Some(a) {
+            let k = g.key_of[b][a.key.to_u64()].to_u64()
+            // A later duplicate of a key is not a value, so it must not create a column.
+            if g.last_row[k] != i + 1 {
+                g.last_row[k] = i + 1
+                used[k * 4 + a.ty.to_u64()] = true
+            }
+        }
+    }
+    let order: Vec<u32> = []
+    for c in 0..used.len() {
+        if used[c] { order.push(c.to_u32()) }
+    }
+    order.sort_by { x, y => raw_col_cmp(g.keys, x, y) }
+    let cols: Vec<Column> = []
+    for c in order {
+        g.final_id[c.to_u64()] = C_ATTRS + cols.len().to_u32()
+        cols.push(Column { key: g.keys[(c / 4).to_u64()].clone(), ty: (c % 4).to_u8() })
+    }
+    for k in 0..g.last_row.len() { g.last_row[k] = 0 }
+    cols
+}
+
+priv fn raw_col_cmp(keys: Vec<str>, x: u32, y: u32) -> Ordering {
+    let c = std.bytes.cmp(keys[(x / 4).to_u64()], keys[(y / 4).to_u64()])
+    if c is .Equal { x.cmp(y) } else { c }
+}
+
+/// Collects the attributes of one row group. `first` is the global index of its first row.
+priv fn gather_attrs(mut g: Gather, refs: [RowRef], first: u64, bufs: [olly.core.RowBuf]) {
+    for i in 0..refs.len() {
+        let b = refs[i].buf.to_u64()
+        let c = bufs[b].attrs(refs[i].row.to_u64())
+        while bufs[b].attr_next(mut c) is .Some(a) {
+            let k = g.key_of[b][a.key.to_u64()].to_u64()
+            if g.last_row[k] == first + i + 1 { continue }
+            g.last_row[k] = first + i + 1
+            let raw = k * 4 + a.ty.to_u64()
+            if g.vals[raw].rows.len() == 0 { g.touched.push(raw.to_u32()) }
+            g.vals[raw].rows.push(i.to_u32())
+            if a.ty == olly.core.T_STR {
+                g.vals[raw].strs.push(StrRef { at: a.at, len: a.len.to_u32(), buf: b.to_u32() })
+            } else if a.ty == olly.core.T_INT {
+                g.vals[raw].nums.push(bias(bufs[b].attr_int(a)))
+            } else if a.ty == olly.core.T_FLOAT {
+                g.vals[raw].nums.push(std.f64.to_bits(bufs[b].attr_f64(a)))
+            } else {
+                g.vals[raw].nums.push(if bufs[b].attr_bool(a) { 1 } else { 0 })
+            }
+        }
+    }
+}
+
+/// Selects the rows with `lo <= ts < hi` in (ts, seq) order.
+priv fn select_rows(bufs: [olly.core.RowBuf], lo: i64, hi: i64) -> Vec<RowRef> {
+    let order: Vec<u64> = Vec.from_fn(bufs.len()) { i => i }
+    order.sort_by { a, b => bufs[a].base_seq.cmp(bufs[b].base_seq) }
+    let refs: Vec<RowRef> = []
+    for b in order {
+        if bufs[b].len() == 0 || bufs[b].max_ts < lo || bufs[b].min_ts >= hi { continue }
+        refs.reserve(bufs[b].len())
+        for i in 0..bufs[b].len() {
+            let ts = bufs[b].ts(i)
+            if ts >= lo && ts < hi { refs.push(RowRef { ts, seq: bufs[b].seq(i), buf: b.to_u32(), row: i.to_u32() }) }
+        }
+    }
+    let sorted = true
+    for i in 1..std.num.max(refs.len(), 1) {
+        if refs[i].ts < refs[i - 1].ts { sorted = false }
+    }
+    // Rows are in seq order here, so a stable sort by ts alone gives (ts, seq) order.
+    if !sorted { refs.sort_by_key { r => r.ts } }
+    let ordered = true
+    for i in 1..std.num.max(refs.len(), 1) {
+        if refs[i].ts == refs[i - 1].ts && refs[i].seq < refs[i - 1].seq { ordered = false }
+    }
+    // Only batches with overlapping seq ranges get here.
+    if !ordered { refs.sort_by { a, b => if a.ts == b.ts { a.seq.cmp(b.seq) } else { a.ts.cmp(b.ts) } } }
+    refs
+}
+
+// ---- row groups ----
+
+priv fn put_time_cols(mut e: Enc1, mut g: Gather, refs: [RowRef]) {
+    g.nums.clear()
+    for r in refs { g.nums.push(r.ts.to_u64()) }
+    e.raw.clear()
+    put_deltas(mut e.raw, g.nums, mut e.tmp)
+    emit(mut e, C_TS, Enc.Delta, refs.len(), refs[0].ts.to_u64(), refs[refs.len() - 1].ts.to_u64())
+    g.nums.clear()
+    let lo = refs[0].seq
+    let hi = refs[0].seq
+    for r in refs {
+        g.nums.push(r.seq)
+        lo = std.num.min(lo, r.seq)
+        hi = std.num.max(hi, r.seq)
+    }
+    e.raw.clear()
+    put_deltas(mut e.raw, g.nums, mut e.tmp)
+    emit(mut e, C_SEQ, Enc.Delta, refs.len(), lo, hi)
+}
+
+priv fn put_byte_col(mut e: Enc1, col: u32, refs: [RowRef], get: (RowRef) -> u8) {
+    e.raw.clear()
+    let lo: u8 = 255
+    let hi: u8 = 0
+    for r in refs {
+        let v = get(r)
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+        e.raw.push_byte(v)
+    }
+    if lo == hi {
+        emit_const(mut e, col, [lo], lo.to_u64(), hi.to_u64())
+    } else {
+        emit(mut e, col, Enc.Bytes, refs.len(), lo.to_u64(), hi.to_u64())
+    }
+}
+
+priv fn put_trace_col(mut e: Enc1, mut g: Gather, refs: [RowRef], bufs: [olly.core.RowBuf]) {
+    interner_reset(mut e.dict, refs.len())
+    e.ids.clear()
+    g.rows.clear()
+    for i in 0..refs.len() {
+        let id = bufs[refs[i].buf.to_u64()].trace_id(refs[i].row.to_u64())
+        if id.len() == 0 { continue }
+        g.rows.push(i.to_u32())
+        e.ids.push(intern(mut e.dict, id))
+    }
+    index_add(mut e.index, e.dict.list.data)
+    if g.rows.len() == 0 { return }
+    let none = e.dict.list.len()
+    e.raw.clear()
+    e.raw.push_u32_le(none.to_u32())
+    e.raw.push_bytes(e.dict.list.data)
+    put_row_ids(mut e, g.rows, none)
+    emit(mut e, C_TRACE, Enc.Trace, g.rows.len(), 0, 0)
+}
+
+priv fn put_id_col(mut e: Enc1, mut g: Gather, col: u32, refs: [RowRef], bufs: [olly.core.RowBuf]) {
+    g.rows.clear()
+    g.nums.clear()
+    for i in 0..refs.len() {
+        let b = refs[i].buf.to_u64()
+        let row = refs[i].row.to_u64()
+        let id = if col == C_SPAN { bufs[b].span_id(row) } else { bufs[b].parent_id(row) }
+        if id.len() == 0 { continue }
+        g.rows.push(i.to_u32())
+        g.nums.push(std.bytes.load_u64_le(id, 0))
+    }
+    if g.rows.len() == 0 { return }
+    begin_raw(mut e, g.rows)
+    put_words(mut e.raw, g.nums)
+    emit(mut e, col, Enc.Fixed8, g.rows.len(), 0, 0)
+}
+
+/// Collects a core string column. An empty string counts as missing.
+priv fn put_core_str(mut e: Enc1, mut g: Gather, col: u32, refs: [RowRef], bufs: [olly.core.RowBuf]) {
+    g.rows.clear()
+    g.strs.clear()
+    for i in 0..refs.len() {
+        let b = refs[i].buf.to_u64()
+        let row = refs[i].row.to_u64()
+        let name = bufs[b].service(row)
+        if col == C_NAME { name = bufs[b].name(row) }
+        if col == C_BODY { name = bufs[b].body(row) }
+        if name.len() == 0 { continue }
+        g.rows.push(i.to_u32())
+        g.strs.push(StrRef { at: offset_in(bufs[b], row, col), len: name.len().to_u32(), buf: b.to_u32() })
+    }
+    if g.rows.len() == 0 { return }
+    if col == C_BODY && put_templates(mut e, g.rows, g.strs, bufs) { return }
+    put_str_col(mut e, col, g.rows, g.strs, bufs)
+}
+
+/// Offset in `b.data` of a core string of row `i` (layout in core/rowbuf.blood).
+priv fn offset_in(b: olly.core.RowBuf, i: u64, col: u32) -> u64 {
+    let at = b.off(i) + olly.core.ROW_HEAD + b.trace_id(i).len() + b.span_id(i).len() + b.parent_id(i).len()
+    if col == C_SERVICE { return at }
+    at += b.service(i).len()
+    if col == C_NAME { at } else { at + b.name(i).len() }
+}
+
+priv fn put_attr_cols(mut e: Enc1, mut g: Gather, bufs: [olly.core.RowBuf]) {
+    let final_id = g.final_id.view_of()
+    g.touched.sort_by { x, y => final_id[x.to_u64()].cmp(final_id[y.to_u64()]) }
+    for i in 0..g.touched.len() {
+        let raw = g.touched[i].to_u64()
+        let col = g.final_id[raw]
+        let ty = (raw % 4).to_u8()
+        if ty == olly.core.T_STR {
+            put_str_col(mut e, col, g.vals[raw].rows, g.vals[raw].strs, bufs)
+        } else if ty == olly.core.T_INT {
+            put_int_col(mut e, col, g.vals[raw].rows, g.vals[raw].nums)
+        } else if ty == olly.core.T_FLOAT {
+            put_float_col(mut e, col, g.vals[raw].rows, g.vals[raw].nums)
+        } else {
+            put_bool_col(mut e, col, g.vals[raw].rows, g.vals[raw].nums)
+        }
+        g.vals[raw].rows.clear()
+        g.vals[raw].nums.clear()
+        g.vals[raw].strs.clear()
+    }
+    g.touched.clear()
+}
+
+/// Encodes one row group into `e.buf` and returns its footer entry.
+priv fn encode_group(mut e: Enc1, mut g: Gather, refs: [RowRef], first: u64, bufs: [olly.core.RowBuf]) -> RowGroup {
+    e.group = RowGroup { rows: refs.len(), min_ts: refs[0].ts, max_ts: refs[refs.len() - 1].ts, cols: [], chunks: [] }
+    put_time_cols(mut e, mut g, refs)
+    g.rows.clear()
+    g.nums.clear()
+    for i in 0..refs.len() {
+        g.rows.push(i.to_u32())
+        g.nums.push(bias(bufs[refs[i].buf.to_u64()].dur(refs[i].row.to_u64())))
+    }
+    put_int_col(mut e, C_DUR, g.rows, g.nums)
+    put_byte_col(mut e, C_NUM1, refs) { r => bufs[r.buf.to_u64()].num1(r.row.to_u64()) }
+    put_byte_col(mut e, C_NUM2, refs) { r => bufs[r.buf.to_u64()].num2(r.row.to_u64()) }
+    put_trace_col(mut e, mut g, refs, bufs)
+    put_id_col(mut e, mut g, C_SPAN, refs, bufs)
+    put_id_col(mut e, mut g, C_PARENT, refs, bufs)
+    put_core_str(mut e, mut g, C_SERVICE, refs, bufs)
+    put_core_str(mut e, mut g, C_NAME, refs, bufs)
+    put_core_str(mut e, mut g, C_BODY, refs, bufs)
+    gather_attrs(mut g, refs, first, bufs)
+    put_attr_cols(mut e, mut g, bufs)
+    std.mem.replace(mut e.group, RowGroup { rows: 0, min_ts: 0, max_ts: 0, cols: [], chunks: [] })
+}
+
+// ---- file ----
+
+/// Writes the rows of `bufs` with `ts_lo <= ts < ts_hi`, sorted by (ts, seq), as one segment file.
+/// The file is synced and renamed into place; the caller syncs the directory. With no such row it
+/// writes nothing and returns `rows: 0`. Rows of different batches must not share a `seq`.
+pub fn write_segment(
+    path: str, signal: olly.core.Signal, gen: u64, bufs: [olly.core.RowBuf], ts_lo: i64, ts_hi: i64,
+) -> WriteStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_segment_with(path, signal, gen, bufs, ts_lo, ts_hi, WriteOptions {})?
+}
+
+/// `write_segment` with options.
+pub fn write_segment_with(
+    path: str, signal: olly.core.Signal, gen: u64, bufs: [olly.core.RowBuf], ts_lo: i64, ts_hi: i64, opts: WriteOptions,
+) -> WriteStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let refs = select_rows(bufs, ts_lo, ts_hi)
+    if refs.len() == 0 { return WriteStats {} }
+    let tmp = "$path.tmp"
+    let r = try write_file(tmp, signal, gen, bufs, refs, opts)
+    if r is .Err(e) {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail e.with_path(tmp)
+    }
+    std.sys.Fs.rename(tmp, path)?
+    r?
+}
+
+priv fn write_file(
+    tmp: str, signal: olly.core.Signal, gen: u64, bufs: [olly.core.RowBuf], refs: [RowRef], opts: WriteOptions,
+) -> WriteStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(tmp, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let e = enc_new()
+    let g = gather_new(bufs)
+    let m = new_meta(signal, gen, refs)
+    m.attrs = assign_columns(mut g, refs, bufs)
+    let size = std.num.clamp(opts.rg_rows, 1, MAX_RG_ROWS)
+    let at: u64 = 0
+    while at < refs.len() {
+        let end = std.num.min(at + size, refs.len())
+        let group = encode_group(mut e, mut g, refs[at..end], at, bufs)
+        for c in group.chunks {
+            if c.raw_len.to_u64() > MAX_CHUNK_BYTES { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
+        }
+        m.groups.push(move group)
+        if e.buf.len() >= WRITE_BLOCK { flush(fd, mut e)? }
+        at = end
+    }
+    finish_file(mut e, mut m)
+    flush(fd, mut e)?
+    std.sys.Fs.sync(fd, .Stable)?
+    WriteStats { rows: m.rows, row_groups: m.groups.len(), file_bytes: e.base, min_ts: m.min_ts, max_ts: m.max_ts }
+}
+
+priv fn new_meta(signal: olly.core.Signal, gen: u64, refs: [RowRef]) -> Meta {
+    let lo = refs[0].seq
+    let hi = refs[0].seq
+    for r in refs {
+        lo = std.num.min(lo, r.seq)
+        hi = std.num.max(hi, r.seq)
+    }
+    Meta {
+        signal, gen, rows: refs.len(), min_ts: refs[0].ts, max_ts: refs[refs.len() - 1].ts
+        min_seq: lo, max_seq: hi, attrs: [], groups: []
+        trace_index_len: 0, trace_index_off: 0, trace_index_sum: 0
+    }
+}
+
+priv fn flush(fd: std.os.Fd, mut e: Enc1) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, e.buf)?
+    e.base += e.buf.len()
+    e.buf.clear()
+}
+
+/// Appends the trace index, the footer and the trailer to `e.buf`.
+priv fn finish_file(mut e: Enc1, mut m: Meta) {
+    if e.index.words.len() > 0 {
+        let blob = encode_index(e.index)
+        m.trace_index_off = e.base + e.buf.len()
+        m.trace_index_len = blob.len()
+        m.trace_index_sum = std.hash.xxh64(blob, 0)
+        e.buf.push_bytes(blob)
+    }
+    let footer = encode_footer(m)
+    let mark = e.buf.len()
+    // A footer that zstd does not shrink is stored raw: then both lengths are equal.
+    let _ = pack(footer, mut e.zs, mut e.buf)
+    let stored = e.buf.len() - mark
+    let t: Vec<u8> = []
+    t.push_u64_le(e.base + mark)
+    t.push_u32_le(stored.to_u32())
+    t.push_u32_le(footer.len().to_u32())
+    t.push_u64_le(std.hash.xxh64(e.buf.view_range(mark, e.buf.len()), 0))
+    t.push_u32_le(VERSION)
+    t.push_u32_le(MAGIC)
+    t.push_u64_le(std.hash.xxh64(t, 0))
+    e.buf.push_bytes(t)
+}

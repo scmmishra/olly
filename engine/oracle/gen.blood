@@ -1,0 +1,201 @@
+namespace olly.oracle
+
+// Deterministic test records: the same seed always gives the same data. Queries are in gen_query.blood.
+
+priv const SERVICES: [str; 8] = ["api", "checkout", "auth-service", "billing", "search", "worker", "café-gateway", "db"]
+priv const SEVERITIES: [str; 6] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"]
+priv const SPAN_NAMES: [str; 7] = ["GET /api/users/{id}", "POST /checkout", "SELECT orders", "redis.get", "publish order.created", "http.client", "渲染 page"]
+priv const PATHS: [str; 5] = ["/api/users", "/api/orders", "/health", "/static/app.js", "/поиск"]
+priv const METHODS: [str; 4] = ["GET", "POST", "PUT", "delete"]
+priv const FREE_TEXT: [str; 10] = [
+    "Connection reset by peer", "deadline exceeded while calling upstream", "out of memory", "Ünïcödé wörds äre fine",
+    "日本語のログ メッセージ", "retry 🚀🚀 scheduled", "tab\tand \"quotes\" and \\ backslash", "line one\nline two\r\n", " ", "ERROR error Error eRRor",
+]
+priv const NOTES: [str; 8] = ["", "ok", "true", "200", "naïve", "👩‍💻 dev", "a\0b", "[\"x\",1,null]"]
+priv const ENVS: [str; 4] = ["prod", "staging", "dev", "Prod"]
+
+// 2025-12-31T00:00:00Z in unix nanoseconds.
+priv const BASE_TS: i64 = 1767139200000000000
+priv const SECOND: i64 = 1000000000
+
+/// Trace ids in use at any time. Each is replaced after about 20 rows, so several rows share one.
+priv const OPEN_TRACES: u64 = 4
+
+priv fn one_in(mut r: std.rand.Rng, n: u64) -> bool { r.below(n) == 0 }
+
+priv fn choice(mut r: std.rand.Rng, xs: [str]) -> str { xs[r.below(xs.len())].clone() }
+
+/// A random id. The low bit of the last byte is set, so it is never all zero.
+priv fn random_id(mut r: std.rand.Rng, len: u64) -> Vec<u8> {
+    let id: Vec<u8> = []
+    for i in 0..len {
+        let b = r.below(256).to_u8()
+        id.push(if i + 1 == len { b | 1 } else { b })
+    }
+    id
+}
+
+/// What stays the same, or moves slowly, from one record to the next.
+priv struct World {
+    signal: olly.core.Signal
+    services: Vec<str>
+    traces: Vec<Vec<u8>>
+    now: i64
+}
+
+/// Makes `n` records with `seq` 1, 2, 3, ... The data has 3 to 8 services, templated and free text bodies,
+/// out-of-order and duplicate timestamps, sparse attributes, keys whose type differs between rows, Unicode,
+/// empty and long strings, shared trace ids, NaN, negative numbers, and now and then a key given twice in one row.
+pub fn gen_records(seed: u64, n: u64, signal: olly.core.Signal) -> Vec<olly.core.Record> {
+    let r = std.rand.seeded(seed)
+    let w = World { signal, services: [], traces: [], now: BASE_TS + r.range_i64(0, 3600) * SECOND }
+    let skip = r.below(SERVICES.len())
+    for i in 0..r.range_u64(3, 8) { w.services.push(SERVICES[(skip + i) % SERVICES.len()].clone()) }
+    for _ in 0..OPEN_TRACES { w.traces.push(random_id(mut r, 16)) }
+    let out: Vec<olly.core.Record> = Vec.with_capacity(n)
+    for i in 0..n {
+        let rec = gen_record(mut r, mut w)
+        rec.seq = i + 1
+        out.push(move rec)
+    }
+    out
+}
+
+/// Mostly increasing: 1 row in 3 repeats the last timestamp, 1 in 10 is late, and rare gaps last minutes.
+priv fn next_ts(mut r: std.rand.Rng, mut w: World) -> i64 {
+    if !one_in(mut r, 3) { w.now += r.range_i64(1, SECOND) }
+    if one_in(mut r, 200) { w.now += r.range_i64(1, 1200) * SECOND }
+    if one_in(mut r, 10) { return w.now - r.range_i64(1, 90 * SECOND) }
+    w.now
+}
+
+priv fn gen_record(mut r: std.rand.Rng, mut w: World) -> olly.core.Record {
+    let ts = next_ts(mut r, mut w)
+    if one_in(mut r, 5) { w.traces[r.below(OPEN_TRACES)] = random_id(mut r, 16) }
+    let rec = olly.core.Record { ts }
+    if !one_in(mut r, 25) { rec.service = choice(mut r, w.services) }
+    if !one_in(mut r, 5) { rec.trace_id = w.traces[r.below(OPEN_TRACES)].clone() }
+    if rec.trace_id.len() > 0 && !one_in(mut r, 4) { rec.span_id = random_id(mut r, 8) }
+    if w.signal is .Logs { fill_log(mut r, mut rec) } else { fill_span(mut r, mut rec) }
+    add_attrs(mut r, mut rec)
+    rec
+}
+
+priv fn fill_log(mut r: std.rand.Rng, mut rec: olly.core.Record) {
+    let level = r.below(SEVERITIES.len())
+    if !one_in(mut r, 20) { rec.num1 = (level * 4 + 1).to_u8() }
+    if !one_in(mut r, 20) { rec.name = SEVERITIES[level].clone() }
+    if !one_in(mut r, 25) { rec.body = gen_body(mut r) }
+}
+
+priv fn fill_span(mut r: std.rand.Rng, mut rec: olly.core.Record) {
+    // Long-tailed, with zeros.
+    if !one_in(mut r, 15) { rec.dur = r.range_i64(1, 1000) * r.range_i64(1, 1000) * r.range_i64(1, 20000) }
+    rec.num1 = r.below(6).to_u8()
+    rec.num2 = r.below(3).to_u8()
+    if !one_in(mut r, 30) { rec.name = choice(mut r, SPAN_NAMES) }
+    if rec.num2 == 2 { rec.body = gen_body(mut r) }
+    if rec.span_id.len() > 0 && !one_in(mut r, 3) { rec.parent_id = random_id(mut r, 8) }
+}
+
+priv fn gen_body(mut r: std.rand.Rng) -> str {
+    if one_in(mut r, 100) { return gen_long_text(mut r) }
+    let id = r.below(500)
+    let ms = r.below(3000)
+    let small = r.below(8)
+    let path = choice(mut r, PATHS)
+    let method = choice(mut r, METHODS)
+    match r.below(12) {
+        0 => "user user_$id logged in from 10.0.$small.$ms"
+        1 => "$method $path/$id 200 in ${ms}ms"
+        2 => "request failed: status=${500 + small} path=$path req_id=${std.enc.hex_str(random_id(mut r, 6))}"
+        3 => "Timeout after $ms ms waiting for shard-$small"
+        4 => "cache miss key=session:$id:v$small"
+        5 => "payment of -$small.$id EUR for order $id declined"
+        6 => "[worker-$small] job $id done, $ms items"
+        7 => "{\"event\":\"signup\",\"user\":$id,\"ok\":true}"
+        8 => "connection to db-$small.internal:5432 refused"
+        9 => "Benutzer Müller_$id hat sich angemeldet"
+        10 => "$id"
+        _ => choice(mut r, FREE_TEXT)
+    }
+}
+
+/// 1 to 8 KB of words.
+priv fn gen_long_text(mut r: std.rand.Rng) -> str {
+    let s = ""
+    let want = r.range_u64(1000, 8000)
+    while s.len() < want {
+        s.push(choice(mut r, FREE_TEXT))
+        s.push(" at frame ${r.below(1000)} ")
+    }
+    s
+}
+
+priv fn add(mut rec: olly.core.Record, key: str, move val: olly.core.Value) {
+    rec.attrs.push(olly.core.Attr { key: key.clone(), val })
+}
+
+priv fn add_text(mut rec: olly.core.Record, key: str, move text: str) { add(mut rec, key, olly.core.Value.Str(text)) }
+
+priv fn add_attrs(mut r: std.rand.Rng, mut rec: olly.core.Record) {
+    if !one_in(mut r, 3) { add_text(mut rec, "resource.host.name", "host-${r.below(5)}") }
+    if one_in(mut r, 3) { add(mut rec, "resource.process.pid", olly.core.Value.Int(r.range_i64(1, 40))) }
+    if one_in(mut r, 3) { add_text(mut rec, "scope.name", "io.olly.${choice(mut r, METHODS)}") }
+    if one_in(mut r, 6) { add_text(mut rec, "scope.version", "1.${r.below(3)}.0") }
+    if one_in(mut r, 2) { add(mut rec, "http.status_code", gen_status(mut r)) }
+    if one_in(mut r, 2) { add(mut rec, "latency", gen_latency(mut r)) }
+    if one_in(mut r, 3) { add(mut rec, "count", gen_count(mut r)) }
+    if one_in(mut r, 3) { add(mut rec, "ok", gen_flag(mut r)) }
+    if one_in(mut r, 3) { add_text(mut rec, "http.method", choice(mut r, METHODS)) }
+    if one_in(mut r, 3) { add_text(mut rec, "env", choice(mut r, ENVS)) }
+    if one_in(mut r, 4) { add_text(mut rec, "user.id", "user_${r.below(200)}") }
+    if one_in(mut r, 5) { add_text(mut rec, "note", choice(mut r, NOTES)) }
+    if one_in(mut r, 12) { add(mut rec, "ключ \"q\" 🙂", olly.core.Value.Int(r.range_i64(-3, 3))) }
+    if one_in(mut r, 150) { add_text(mut rec, "stack", gen_long_text(mut r)) }
+    if rec.attrs.len() > 0 && one_in(mut r, 40) {
+        // The same key again with another value. The first one must win.
+        let again = rec.attrs[r.below(rec.attrs.len())].key.clone()
+        add(mut rec, again, gen_count(mut r))
+    }
+}
+
+/// Mostly `Int`, sometimes the same number as `Str`.
+priv fn gen_status(mut r: std.rand.Rng) -> olly.core.Value {
+    let codes: [i64; 6] = [200, 200, 201, 404, 500, 503]
+    let code = codes[r.below(6)]
+    if one_in(mut r, 4) { olly.core.Value.Str("$code") } else { olly.core.Value.Int(code) }
+}
+
+/// Mostly `Float`, with `Int`, `Str`, `Bool` and NaN in between.
+priv fn gen_latency(mut r: std.rand.Rng) -> olly.core.Value {
+    match r.below(16) {
+        0 => olly.core.Value.Float(std.f64.NAN)
+        1 => olly.core.Value.Str("fast")
+        2 => olly.core.Value.Bool(true)
+        3 | 4 | 5 => olly.core.Value.Int(r.range_i64(0, 50))
+        6 => olly.core.Value.Float(r.range_i64(0, 50).to_f64())
+        _ => olly.core.Value.Float(r.range_f64(-5.0, 500.0))
+    }
+}
+
+/// Small numbers where `Int` and `Float` often hold the same value.
+priv fn gen_count(mut r: std.rand.Rng) -> olly.core.Value {
+    let v = r.range_i64(-4, 6)
+    match r.below(8) {
+        0 | 1 => olly.core.Value.Float(v.to_f64())
+        2 => olly.core.Value.Float(-0.0)
+        3 => olly.core.Value.Float(v.to_f64() + 0.5)
+        4 => olly.core.Value.Int(v * 1000000007)
+        _ => olly.core.Value.Int(v)
+    }
+}
+
+/// Mostly `Bool`, with look-alikes of other types.
+priv fn gen_flag(mut r: std.rand.Rng) -> olly.core.Value {
+    match r.below(8) {
+        0 => olly.core.Value.Str("true")
+        1 => olly.core.Value.Int(1)
+        _ => olly.core.Value.Bool(!one_in(mut r, 3))
+    }
+}

@@ -1,0 +1,83 @@
+namespace olly.core
+
+priv fn no_rx(_re: u32, _s: [u8]) -> bool { false }
+
+priv fn sample() -> RowBuf {
+    let rb = RowBuilder.new()
+    rb.push_record(Record {
+        ts: 100, dur: 5, num1: 9, trace_id: b"0123456789abcdef", span_id: b"12345678",
+        service: "api", name: "INFO", body: "user 42 logged in from 10.0.0.1",
+        attrs: [
+            Attr { key: "http.status", val: Value.Int(200) }
+            Attr { key: "resource.host", val: Value.Str("web-1") }
+            Attr { key: "ok", val: Value.Bool(true) }
+            Attr { key: "ratio", val: Value.Float(0.5) }
+        ]
+    })
+    rb.push_record(Record {
+        ts: 90, num1: 17, service: "db", name: "ERROR", body: "Connection Reset by peer",
+        attrs: [Attr { key: "http.status", val: Value.Str("500") }]
+    })
+    rb.finish()
+}
+
+test "rowbuf round-trips records" {
+    let b = sample()
+    assert b.len() == 2
+    assert b.min_ts == 90 && b.max_ts == 100
+    let r = b.record(0)
+    assert r.ts == 100 && r.dur == 5 && r.num1 == 9
+    assert r.trace_id.len() == 16 && r.span_id.len() == 8 && r.parent_id.len() == 0
+    assert r.service == "api" && r.name == "INFO" && r.body == "user 42 logged in from 10.0.0.1"
+    assert r.attrs.len() == 4
+    assert r.attrs[1].key == "resource.host"
+    let r1 = b.record(1)
+    assert r1.trace_id.len() == 0 && r1.body == "Connection Reset by peer"
+    assert b.seq(1) == 1
+}
+
+test "row filters follow the comparison rules" {
+    let b = sample()
+    let q = Query {}
+    let status = q.attr("http.status")
+    let missing = q.attr("nope")
+    let ev = RowEval.new(q.keys, b)
+    let eq200 = Filter.Cmp { field: status, op: Op.Eq, value: Value.Int(200) }
+    assert row_matches(ev, eq200, b, 0, no_rx)
+    assert !row_matches(ev, eq200, b, 1, no_rx)
+    let ne200 = Filter.Cmp { field: status, op: Op.Ne, value: Value.Int(200) }
+    assert !row_matches(ev, ne200, b, 0, no_rx)
+    assert row_matches(ev, ne200, b, 1, no_rx)
+    let gt = Filter.Cmp { field: status, op: Op.Gt, value: Value.Float(199.5) }
+    assert row_matches(ev, gt, b, 0, no_rx)
+    assert !row_matches(ev, gt, b, 1, no_rx)
+    let ne_missing = Filter.Cmp { field: missing, op: Op.Ne, value: Value.Int(1) }
+    assert !row_matches(ev, ne_missing, b, 0, no_rx)
+    assert row_matches(ev, Filter.Not(Box.new(Filter.Exists(missing))), b, 0, no_rx)
+    assert row_matches(ev, Filter.Contains { field: Field.Body, needle: "reset by", ci: true }, b, 1, no_rx)
+    assert !row_matches(ev, Filter.Contains { field: Field.Body, needle: "reset by", ci: false }, b, 1, no_rx)
+    assert row_matches(ev, Filter.Token { field: Field.Body, token: "42" }, b, 0, no_rx)
+    assert !row_matches(ev, Filter.Token { field: Field.Body, token: "4" }, b, 0, no_rx)
+    assert row_matches(ev, Filter.Prefix { field: Field.Body, needle: "user ", ci: false }, b, 0, no_rx)
+    assert row_matches(ev, Filter.IdEq { field: Field.TraceId, id: b"0123456789abcdef" }, b, 0, no_rx)
+    assert !row_matches(ev, Filter.Exists(Field.TraceId), b, 1, no_rx)
+    let both = Filter.And([
+        Filter.Cmp { field: Field.Service, op: Op.Eq, value: Value.Str("api") }
+        Filter.Cmp { field: Field.Ts, op: Op.Ge, value: Value.Int(100) }
+    ])
+    assert row_matches(ev, both, b, 0, no_rx)
+    assert !row_matches(ev, both, b, 1, no_rx)
+}
+
+test "rewind drops rows added after a mark" {
+    let rb = RowBuilder.new()
+    rb.push_record(Record { ts: 5, body: "keep" })
+    let m = rb.mark()
+    rb.push_record(Record { ts: 1, body: "drop", attrs: [Attr { key: "k", val: Value.Int(1) }] })
+    rb.rewind(m)
+    rb.push_record(Record { ts: 9, body: "also keep" })
+    let b = rb.finish()
+    assert b.len() == 2
+    assert b.min_ts == 5 && b.max_ts == 9
+    assert b.record(1).body == "also keep"
+}

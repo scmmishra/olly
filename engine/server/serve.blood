@@ -1,0 +1,220 @@
+namespace olly.server
+
+// Routes, layers, background loops and shutdown.
+
+priv const R_LOGS: u32 = 0
+priv const R_TRACES: u32 = 1
+priv const R_NDJSON: u32 = 2
+priv const R_QUERY: u32 = 3
+priv const R_TRACE: u32 = 4
+priv const R_CANCEL: u32 = 5
+priv const R_TAIL: u32 = 6
+priv const R_HEALTH: u32 = 7
+priv const R_READY: u32 = 8
+priv const R_METRICS: u32 = 9
+priv const R_STATS: u32 = 10
+
+/// Largest query JSON.
+priv const MAX_QUERY_BODY: u64 = 1_048_576
+/// Bodies are buffered before a handler runs, so this also bounds memory held by idle uploads.
+priv const MAX_CONNS: u64 = 1024
+priv const MAX_REQUEST_HEADERS: u64 = 100
+/// Requests waiting for a worker, per worker. More get 503.
+priv const QUEUE_PER_WORKER: u64 = 4
+
+priv const TICK_MS: i64 = 200
+priv const PUMP_MS: i64 = 25
+/// Reading the process RSS once a second is enough.
+priv const RSS_EVERY: u64 = 40
+
+pub layer Api: http.Exchange needs { olly.engine.Engine, State, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let upload = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(MAX_BODY) } }
+        b.add(.Post, "/v1/logs", R_LOGS, upload)?
+        b.add(.Post, "/v1/traces", R_TRACES, upload)?
+        b.add(.Post, "/v1/ndjson", R_NDJSON, upload)?
+        b.add(.Post, "/query", R_QUERY, http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(MAX_QUERY_BODY) } })?
+        b.add(.Get, "/trace/{trace_id}", R_TRACE, http.RoutePolicy { body_plan: .Worker {} })?
+        b.add(.Post, "/query/{id}/cancel", R_CANCEL)?
+        b.add(.Post, "/tail", R_TAIL, http.RoutePolicy { body_plan: .Buffer { max_bytes: .Some(MAX_QUERY_BODY) } })?
+        b.add(.Get, "/healthz", R_HEALTH)?
+        b.add(.Get, "/readyz", R_READY)?
+        b.add(.Get, "/metrics", R_METRICS)?
+        b.add(.Get, "/stats", R_STATS)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if ingest_route(req.route_id) is .Some(route) {
+            if ingest_gate(route, req) is .Some(refusal) { return .Reply(refusal) }
+        }
+        .Proceed
+    }
+
+    /// Worker routes only come here when no worker pool is wired, as in tests.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        match req.route_id {
+            R_CANCEL => .Reply(cancel(req))
+            R_TAIL => tail_open(meta.conn_id, req)
+            R_HEALTH => .Reply(http.Response.text(200, "ok\n"))
+            R_READY => .Reply(ready())
+            R_METRICS => .Reply(metrics())
+            R_STATS => .Reply(json_response(200, stats_json(olly.engine.Engine.stats())))
+            _ => .Reply(work(req))
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == R_TAIL { tail_closed(meta.conn_id) }
+    }
+}
+
+pub layer Work: http.WorkerHandler needs { olly.engine.Engine, State, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(work(req)) }
+}
+
+priv fn ingest_route(id: u32) -> Option<IngestRoute> {
+    match id {
+        R_LOGS => .Some(IngestRoute.Logs)
+        R_TRACES => .Some(IngestRoute.Traces)
+        R_NDJSON => .Some(IngestRoute.Ndjson)
+        _ => .None
+    }
+}
+
+/// The routes that read bodies, wait for the disk or burn CPU.
+priv fn work(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
+    if ingest_route(req.route_id) is .Some(route) { return ingest(route, req) }
+    match req.route_id {
+        R_QUERY => query(req)
+        R_TRACE => trace(req)
+        _ => http.Response.status(404)
+    }
+}
+
+priv fn ready() -> http.Response needs { olly.engine.Engine, State } {
+    if State.stopping() { return http.Response.text(503, "shutting down\n") }
+    if olly.engine.Engine.stats().read_only { return http.Response.text(503, "read only\n") }
+    http.Response.text(200, "ready\n")
+}
+
+priv fn metrics() -> http.Response needs { olly.engine.Engine, State } {
+    let text = metrics_text(olly.engine.Engine.stats(), State.counters())
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move text)).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
+// ---- background loops ----
+
+/// Drives the engine's background work until the scope is cancelled.
+priv fn tick_loop() needs { olly.engine.Engine, State, std.tasks.Tasks, std.sys.Stdio } {
+    let failing = false
+    loop {
+        std.tasks.sleep(std.time.millis(TICK_MS)) catch { std.tasks.Cancelled { .. } => break }
+        try {
+            let _ = olly.engine.Engine.tick()?
+            failing = false
+        } catch {
+            std.sys.IoError { path, kind } => {
+                State.count_tick_failure()
+                // A full disk fails every tick. One line per outage is enough.
+                if !failing { std.sys.Stdio.eprintln("background work failed: $path: $kind") }
+                failing = true
+            }
+        }
+    }
+}
+
+/// Feeds the tail streams, and keeps the numbers that the request gate reads fresh.
+priv fn pump_loop(server: http.ServerHandle) needs { olly.engine.Engine, State, http.SseHub, std.tasks.Tasks } {
+    let round: u64 = 0
+    loop {
+        std.tasks.sleep(std.time.millis(PUMP_MS)) catch { std.tasks.Cancelled { .. } => break }
+        if server.is_stopping() { State.begin_stop() }
+        State.set_memtable_bytes(olly.engine.Engine.stats().memtable_bytes)
+        if round % RSS_EVERY == 0 { State.set_rss(std.perf.rss_bytes() ?? 0) }
+        round += 1
+        pump_tails()
+    }
+}
+
+/// Stops every running query. Repeats, because a query may not have reached the engine yet.
+priv fn cancel_queries() needs { olly.engine.Engine, State, std.tasks.Tasks } {
+    loop {
+        let ids = State.running_queries()
+        if ids.len() == 0 { break }
+        for id in ids { olly.engine.Engine.cancel(id) }
+        std.tasks.sleep(std.time.millis(PUMP_MS)) catch { std.tasks.Cancelled { .. } => break }
+    }
+}
+
+// ---- entry ----
+
+/// The HTTP loop stopped on its own.
+pub struct Broken {
+    pub msg: str
+}
+
+/// Serves until SIGTERM or SIGINT, then drains and returns.
+pub fn serve(s: Settings) needs {
+    olly.engine.Engine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random
+} fails { std.sys.IoError, http.WorkerLimitExceeded, Broken } {
+    let signals = std.sys.Signals.open([.Int, .Term])?       // before any fork, so every thread inherits the mask
+    defer signals.close() ?? ()
+    let workers = if s.workers != 0 { s.workers } else { std.num.max(std.tasks.Tasks.width() * 2, 2) }
+    let max_queries = if s.max_queries != 0 { s.max_queries } else { std.num.max(workers / 2, 1) }
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        workers
+        offload: http.OffloadOptions { max_in_flight: workers * QUEUE_PER_WORKER }
+        max_response_bytes: MAX_ANSWER + 65_536
+    })?
+    defer pool.release()
+    provide {
+        http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: TAIL_PENDING_FRAMES })
+        State.Live(s.max_memory_bytes, s.lookback_ns, max_queries)
+        Api, Work, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None
+    } {
+        run(s, pool, signals)?
+    }
+}
+
+priv fn run(s: Settings, pool: http.WorkerPool, signals: std.sys.SignalWatcher) needs {
+    olly.engine.Engine, State, http.Exchange, http.WorkerHandler, http.WorkerLane, http.SseHub, http.Ticker, http.PipeLane
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio
+} fails { std.sys.IoError, Broken } {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+        addr: s.addr
+        port: s.port
+        config: http.Config { max_body: MAX_BODY, max_headers: MAX_REQUEST_HEADERS }
+        max_conns: MAX_CONNS
+        drain_ms: s.shutdown_ms
+    })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("olly listening on ${address_text(s.addr)}:${handle.port()}")
+    let broke = scope {
+        let stop = std.tasks.scope_token()
+        let workers = fork { pool.run() }
+        let ticks = fork { tick_loop() }
+        let pump = fork { pump_loop(handle) }
+        let broke: Option<str> = try {
+            server.run_on_signals(signals)?
+            .None
+        } catch {
+            std.sys.IoError { path, kind } => .Some("$path: $kind")
+            e => .Some("bad routes: $e")
+        }
+        State.begin_stop()
+        pool.close()
+        // The drain time is over. Queries poll for cancellation, so the workers can be joined.
+        cancel_queries()
+        stop.cancel()
+        workers.join_ok()
+        ticks.join_ok()
+        pump.join_ok()
+        broke
+    }
+    if broke is .Some(msg) { fail Broken { msg } }
+}
+
+priv fn address_text(a: u32) -> str {
+    "${a >> 24}.${(a >> 16) & 255}.${(a >> 8) & 255}.${a & 255}"
+}

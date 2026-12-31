@@ -1,0 +1,199 @@
+namespace olly.bench
+
+/// One run of `ollybench query`.
+@derive(Copy)
+pub struct QueryPlan {
+    pub target: Target
+    /// Runs of each query. Run `k` uses the parameters of run number `first_run + k`.
+    pub runs: u64
+    pub first_run: u64
+    pub concurrency: u64
+}
+
+/// The outcome of one request.
+@derive(Copy)
+priv struct Sample {
+    query: u64
+    ns: u64 = 0
+    results: u64 = 0
+    /// Replies of 503 or 429 before the final one.
+    busy: u64 = 0
+    failed: bool = false
+    /// The answer lacks rows that must be there.
+    wrong: bool = false
+}
+
+priv const MAX_BUSY: u64 = 60
+
+pub struct QueryReport {
+    pub json: str
+    pub ok: bool
+}
+
+/// Runs the queries of a suite, or of all suites, and reports latencies per query.
+pub fn run_queries(c: Corpus, suite: str, p: QueryPlan) -> QueryReport needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let chosen: Vec<u64> = []
+    for i in 0..QUERIES.len() {
+        if suite == "all" || QUERIES[i].suite == suite { chosen.push(i) }
+    }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let printed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let start = std.perf.now_ns()
+    let parts = std.tasks.run_workers(p.concurrency) { _ => query_worker(c, chosen, p, next, printed) }
+    let secs = seconds_since(start)
+    let ok = true
+    let list = ""
+    for q in chosen {
+        let samples: Vec<Sample> = []
+        for part in parts {
+            for s in part {
+                if s.query == q { samples.push(s) }
+            }
+        }
+        for s in samples { ok = ok && !s.failed && !s.wrong }
+        if list.len() > 0 { list.push(",") }
+        list.push(query_json(q, samples))
+    }
+    let o = JsonOut.new()
+    o.int("concurrency", p.concurrency)
+    o.num("seconds", secs)
+    o.raw("queries", "[$list]")
+    QueryReport { json: o.finish(), ok }
+}
+
+priv fn query_json(q: u64, samples: [Sample]) -> str {
+    let ns: Vec<u64> = []
+    let results: u64 = 0
+    let failed: u64 = 0
+    let wrong: u64 = 0
+    let busy: u64 = 0
+    for s in samples {
+        busy += s.busy
+        if s.failed {
+            failed += 1
+            continue
+        }
+        ns.push(s.ns)
+        results += s.results
+        if s.wrong { wrong += 1 }
+    }
+    let o = JsonOut.new()
+    o.text("suite", QUERIES[q].suite)
+    o.text("name", QUERIES[q].name)
+    o.int("runs", samples.len())
+    o.int("errors", failed)
+    o.int("wrong_results", wrong)
+    o.int("busy_retries", busy)
+    o.num("mean_results", per(results, ns.len()))
+    put_latency(mut o, mut ns)
+    o.finish()
+}
+
+priv fn print_first(printed: std.sync.Atomic<bool>, msg: str) needs { std.sys.Stdio } {
+    if !printed.swap(true, std.sync.Ordering.Relaxed) { std.sys.Stdio.eprintln("ollybench: first error: $msg") }
+}
+
+priv fn query_worker(
+    c: Corpus, chosen: [u64], p: QueryPlan, next: std.sync.Atomic<u64>, printed: std.sync.Atomic<bool>,
+) -> Vec<Sample> needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let out: Vec<Sample> = []
+    let conn = Conn.open(p.target) catch {
+        NoReply { why } => {
+            print_first(printed, why)
+            // Every query this worker would have taken fails.
+            loop {
+                let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                if k >= chosen.len() * p.runs { return out }
+                out.push(Sample { query: chosen[k / p.runs], failed: true })
+            }
+        }
+    }
+    loop {
+        let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if k >= chosen.len() * p.runs { break }
+        let q = chosen[k / p.runs]
+        let (_, req) = c.query(QUERIES[q].kind, p.first_run + k % p.runs)
+        out.push(run_one(q, req, mut conn, printed))
+    }
+    conn.close()
+    out
+}
+
+priv fn run_one(q: u64, req: Request, mut conn: Conn, printed: std.sync.Atomic<bool>) -> Sample needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let s = Sample { query: q, failed: true }
+    let name = QUERIES[q].name
+    let headers = if req.method == "POST" { "Content-Type: application/json\r\n" } else { "" }
+    while s.busy <= MAX_BUSY {
+        let sent = std.perf.now_ns()
+        let reply = conn.request(req.method, req.path, headers, req.body) catch {
+            NoReply { why } => {
+                print_first(printed, "$name: $why")
+                // When this fails, the next request fails too, and that one is counted.
+                conn.reopen() catch { NoReply { .. } => () }
+                return s
+            }
+        }
+        s.ns = std.perf.now_ns() - sent
+        if is_backpressure(reply.status) {
+            s.busy += 1
+            std.tasks.sleep(retry_wait(reply)) catch { _ => return s }
+            continue
+        }
+        if reply.status != 200 {
+            print_first(printed, "$name: HTTP ${reply.status}: ${excerpt(reply.body)}")
+            return s
+        }
+        let got = count_results(reply.body) catch {
+            std.json.Bad { at, .. } => {
+                print_first(printed, "$name: the answer is not valid JSON at byte $at")
+                return s
+            }
+        }
+        s.failed = false
+        s.results = got.rows + got.spans + got.groups
+        s.wrong = got.rows + got.groups < req.min_rows
+        if req.spans is .Some(want) {
+            // The endpoint has a list of its own for spans. A row query has only `rows`.
+            let spans = if req.method == "GET" { got.spans } else { got.rows }
+            s.wrong = spans != want
+        }
+        if s.wrong { print_first(printed, "$name: wrong number of results, ${s.results}: ${excerpt(req.body)} ${req.path}") }
+        return s
+    }
+    print_first(printed, "$name: gave up after 503 replies")
+    s
+}
+
+@derive(Copy)
+priv struct Counts {
+    /// Members of `rows` and `logs`.
+    rows: u64 = 0
+    spans: u64 = 0
+    groups: u64 = 0
+}
+
+/// Counts the results in the answer of `/query` or `/trace/{id}`.
+priv fn count_results(body: [u8]) -> Counts fails { std.json.Bad } {
+    let c = Counts {}
+    let p = std.json.Pull.new(body)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        let rows = std.json.key_eq(k, "rows") || std.json.key_eq(k, "logs")
+        let spans = std.json.key_eq(k, "spans")
+        let groups = std.json.key_eq(k, "groups")
+        if !(p.peek_kind()? is .Array) {
+            p.skip_value()?
+            continue
+        }
+        let n: u64 = 0
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            p.skip_value()?
+            n += 1
+        }
+        if rows { c.rows += n }
+        if spans { c.spans += n }
+        if groups { c.groups += n }
+    }
+    c
+}

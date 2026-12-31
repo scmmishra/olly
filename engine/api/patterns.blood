@@ -1,0 +1,31 @@
+namespace olly.api
+
+/// Why a query was refused. `msg` is written for the person who sent the query.
+pub struct BadQuery {
+    pub msg: str
+}
+
+/// The compiled regexes of one query, indexed like `Query.patterns`.
+pub struct Patterns {
+    priv ms: Vec<regex.Matcher>
+}
+
+/// Compiles every pattern. User patterns get the runtime budget: large ones fall back to a slower matcher.
+pub fn Patterns.compile(sources: [str]) -> Patterns fails { BadQuery } {
+    let ms: Vec<regex.Matcher> = []
+    for src in sources {
+        ms.push(compile_one(src)?)
+    }
+    Patterns { ms }
+}
+
+priv fn compile_one(src: str) -> regex.Matcher fails { BadQuery } {
+    regex.Matcher.compile(src, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail BadQuery { msg: "bad regex \"$src\": $why" }
+    }
+}
+
+/// True when pattern `re` matches somewhere in `s`.
+pub fn Patterns.matches(p: Patterns, re: u32, s: [u8]) -> bool {
+    p.ms[re.to_u64()].is_match_bytes_at(s, 0)
+}

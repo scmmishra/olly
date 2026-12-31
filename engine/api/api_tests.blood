@@ -1,0 +1,390 @@
+namespace olly.api
+
+const FULL: str = """
+{
+  "signal": "logs",
+  "start": 0,
+  "end": 1767139200000000000,
+  "filter": {"and": [
+    {"eq": ["service", "api"]},
+    {"gte": ["http.status_code", 500]},
+    {"in": ["severity_text", ["ERROR", "FATAL"]]},
+    {"exists": "trace_id"},
+    {"contains": ["body", "Timeout"]},
+    {"icontains": ["body", "TimeOut É"]},
+    {"prefix": ["body", "GET "]},
+    {"iprefix": ["body", "GET "]},
+    {"token": ["body", "ERROR"]},
+    {"regex": ["body", "user_[0-9]+"]},
+    {"not": {"eq": ["env", "dev"]}},
+    {"or": [{"lt": ["duration", 1000]}, {"ne": ["ok", true]}]}
+  ]},
+  "order": "asc",
+  "limit": 7,
+  "cursor": "1767139199000000000:42",
+  "group_by": ["service", {"bucket": 60000000000}, "env"],
+  "aggs": [{"fn": "count"}, {"fn": "avg", "field": "duration"}, {"fn": "quantile", "field": "duration", "q": 0.99}],
+  "timeout_ms": 5000,
+  "max_memory_bytes": 268435456,
+  "id": 18446744073709551615
+}
+"""
+
+// ---- helpers ----
+
+priv fn parses(json: str) -> bool { (try parse_query(json)).is_ok() }
+
+/// The refusal message, or "" when the query parses.
+priv fn refusal(json: str) -> str {
+    try {
+        let _ = parse_query(json)?
+        ""
+    } catch { BadQuery { msg } => msg.clone() }
+}
+
+priv fn refused(json: str, part: str) -> bool {
+    let msg = refusal(json)
+    msg.len() > 0 && msg.contains(part)
+}
+
+/// Refusal message of a logs query with this filter.
+priv fn bad_filter(filter: str, part: str) -> bool { refused("{\"signal\":\"logs\",\"filter\":$filter}", part) }
+
+priv fn filter_query(signal: str, filter: str) -> olly.core.Query fails { BadQuery } {
+    parse_query("{\"signal\":\"$signal\",\"filter\":$filter}")?
+}
+
+priv fn written(q: olly.core.Query) -> str {
+    let out = std.bytes.Bytes.new()
+    query_to_json(q, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// `v` as text that tells every kind apart: `s:x`, `i:1`, `f:1.0`, `b:true`.
+priv fn tagged(v: olly.core.Value) -> str {
+    match v {
+        .Str(s) => "s:$s"
+        .Int(i) => "i:$i"
+        .Float(f) => {
+            let s = "f:"
+            std.text.push_f64_shortest(mut s, f)
+            s
+        }
+        .Bool(b) => "b:$b"
+    }
+}
+
+/// The value of `{"eq": ["k", <json>]}` as tagged text.
+priv fn typed(json: str) -> str fails { BadQuery } {
+    let q = filter_query("logs", "{\"eq\":[\"k\",$json]}")?
+    if q.filter is .Cmp { value, .. } { tagged(value) } else { "not a comparison" }
+}
+
+/// The field a name resolves to.
+priv fn field_of(signal: str, name: str) -> olly.core.Field fails { BadQuery } {
+    let q = filter_query(signal, "{\"exists\":\"$name\"}")?
+    if q.filter is .Exists(f) { f } else { fail BadQuery { msg: "not exists" } }
+}
+
+// ---- parsing ----
+
+test "a full query parses into every node" {
+    let q = parse_query(FULL)?
+    assert q.signal is .Logs
+    assert q.start == 0 && q.end == 1767139200000000000
+    assert !q.order_desc && q.limit == 7
+    assert q.cursor == .Some(olly.core.Cursor { ts: 1767139199000000000, seq: 42 })
+    assert q.timeout_ms == 5000 && q.max_memory_bytes == 268435456 && q.id == std.u64.MAX
+    assert q.keys.len() == 3
+    assert q.keys[0] == "http.status_code" && q.keys[1] == "env" && q.keys[2] == "ok"
+    assert q.patterns.len() == 1 && q.patterns[0] == "user_[0-9]+"
+    let .And(parts) = q.filter else { fail BadQuery { msg: "not and" } }
+    assert parts.len() == 12
+    assert parts[0] is .Cmp { field: .Service, op: .Eq, value: .Str("api") }
+    assert parts[1] is .Cmp { field: .Attr(0), op: .Ge, value: .Int(500) }
+    assert parts[2] is .In { field: .Name, .. }
+    assert parts[3] is .Exists(.TraceId)
+    assert parts[4] is .Contains { field: .Body, needle: "Timeout", ci: false }
+    assert parts[5] is .Contains { field: .Body, needle: "timeout É", ci: true }
+    assert parts[6] is .Prefix { field: .Body, needle: "GET ", ci: false }
+    assert parts[7] is .Prefix { field: .Body, needle: "get ", ci: true }
+    assert parts[8] is .Token { field: .Body, token: "error" }
+    assert parts[9] is .Regex { field: .Body, re: 0 }
+    assert parts[10] is .Not(_)
+    assert parts[11] is .Or(_)
+}
+
+test "aggregation keys parse" {
+    let q = parse_query(FULL)?
+    assert q.group_by.len() == 3 && q.aggs.len() == 3
+    assert q.group_by[0] is .Field(.Service)
+    assert q.group_by[1] is .Bucket(60000000000)
+    assert q.group_by[2] is .Field(.Attr(1))
+    assert q.aggs[0].func is .Count && q.aggs[0].field.is_none()
+    assert q.aggs[1].func is .Avg && q.aggs[1].field == .Some(olly.core.Field.Dur)
+    assert q.aggs[2].func is .Quantile && q.aggs[2].q == 0.99
+}
+
+test "defaults apply when only the signal is given" {
+    let q = parse_query("{\"signal\":\"traces\"}")?
+    assert q.signal is .Traces && q.filter is .True
+    assert q.start == 0 && q.end == std.i64.MAX && q.order_desc && q.limit == 100
+    assert q.cursor.is_none() && q.aggs.len() == 0 && q.group_by.len() == 0 && q.id == 0
+}
+
+test "every comparison operator and aggregate name parses" {
+    assert filter_query("logs", "{\"eq\":[\"a\",1]}")?.filter is .Cmp { op: .Eq, .. }
+    assert filter_query("logs", "{\"ne\":[\"a\",1]}")?.filter is .Cmp { op: .Ne, .. }
+    assert filter_query("logs", "{\"lt\":[\"a\",1]}")?.filter is .Cmp { op: .Lt, .. }
+    assert filter_query("logs", "{\"lte\":[\"a\",1]}")?.filter is .Cmp { op: .Le, .. }
+    assert filter_query("logs", "{\"gt\":[\"a\",1]}")?.filter is .Cmp { op: .Gt, .. }
+    assert filter_query("logs", "{\"gte\":[\"a\",1]}")?.filter is .Cmp { op: .Ge, .. }
+    let q = parse_query("{\"signal\":\"logs\",\"aggs\":[{\"fn\":\"count\",\"field\":\"x\"},{\"fn\":\"count_distinct\",\"field\":\"x\"},{\"fn\":\"sum\",\"field\":\"x\"},{\"field\":\"x\",\"fn\":\"min\"},{\"fn\":\"max\",\"field\":\"x\"}]}")?
+    assert q.aggs[0].func is .Count && q.aggs[0].field.is_some()
+    assert q.aggs[1].func is .CountDistinct && q.aggs[2].func is .Sum
+    assert q.aggs[3].func is .Min && q.aggs[4].func is .Max
+}
+
+test "field aliases depend on the signal, also when the signal comes last" {
+    assert field_of("logs", "severity_number")? is .Num1
+    assert field_of("logs", "severity_text")? is .Name
+    assert field_of("logs", "kind")? is .Attr(_)
+    assert field_of("logs", "status_message")? is .Attr(_)
+    assert field_of("traces", "kind")? is .Num1
+    assert field_of("traces", "status_code")? is .Num2
+    assert field_of("traces", "span_name")? is .Name
+    assert field_of("traces", "status_message")? is .Body
+    assert field_of("traces", "severity_text")? is .Attr(_)
+    let q = parse_query("{\"filter\":{\"exists\":\"kind\"},\"signal\":\"traces\"}")?
+    assert q.filter is .Exists(.Num1)
+}
+
+test "shared field names work for both signals" {
+    let both: [str; 2] = ["logs", "traces"]
+    for s in both {
+        assert field_of(s, "ts")? is .Ts
+        assert field_of(s, "duration")? is .Dur
+        assert field_of(s, "num1")? is .Num1
+        assert field_of(s, "num2")? is .Num2
+        assert field_of(s, "trace_id")? is .TraceId
+        assert field_of(s, "span_id")? is .SpanId
+        assert field_of(s, "parent_span_id")? is .ParentId
+        assert field_of(s, "service")? is .Service
+        assert field_of(s, "resource.service.name")? is .Service
+        assert field_of(s, "name")? is .Name
+        assert field_of(s, "body")? is .Body
+        assert field_of(s, "Body")? is .Attr(_)
+    }
+}
+
+test "json numbers are typed by their spelling" {
+    assert typed("1")? == "i:1"
+    assert typed("-9223372036854775808")? == "i:-9223372036854775808"
+    assert typed("9223372036854775807")? == "i:9223372036854775807"
+    assert typed("9223372036854775808")? == "f:9.223372036854776e18"
+    assert typed("1.0")? == "f:1.0"
+    assert typed("1e2")? == "f:100.0"
+    assert typed("1E2")? == "f:100.0"
+    assert typed("-0.5")? == "f:-0.5"
+    assert typed("true")? == "b:true"
+    assert typed("\"1\"")? == "s:1"
+    assert typed("\"\\u00e9\\n\\ud83d\\ude80\"")? == "s:é\n🚀"
+}
+
+test "id filters use raw bytes" {
+    let hex = "00112233445566778899aAbBcCdDeEfF"
+    let raw: Vec<u8> = b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff"
+    let eq = filter_query("logs", "{\"eq\":[\"trace_id\",\"$hex\"]}")?
+    let .IdEq { field, id } = eq.filter else { fail BadQuery { msg: "not id eq" } }
+    assert field is .TraceId && id == raw
+    let ne = filter_query("logs", "{\"ne\":[\"span_id\",\"0011223344556677\"]}")?
+    let .And(parts) = ne.filter else { fail BadQuery { msg: "not and" } }
+    assert parts.len() == 2 && parts[0] is .Exists(.SpanId)
+    let .Not(inner) = parts[1] else { fail BadQuery { msg: "not not" } }
+    assert inner.view() is .IdEq { field: .SpanId, .. }
+    let any = filter_query("traces", "{\"in\":[\"parent_span_id\",[\"0011223344556677\",\"8899aabbccddeeff\"]]}")?
+    let .Or(ids) = any.filter else { fail BadQuery { msg: "not or" } }
+    assert ids.len() == 2 && ids[1] is .IdEq { field: .ParentId, .. }
+}
+
+// ---- refusals ----
+
+test "bad top-level input is refused with a clear message" {
+    assert refused("", "invalid JSON")
+    assert refused("[]", "must be a JSON object")
+    assert refused("{}", "\"signal\" is required")
+    assert refused("{\"signal\":\"metrics\"}", "unknown signal")
+    assert refused("{\"signal\":1}", "must be a string")
+    assert refused("{\"signal\":\"logs\"} x", "")
+    assert refused("{\"signal\":\"logs\"}{}", "after the query object")
+    assert refused("{\"signal\":\"logs\",\"nope\":1}", "unknown key \"nope\"")
+    assert refused("{\"signal\":\"logs\",\"limit\":1,\"limit\":2}", "appears twice")
+    assert refused("{\"signal\":\"logs\",\"limit\":-1}", "\"limit\" must be between 0")
+    assert refused("{\"signal\":\"logs\",\"limit\":1.5}", "must be an integer")
+    assert refused("{\"signal\":\"logs\",\"limit\":\"5\"}", "must be an integer")
+    assert refused("{\"signal\":\"logs\",\"start\":9223372036854775808}", "does not fit")
+    assert refused("{\"signal\":\"logs\",\"order\":\"up\"}", "unknown order")
+    assert refused("{\"signal\":\"logs\",\"id\":-1}", "\"id\" must be between 0")
+    assert refused("{\"signal\":\"logs\",\"id\":\"1\"}", "must be an integer")
+    assert refused("{\"signal\":\"logs\",\"filter\":null}", "must be an object")
+}
+
+test "bad cursors are refused" {
+    assert refused("{\"signal\":\"logs\",\"cursor\":\"12\"}", "<ts>:<seq>")
+    assert refused("{\"signal\":\"logs\",\"cursor\":\":\"}", "bad timestamp")
+    assert refused("{\"signal\":\"logs\",\"cursor\":\"1:\"}", "bad sequence")
+    assert refused("{\"signal\":\"logs\",\"cursor\":\"1:-2\"}", "bad sequence")
+    assert refused("{\"signal\":\"logs\",\"cursor\":\"1:2:3\"}", "bad sequence")
+    assert refused("{\"signal\":\"logs\",\"cursor\":5}", "must be a string")
+    assert parse_query("{\"signal\":\"logs\",\"cursor\":\"-5:0\"}")?.cursor == .Some(olly.core.Cursor { ts: -5, seq: 0 })
+}
+
+test "bad filters are refused" {
+    assert bad_filter("{}", "one operator")
+    assert bad_filter("[]", "must be an object")
+    assert bad_filter("{\"like\":[\"a\",1]}", "unknown filter operator")
+    assert bad_filter("{\"exists\":\"a\",\"not\":{\"exists\":\"b\"}}", "only one operator")
+    assert bad_filter("{\"eq\":[\"a\"]}", "needs [field, value]")
+    assert bad_filter("{\"eq\":[]}", "needs [field, value]")
+    assert bad_filter("{\"eq\":[\"a\",1,2]}", "takes only")
+    assert bad_filter("{\"eq\":\"a\"}", "must be an array")
+    assert bad_filter("{\"eq\":[1,\"a\"]}", "must be a string")
+    assert bad_filter("{\"eq\":[\"a\",null]}", "a string, a number or a boolean")
+    assert bad_filter("{\"in\":[\"a\",1]}", "must be an array")
+    assert bad_filter("{\"in\":[\"a\",[[1]]]}", "a string, a number or a boolean")
+    assert bad_filter("{\"and\":{\"exists\":\"a\"}}", "must be an array")
+    assert bad_filter("{\"contains\":[\"body\",5]}", "must be a string")
+    assert bad_filter("{\"exists\":[\"a\"]}", "must be a string")
+}
+
+test "bad ids and regexes are refused" {
+    assert bad_filter("{\"eq\":[\"trace_id\",\"abcd\"]}", "32 hex digits")
+    assert bad_filter("{\"eq\":[\"span_id\",\"\"]}", "16 hex digits")
+    assert bad_filter("{\"eq\":[\"span_id\",\"zz11223344556677\"]}", "not a hex string")
+    assert bad_filter("{\"eq\":[\"span_id\",5]}", "must be a string")
+    assert bad_filter("{\"lt\":[\"span_id\",\"0011223344556677\"]}", "id field")
+    assert bad_filter("{\"contains\":[\"trace_id\",\"00\"]}", "id field")
+    assert bad_filter("{\"regex\":[\"body\",\"(a\"]}", "bad regex")
+    assert bad_filter("{\"regex\":[\"body\",\"(a)\\\\1\"]}", "bad regex")
+}
+
+test "bad aggregations are refused" {
+    assert refused(group_query("[{\"bucket\":0}]"), "greater than 0")
+    assert refused(group_query("[{\"bucket\":-5}]"), "greater than 0")
+    assert refused(group_query("[{\"bucket\":1.5}]"), "must be an integer")
+    assert refused(group_query("[{\"width\":5}]"), "bucket")
+    assert refused(group_query("[{\"bucket\":5,\"x\":1}]"), "bucket")
+    assert refused(group_query("[5]"), "a group key must be")
+    assert refused(agg_query("{\"fn\":\"sum\"}"), "needs a \"field\"")
+    assert refused(agg_query("{\"fn\":\"median\",\"field\":\"a\"}"), "unknown aggregate function")
+    assert refused(agg_query("{\"field\":\"a\"}"), "needs \"fn\"")
+    assert refused(agg_query("{\"fn\":\"quantile\",\"field\":\"a\"}"), "needs \"q\"")
+    assert refused(agg_query("{\"fn\":\"quantile\",\"field\":\"a\",\"q\":1.01}"), "between 0 and 1")
+    assert refused(agg_query("{\"fn\":\"quantile\",\"field\":\"a\",\"q\":-0.1}"), "between 0 and 1")
+    assert refused(agg_query("{\"fn\":\"quantile\",\"field\":\"a\",\"q\":\"0.5\"}"), "must be a number")
+    assert refused(agg_query("{\"fn\":\"avg\",\"field\":\"a\",\"q\":0.5}"), "only for")
+    assert refused(agg_query("{\"fn\":\"count\",\"where\":1}"), "unknown key")
+    assert refused(agg_query("{\"fn\":\"count\",\"fn\":\"count\"}"), "appears twice")
+}
+
+priv fn group_query(keys: str) -> str { "{\"signal\":\"logs\",\"aggs\":[{\"fn\":\"count\"}],\"group_by\":$keys}" }
+
+priv fn agg_query(agg: str) -> str { "{\"signal\":\"logs\",\"aggs\":[$agg]}" }
+
+test "a truncated query is refused at every byte offset" {
+    let full: Vec<u8> = std.bytes.of_str(FULL.trim())
+    assert parses(FULL)
+    for n in 0..full.len() {
+        assert (try parse_query(full.view_of()[..n])).is_err()
+    }
+}
+
+test "damaged bytes never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..300 {
+        let bytes: Vec<u8> = std.bytes.of_str(FULL)
+        for _ in 0..r.range_u64(1, 4) { bytes[r.below(bytes.len())] = r.below(256).to_u8() }
+        // Some changes leave a valid query, for example inside a string. Then it must also write back.
+        if (try parse_query(bytes)).ok() is .Some(q) { assert parses(written(q)) }
+    }
+}
+
+test "deep nesting is refused, not a stack overflow" {
+    let text = "{\"signal\":\"logs\",\"filter\":"
+    for _ in 0..50000 { text.push("{\"not\":") }
+    assert !parses(text)
+}
+
+// ---- writing ----
+
+test "query_to_json reads back as the same query" {
+    let q = parse_query(FULL)?
+    let text = written(q)
+    let back = parse_query(text)?
+    assert written(back) == text
+    assert text.contains("\"id\":18446744073709551615")
+    assert !written(olly.core.Query {}).contains("\"id\"")
+    assert back.keys == q.keys && back.patterns == q.patterns
+}
+
+priv fn rows_json(signal: olly.core.Signal, res: olly.core.RowsResult) -> str {
+    let out = std.bytes.Bytes.new()
+    rows_to_json(signal, res, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "log rows use log names and leave missing fields out" {
+    let res = olly.core.RowsResult {
+        rows: [
+            olly.core.Record {
+                ts: 1, seq: 7, num1: 9, service: "api", name: "INFO", body: "a \"b\"\n\\ \u{1} é🚀",
+                trace_id: b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\xff", span_id: b"\x01\x02\x03\x04\x05\x06\x07\x08",
+                attrs: [
+                    olly.core.Attr { key: "http.status_code", val: olly.core.Value.Int(200) }
+                    olly.core.Attr { key: "k\"1", val: olly.core.Value.Float(2.0) }
+                    olly.core.Attr { key: "n", val: olly.core.Value.Float(std.f64.NAN) }
+                    olly.core.Attr { key: "ok", val: olly.core.Value.Bool(false) }
+                ]
+            }
+            olly.core.Record { ts: -2, seq: 8 }
+        ]
+        next: .Some(olly.core.Cursor { ts: -2, seq: 8 })
+    }
+    let text = rows_json(olly.core.Signal.Logs, res)
+    assert text == "{\"rows\":[{\"ts\":1,\"seq\":7,\"service\":\"api\",\"severity_number\":9,\"severity_text\":\"INFO\",\"body\":\"a \\\"b\\\"\\n\\\\ \\u0001 é🚀\",\"trace_id\":\"000102030405060708090a0b0c0d0eff\",\"span_id\":\"0102030405060708\",\"attributes\":{\"http.status_code\":200,\"k\\\"1\":2.0,\"n\":null,\"ok\":false}},{\"ts\":-2,\"seq\":8,\"severity_number\":0,\"attributes\":{}}],\"next_cursor\":\"-2:8\"}"
+}
+
+test "span rows use span names" {
+    let res = olly.core.RowsResult { rows: [
+        olly.core.Record { ts: 5, seq: 1, dur: 30, num1: 2, num2: 1, service: "db", name: "SELECT", body: "bad", parent_id: b"\x01\x02\x03\x04\x05\x06\x07\x08" }
+    ] }
+    assert rows_json(olly.core.Signal.Traces, res) == "{\"rows\":[{\"ts\":5,\"seq\":1,\"service\":\"db\",\"name\":\"SELECT\",\"kind\":2,\"status_code\":1,\"status_message\":\"bad\",\"duration\":30,\"parent_span_id\":\"0102030405060708\",\"attributes\":{}}]}"
+    assert rows_json(olly.core.Signal.Traces, olly.core.RowsResult {}) == "{\"rows\":[]}"
+}
+
+test "groups and errors are written as documented" {
+    let res = olly.core.GroupsResult { groups: [
+        olly.core.Group {
+            key: [.Some(olly.core.Value.Str("api")), .Some(olly.core.Value.Int(1767139140000000000)), .None]
+            vals: [.Some(12.0), .Some(3.5), .None, .Some(std.f64.INFINITY)]
+        }
+        olly.core.Group { key: [], vals: [] }
+    ] }
+    let out = std.bytes.Bytes.new()
+    groups_to_json(res, mut out)
+    assert out.to_str()? == "{\"groups\":[{\"key\":[\"api\",1767139140000000000,null],\"values\":[12,3.5,null,null]},{\"key\":[],\"values\":[]}]}"
+    out.clear()
+    error_json("bad_query", "no \"x\"\n", mut out)
+    assert out.to_str()? == "{\"error\":{\"code\":\"bad_query\",\"message\":\"no \\\"x\\\"\\n\"}}"
+}
+
+test "patterns match raw bytes anywhere in the value" {
+    let p = Patterns.compile(["user_[0-9]+", "(?i)TIMEOUT", "^$", "(a|b)*a(a|b){20}"])?
+    assert p.matches(0, "x user_42 y") && !p.matches(0, "user_x")
+    assert p.matches(1, "a timeOut b")
+    assert p.matches(2, "") && !p.matches(2, "x")
+    assert p.matches(3, "abababababababababababab") && !p.matches(3, "ab")
+    let torn: Vec<u8> = b"\xff\xfeuser_1\xff"
+    assert p.matches(0, torn)
+    assert (try Patterns.compile(["ok", "("])).is_err()
+}

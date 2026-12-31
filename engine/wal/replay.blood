@@ -1,0 +1,90 @@
+namespace olly.wal
+
+/// How a WAL file ended.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// Every byte belongs to a verified entry.
+    Clean
+    /// The entries after the last completed sync are incomplete. They were never acknowledged.
+    Torn
+    /// Synced data is damaged.
+    Corrupt
+}
+
+pub struct Replay {
+    /// Verified entries in the order they were appended.
+    pub entries: Vec<Entry> = []
+    pub ending: Ending = Ending.Clean
+    /// `Torn` only: the length to cut the file to.
+    pub good_len: u64 = 0
+    /// Damaged stretches found. 0 unless `Corrupt`.
+    pub bad: u64 = 0
+    /// Smallest sequence number that this file proves unused.
+    pub next_seq: u64 = 0
+}
+
+/// Reads the WAL file of generation `gen`. `newest` says that no later WAL file exists: only then can
+/// an incomplete tail be the normal result of a crash.
+pub fn replay(path: str, gen: u64, newest: bool) -> Replay needs { std.sys.Fs } fails { std.sys.IoError } {
+    scan(std.sys.Fs.read(path)?, gen, newest)
+}
+
+/// `replay` over the bytes of a file. Accepts any bytes.
+pub fn scan(d: [u8], gen: u64, newest: bool) -> Replay {
+    let out = Replay {}
+    let first_seq = decode_header(d, gen)
+    out.next_seq = first_seq ?? 0
+    // Offset of the first damaged byte and the number of entries before it.
+    let bad_at: Option<u64> = .None
+    let before_bad: u64 = 0
+    let at = HEADER_LEN
+    if first_seq is .None {
+        at = 0
+    }
+    let corrupt = false
+    while at < d.len() {
+        let next = at
+        if decode_head(d, gen, at) is .Some(h) {
+            if decode_entry(d, at, h) is .Some(e) {
+                if bad_at is .Some(b) && h.sync_at > b { corrupt = true }
+                out.next_seq = std.num.max(out.next_seq, e.rows.base_seq + e.rows.len())
+                out.entries.push(e)
+                next = at + ENTRY_HEAD + h.len
+            }
+        }
+        if next == at {
+            out.bad += 1
+            if bad_at is .None {
+                bad_at = .Some(at)
+                before_bad = out.entries.len()
+            }
+            next = find_entry(d, gen, at + 1)
+        }
+        at = next
+    }
+    // An empty or cut-off header leaves no byte to scan.
+    if d.len() == 0 { bad_at = .Some(0) }
+    let .Some(first_bad) = bad_at else { return out }
+    if newest && !corrupt {
+        out.entries.truncate(before_bad)
+        out.ending = Ending.Torn
+        out.good_len = first_bad
+        out.bad = 0
+    } else {
+        out.ending = Ending.Corrupt
+        out.bad = std.num.max(out.bad, 1)
+    }
+    out
+}
+
+/// Offset of the next entry head with a good checksum at or after `from`, or the file length.
+priv fn find_entry(d: [u8], gen: u64, from: u64) -> u64 {
+    let at = from
+    while at < d.len() {
+        at = std.bytes.find(d, at, d.len(), ENTRY_MAGIC_BYTES)
+        if at >= d.len() { return d.len() }
+        if decode_head(d, gen, at) is .Some(_) { return at }
+        at += 1
+    }
+    d.len()
+}

@@ -1,0 +1,84 @@
+namespace olly.server
+
+// Live tail: one engine subscription and one Server-Sent Events stream per client.
+
+/// Rows taken from a subscription at a time.
+priv const TAIL_TAKE: u64 = 64
+/// A pump round sends at most this much to one client, so one busy stream cannot hold up the others.
+priv const TAIL_ROUND_ROWS: u64 = 1024
+priv const TAIL_ROUND_BYTES: u64 = 1_048_576
+/// A client whose unsent events pass this size is disconnected.
+priv const TAIL_QUEUE_BYTES: u64 = 8_388_608
+/// A row whose JSON is larger than this is reported as dropped: alone it could overflow the queue.
+priv const TAIL_MAX_EVENT: u64 = 4_194_304
+/// Frames the hub may hold for one client between two turns of the HTTP loop.
+priv const TAIL_PENDING_FRAMES: u64 = 4096
+/// A comment line sent this often to an idle client finds dead connections.
+priv const TAIL_HEARTBEAT_MS: u64 = 5000
+
+/// `POST /tail`
+priv fn tail_open(conn: http.ConnId, req: http.Request) -> http.Outcome needs { olly.engine.Engine, State } {
+    let q = olly.api.parse_query(req.body_bytes()) catch {
+        olly.api.BadQuery { msg } => return http.Outcome.Reply(error_response(400, "bad_query", msg))
+    }
+    if State.stopping() { return http.Outcome.Reply(error_response(503, "closed", "the server is shutting down")) }
+    let sub = olly.engine.Engine.tail_open(q) catch { e => return http.Outcome.Reply(query_error(e)) }
+    State.tail_add(sub, q.signal, conn)
+    http.Outcome.Sse {
+        head: http.ResponseHead.sse()
+        config: http.SseConfig { max_queue_bytes: TAIL_QUEUE_BYTES, heartbeat_ms: TAIL_HEARTBEAT_MS }
+    }
+}
+
+/// Ends the subscription of a closed stream.
+priv fn tail_closed(conn: http.ConnId) needs { olly.engine.Engine, State } {
+    if State.tail_remove(conn) is .Some(sub) { olly.engine.Engine.tail_close(sub) }
+}
+
+/// One pump round: moves waiting rows of every subscription to its client.
+priv fn pump_tails() needs { olly.engine.Engine, State, http.SseHub } {
+    for t in State.tails() { pump_tail(t) }
+}
+
+priv fn pump_tail(t: Tail) needs { olly.engine.Engine, State, http.SseHub } {
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    let sent: u64 = 0
+    let lost: u64 = 0
+    while rows < TAIL_ROUND_ROWS && bytes < TAIL_ROUND_BYTES {
+        let batch = olly.engine.Engine.tail_take(t.sub, TAIL_TAKE)
+        if batch.closed {
+            let _ = State.tail_remove(t.conn)
+            return
+        }
+        lost += batch.dropped
+        let n = batch.rows.len()
+        for r in move batch.rows {
+            let (ok, len) = send_row(t, move r)
+            bytes += len
+            if ok { sent += 1 } else { lost += 1 }
+        }
+        rows += n
+        if n < TAIL_TAKE { break }
+    }
+    let owed = t.owed + lost
+    if owed > 0 {
+        let notice = http.SseFrame { event: "dropped", data: "{\"dropped\":$owed}" }
+        if http.SseHub.push_to(t.conn, notice) { owed = 0 }
+    }
+    if sent > 0 || lost > 0 || owed != t.owed { State.tail_round(t.sub, sent, lost, owed) }
+}
+
+/// Queues one row as a `data:` event. Answers whether it was queued, and the JSON length.
+priv fn send_row(t: Tail, move r: olly.core.Record) -> (bool, u64) needs { http.SseHub } {
+    let seq = r.seq
+    let one: Vec<olly.core.Record> = []
+    one.push(move r)
+    let out = std.bytes.Bytes.new()
+    push_rows_array(t.signal, olly.core.RowsResult { rows: move one }, mut out)
+    // Without the brackets of the array.
+    let len = out.len() - 2
+    if len > TAIL_MAX_EVENT { return (false, len) }
+    let data = std.text.from_utf8_lossy(out.view_range(1, len + 1))
+    (http.SseHub.push_to(t.conn, http.SseFrame { id: "$seq", data }), len)
+}

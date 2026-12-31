@@ -1,0 +1,211 @@
+namespace olly.query
+
+// Deadlines, cancellation, memory, bad queries and damaged files.
+
+priv layer Stop.Always: Stop {
+    fn stopped(_query_id: u64) -> bool { true }
+}
+
+priv fn few() -> Vec<olly.core.Record> { olly.oracle.gen_records(5, 300, olly.core.Signal.Logs) }
+
+priv fn count_by(field: olly.core.Field) -> olly.core.Query {
+    olly.core.Query { group_by: [olly.core.GroupKey.Field(field)], aggs: [olly.core.Agg { func: .Count }], keys: ["k"] }
+}
+
+/// The error of a row query and of a group query, as short names. "" when it succeeds.
+priv fn errors(q: olly.core.Query, w: World, ctl: Ctl) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks, Stop } {
+    let pats = olly.api.Patterns.compile([]) catch { _ => return ("?", "?") }
+    let rows: str = try {
+        let _ = run_rows(q, pats, w.mem, w.segs, ctl)?
+        ""
+    } catch { e => error_name(e) }
+    let groups: str = try {
+        let _ = run_groups(q, pats, w.mem, w.segs, ctl)?
+        ""
+    } catch { e => error_name(e) }
+    (rows, groups)
+}
+
+priv fn error_name(e: olly.core.QueryError) -> str {
+    match e {
+        .Timeout => "timeout"
+        .Cancelled => "cancelled"
+        .MemoryExceeded => "memory"
+        .BadQuery(_) => "bad"
+        .Integrity(_) => "integrity"
+        .Io(_) => "io"
+    }
+}
+
+test "deadline, cancel and memory stop a query" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = one_segment(dir, few(), 10)?
+        defer close_world(move w)
+        let q = count_by(.Body)
+        provide { Stop.Always } {
+            assert errors(q, w, Ctl {}) == ("", "")
+            q.id = 9
+            assert errors(q, w, Ctl {}) == ("cancelled", "cancelled")
+        }
+        provide { Stop.Never } {
+            assert errors(q, w, Ctl { deadline_ns: std.perf.now_ns() + 60_000_000_000 }) == ("", "")
+            assert errors(q, w, Ctl { deadline_ns: 1 }) == ("timeout", "timeout")
+            assert errors(q, w, Ctl { max_memory_bytes: 2000 }) == ("memory", "memory")
+            assert errors(q, w, Ctl { max_memory_bytes: 10_000_000 }) == ("", "")
+        }
+    }
+}
+
+test "a query over a million groups fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move w)
+        for part in 0..4 {
+            let rb = olly.core.RowBuilder.new()
+            for i in 0..250_000 {
+                rb.begin((part * 250_000 + i).to_i64(), 0, 0, 0, [], [], [], "", "", "")
+                rb.end()
+            }
+            w.mem.push_linear(std.sync.Shared.new(rb.finish()))
+        }
+        let pats = olly.api.Patterns.compile([])?
+        assert run_groups(count_by(.Ts), pats, w.mem, w.segs, Ctl {})?.groups.len() == 1_000_000
+        let rb = olly.core.RowBuilder.new()
+        rb.begin(5_000_000, 0, 0, 0, [], [], [], "", "", "")
+        rb.end()
+        w.mem.push_linear(std.sync.Shared.new(rb.finish()))
+        assert (try run_groups(count_by(.Ts), pats, w.mem, w.segs, Ctl {})) is .Err(.MemoryExceeded)
+    }
+}
+
+test "queries that make no sense are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move w)
+        let count = olly.core.Agg { func: .Count }
+        let filters: Vec<olly.core.Filter> = [
+            .Cmp { field: .TraceId, op: .Lt, value: .Str("a") }, .In { field: .SpanId, values: [] }, .IdEq { field: .Body, id: [] },
+            .Exists(.Attr(3)), .Not(Box.new(.Regex { field: .Body, re: 0 })), .And([.Or([.Token { field: .Attr(1), token: "x" }])]),
+        ]
+        for f in filters { assert errors(olly.core.Query { filter: f.clone(), aggs: [count.clone()], keys: ["k"] }, w, Ctl {}) == ("bad", "bad") }
+        assert errors(olly.core.Query { aggs: [count.clone()], group_by: [.Bucket(0)] }, w, Ctl {}) == ("", "bad")
+        assert errors(olly.core.Query { aggs: [count.clone()], group_by: [.Field(.Attr(0))] }, w, Ctl {}) == ("", "bad")
+        assert errors(olly.core.Query { aggs: [olly.core.Agg { func: .Sum }] }, w, Ctl {}) == ("", "bad")
+        assert errors(olly.core.Query { aggs: [olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 1.5 }] }, w, Ctl {}) == ("", "bad")
+        assert errors(olly.core.Query {}, w, Ctl {}) == ("", "bad")
+        assert errors(olly.core.Query { aggs: [count] }, w, Ctl {}) == ("", "")
+    }
+}
+
+/// Flips one bit of the file at `at` after the segment was opened. The query must report it or not need that byte.
+priv fn flip_is_safe(path: str, good: Vec<u8>, at: u64, q: olly.core.Query, recs: [olly.core.Record], w: World) -> (bool, bool) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { std.sys.IoError } {
+    let b = good.clone()
+    b[at] ^= 1u8 << (at % 8).to_u8()
+    overwrite(path, b)?
+    let e = errors(q, w, Ctl {})
+    let seen = e.0 == "integrity" && e.1 == "integrity"
+    let clean = (e.0 == "" || e.0 == "integrity") && (e.1 == "" || e.1 == "integrity")
+    if e.0 != "" || e.1 != "" { return (clean, seen) }
+    let rows = q.clone()
+    rows.aggs = []
+    (agrees(q, recs, w, std.i64.MIN) && agrees(rows, recs, w, std.i64.MIN), seen)
+}
+
+test "a damaged chunk is an integrity error, never a wrong answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = few()
+        let w = one_segment(dir, recs, 100)?
+        defer close_world(move w)
+        let path = dir.join("one.seg")?
+        let good = std.sys.Fs.read(path)?
+        let q = count_by(.Body)
+        q.filter = body_contains("e", true)
+        q.limit = 1000
+        let reported: u64 = 0
+        let at: u64 = 3
+        while at < good.len() {
+            let (safe, seen) = flip_is_safe(path, good, at, q, recs, w)?
+            assert safe
+            if seen { reported += 1 }
+            at += 199
+        }
+        assert reported > 10
+        overwrite(path, good[..200])?
+        assert errors(q, w, Ctl {}) == ("integrity", "integrity")
+    }
+}
+
+// ---- quantiles, buckets and wide tables ----
+
+test "quantiles stay within one percent after the switch to a histogram" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let s = Quants {}
+    let t = Quants {}
+    s.set_groups(1)
+    t.set_groups(1)
+    let xs: Vec<f64> = []
+    for i in 0..10_000 {
+        let size = std.f64.pow(10.0, r.range_f64(-6.0, 9.0))
+        let x = match r.below(8) { 0 => 0.0, 1 | 2 => -size, _ => size }
+        xs.push(x)
+        if i % 3 == 0 { t.add(0, x) } else { s.add(0, x) }
+    }
+    // One side is still exact (3334 values), the other already a histogram.
+    assert t.big.len() == 0 && s.big.len() == 1
+    s.merge(0, t, 0)
+    xs.sort_by { a, b => f64_ord(a, b) }
+    let qs: [f64; 9] = [0.0, 0.001, 0.1, 0.25, 0.5, 0.9, 0.99, 0.9999, 1.0]
+    for q in qs {
+        let want = xs[rank_of(q, 10_000) - 1]
+        let got = s.quantile(0, q) ?? std.f64.NAN
+        assert (got - want).abs() <= 0.01 * want.abs()
+    }
+}
+
+test "quantiles take the extremes of f64" {
+    let s = Quants {}
+    s.set_groups(1)
+    for i in 0..5000 {
+        s.add(0, match i % 5 { 0 => std.f64.INFINITY, 1 => std.f64.NEG_INFINITY, 2 => 1.7e308, 3 => -1.7e308, _ => 0.0 })
+    }
+    assert s.quantile(0, 0.0) == .Some(std.f64.NEG_INFINITY) && s.quantile(0, 1.0) == .Some(std.f64.INFINITY)
+    assert s.quantile(0, 0.5) == .Some(0.0) && s.quantile(0, 0.15) == .Some(std.f64.NEG_INFINITY)
+    let big = s.quantile(0, 0.7) ?? 0.0
+    assert big > 1.68e308 && big < 1.72e308
+}
+
+test "values at the ends of i64 do not trap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ends: [i64; 6] = [std.i64.MIN, std.i64.MIN + 1, -1, 0, std.i64.MAX - 1, std.i64.MAX]
+        let recs: Vec<olly.core.Record> = Vec.from_fn(36) { i =>
+            olly.core.Record { ts: ends[i % 6], seq: i + 1, dur: ends[i / 6], attrs: [olly.core.Attr { key: "k", val: .Int(ends[(i / 6 + i) % 6]) }] }
+        }
+        let w = one_segment(dir, recs, 10)?
+        defer close_world(move w)
+        for desc in [true, false] {
+            assert agrees(olly.core.Query { start: std.i64.MIN, limit: 1000, order_desc: desc }, recs, w, std.i64.MIN)
+            assert agrees(olly.core.Query { start: std.i64.MIN, limit: 5, order_desc: desc, cursor: .Some(olly.core.Cursor { ts: std.i64.MIN, seq: 7 }) }, recs, w, std.i64.MIN)
+        }
+        let aggs: Vec<olly.core.Agg> = [
+            olly.core.Agg { func: .Max, field: .Some(.Attr(0)) }, olly.core.Agg { func: .Min, field: .Some(.Dur) }, olly.core.Agg { func: .CountDistinct, field: .Some(.Attr(0)) },
+        ]
+        let q = olly.core.Query { start: std.i64.MIN, keys: ["k"], aggs, group_by: [.Field(.Dur), .Field(.Attr(0))] }
+        assert agrees(q, recs, w, std.i64.MIN)
+        q.group_by = [.Field(.Ts), .Bucket(1)]
+        assert agrees(q, recs, w, std.i64.MIN)
+        // The first bucket of a wide grid starts below i64.MIN. It wraps, the same way for batches and segments.
+        q.group_by = [.Bucket(3_600_000_000_000)]
+        let pats = olly.api.Patterns.compile([])?
+        let got = run_groups(q, pats, w.mem, w.segs, Ctl {})?
+        let m = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move m)
+        m.mem.push_linear(std.sync.Shared.new(batch_of(recs)))
+        assert got.groups.len() == 4 && olly.oracle.same_groups(q, 36, got, run_groups(q, pats, m.mem, m.segs, Ctl {})?)
+    }
+}

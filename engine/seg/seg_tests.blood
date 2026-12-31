@@ -1,0 +1,171 @@
+namespace olly.seg
+
+priv const HEX: str = "0123456789abcdef"
+
+/// Deterministic record `i`. Covers sparse and mixed-type keys, ids, empty and Unicode strings.
+priv fn rec(i: u64, ts: i64) -> olly.core.Record {
+    let r = olly.core.Record { ts, num1: (i % 5).to_u8(), num2: if i % 50 == 7 { 2 } else { 0 } }
+    r.service = if i % 11 == 0 { "" } else { "svc-${i % 7}" }
+    r.name = if i % 3 == 0 { "INFO" } else { "" }
+    r.dur = if i % 2 == 0 { (i * 1_000_003).to_i64() } else { -5 }
+    if i % 3 == 0 {
+        let id: Vec<u8> = []
+        id.push_u64_le(std.hash.mix64(i / 6))
+        id.push_u64_le(std.hash.mix64(i / 6 + 1_000_000))
+        r.trace_id = id
+        r.span_id = le8(std.hash.mix64(i + 7))
+        if i % 2 == 0 { r.parent_id = le8(std.hash.mix64(i + 9)) }
+    }
+    r.body = match i % 6 {
+        0 => "user $i logged in from 10.0.0.${i % 250}"
+        1 => "connection reset by peer"
+        2 => "GET /api/v1/items/$i took ${i % 900}ms"
+        3 => ""
+        4 => "größe ${i} überschritten: 你好"
+        _ => "$i"
+    }
+    r.attrs.push(olly.core.Attr { key: "http.status", val: if i % 4 == 0 { olly.core.Value.Str("st$i") } else { olly.core.Value.Int((200 + i % 5).to_i64()) } })
+    if i % 2 == 0 { r.attrs.push(olly.core.Attr { key: "ratio", val: olly.core.Value.Float(i.to_f64() / 7.0) }) }
+    if i % 5 == 0 { r.attrs.push(olly.core.Attr { key: "ok", val: olly.core.Value.Bool(i % 10 == 0) }) }
+    if i % 37 == 0 { r.attrs.push(olly.core.Attr { key: "rare", val: olly.core.Value.Str("") }) }
+    r.attrs.push(olly.core.Attr { key: "host", val: olly.core.Value.Str("web-${i % 3}") })
+    if i % 9 == 0 { r.attrs.push(olly.core.Attr { key: "host", val: olly.core.Value.Str("duplicate") }) }
+    r
+}
+
+priv fn buf_of(recs: Vec<olly.core.Record>, base_seq: u64) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    for r in recs { rb.push_record(r) }
+    let b = rb.finish()
+    b.base_seq = base_seq
+    b
+}
+
+priv fn cmp_rec(a: olly.core.Record, b: olly.core.Record) -> Ordering {
+    if a.ts == b.ts { a.seq.cmp(b.seq) } else { a.ts.cmp(b.ts) }
+}
+
+/// The rows a segment must hold: decoded from the batches, selected, sorted, attributes by key.
+priv fn expected(bufs: Vec<olly.core.RowBuf>, lo: i64, hi: i64) -> Vec<olly.core.Record> {
+    let out: Vec<olly.core.Record> = []
+    for b in bufs {
+        for i in 0..b.len() {
+            let r = b.record(i)
+            if r.ts < lo || r.ts >= hi { continue }
+            r.attrs.sort_by { x, y => std.bytes.cmp(x.key, y.key) }
+            out.push(move r)
+        }
+    }
+    out.sort_by { a, b => cmp_rec(a, b) }
+    out
+}
+
+priv fn same_value(a: olly.core.Value, b: olly.core.Value) -> bool {
+    match a {
+        .Str(x) => if b is .Str(y) { x == y } else { false }
+        .Int(x) => if b is .Int(y) { x == y } else { false }
+        .Float(x) => if b is .Float(y) { std.f64.to_bits(x) == std.f64.to_bits(y) } else { false }
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+    }
+}
+
+priv fn same_record(a: olly.core.Record, b: olly.core.Record) -> bool {
+    if a.ts != b.ts || a.seq != b.seq || a.dur != b.dur || a.num1 != b.num1 || a.num2 != b.num2 { return false }
+    if a.trace_id != b.trace_id || a.span_id != b.span_id || a.parent_id != b.parent_id { return false }
+    if a.service != b.service || a.name != b.name || a.body != b.body || a.attrs.len() != b.attrs.len() { return false }
+    for i in 0..a.attrs.len() {
+        if a.attrs[i].key != b.attrs[i].key || !same_value(a.attrs[i].val, b.attrs[i].val) { return false }
+    }
+    true
+}
+
+/// Every record of the segment, in file order.
+priv fn read_all(s: Segment) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let out: Vec<olly.core.Record> = []
+    for rg in 0..s.group_count() {
+        let rows: Vec<u32> = Vec.from_fn(s.meta.groups[rg].rows) { i => i.to_u32() }
+        let part = s.materialize(rg, rows)?
+        out.append_move(move part)
+    }
+    out
+}
+
+priv fn same_all(got: Vec<olly.core.Record>, want: Vec<olly.core.Record>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if !same_record(got[i], want[i]) { return false }
+    }
+    true
+}
+
+/// Writes, reopens and compares every row with the input.
+priv fn check_round(bufs: Vec<olly.core.RowBuf>, lo: i64, hi: i64, rg_rows: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let want = expected(bufs, lo, hi)
+    let st = write_segment_with("/t.seg", olly.core.Signal.Traces, 9, bufs, lo, hi, WriteOptions { rg_rows })?
+    if want.len() == 0 { return st.rows == 0 && !std.sys.Fs.exists("/t.seg")? && !std.sys.Fs.exists("/t.seg.tmp")? }
+    let s = Segment.open("/t.seg")?
+    defer Segment.close(move s)
+    let m = s.file_bytes == st.file_bytes && s.rows() == want.len() && st.rows == want.len() && s.meta.gen == 9
+    let t = s.meta.signal == olly.core.Signal.Traces && s.meta.min_ts == want[0].ts && s.meta.max_ts == want[want.len() - 1].ts
+    let g = s.group_count() == (want.len() + rg_rows - 1) / rg_rows && st.row_groups == s.group_count()
+    m && t && g && same_all(read_all(s)?, want)
+}
+
+/// Three batches with overlapping, partly equal timestamps.
+priv fn sample_bufs(n: u64) -> Vec<olly.core.RowBuf> {
+    let a: Vec<olly.core.Record> = Vec.from_fn(n) { i => rec(i, 1000 + (i * 7 % 501).to_i64()) }
+    let b: Vec<olly.core.Record> = Vec.from_fn(n) { i => rec(i + 13, 1200 + (i / 3).to_i64()) }
+    b[0].attrs.push(olly.core.Attr { key: "only.b", val: olly.core.Value.Int(std.i64.MIN) })
+    b[1].attrs.push(olly.core.Attr { key: "only.b", val: olly.core.Value.Int(std.i64.MAX) })
+    b[2].body = "x".repeat(70_000)
+    let c: Vec<olly.core.Record> = [rec(4, -50), rec(5, 5_000)]
+    [buf_of(b, 5000), buf_of(a, 100), buf_of(c, 90_000)]
+}
+
+test "segments round-trip every row" {
+    provide { std.sys.MemFs } {
+        let bufs = sample_bufs(400)
+        assert check_round(bufs, std.i64.MIN, std.i64.MAX, RG_ROWS)?
+        assert check_round(bufs, std.i64.MIN, std.i64.MAX, 100)?
+        assert check_round(bufs, std.i64.MIN, std.i64.MAX, 7)?
+        assert check_round(bufs, std.i64.MIN, std.i64.MAX, 1)?
+    }
+}
+
+test "ts_lo and ts_hi select rows, and an empty selection writes nothing" {
+    provide { std.sys.MemFs } {
+        let bufs = sample_bufs(60)
+        assert check_round(bufs, 5_001, 6_000, 10)?
+        assert check_round([], 0, 10, 10)?
+        assert check_round(bufs, 1200, 1210, 10)?
+        assert check_round(bufs, 5_000, 5_001, 10)?
+    }
+}
+
+test "one Segment serves several worker threads through Shared" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ollyseg")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.seg")?
+        let bufs = sample_bufs(500)
+        let want = expected(bufs, std.i64.MIN, std.i64.MAX)
+        let _ = write_segment_with(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 64 })?
+        let opened = Segment.open(path)?
+        let groups: Vec<u64> = Vec.from_fn(opened.group_count()) { i => i }
+        let s = std.sync.Shared.new(move opened)
+        let oks = std.tasks.par_map(groups) { rg =>
+            s.with { seg => group_matches(seg, rg, 64, want) }
+        }
+        std.sync.Shared.release_with(move s) { move x => Segment.close(move x) }
+        assert oks.len() > 10 && oks.all { ok => ok }
+    }
+}
+
+priv fn group_matches(s: Segment, rg: u64, rg_rows: u64, want: Vec<olly.core.Record>) -> bool needs { std.sys.Fs } {
+    let rows: Vec<u32> = Vec.from_fn(s.meta.groups[rg].rows) { i => i.to_u32() }
+    let got: Vec<olly.core.Record> = try { s.materialize(rg, rows)? } catch { _ => return false }
+    for i in 0..got.len() {
+        if !same_record(got[i], want[rg * rg_rows + i]) { return false }
+    }
+    true
+}

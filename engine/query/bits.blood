@@ -1,0 +1,80 @@
+namespace olly.query
+
+// Selection bitmaps: u64 words, row i is bit `i % 64` of word `i / 64` (same layout as `olly.seg`).
+// Bits past the last row are always 0.
+
+priv fn resize_words(mut w: Vec<u64>, k: u64) {
+    if w.len() > k { w.truncate(k) }
+    w.reserve(k - w.len())
+    while w.len() < k { w.push(0) }
+}
+
+priv fn clear_bits(mut w: Vec<u64>, rows: u64) {
+    resize_words(mut w, olly.seg.words_for(rows))
+    for i in 0..w.len() { w[i] = 0 }
+}
+
+priv fn set_all(mut w: Vec<u64>, rows: u64) {
+    resize_words(mut w, olly.seg.words_for(rows))
+    for i in 0..w.len() { w[i] = std.u64.MAX }
+    if rows % 64 != 0 { w[rows / 64] = (1u64 << (rows % 64)) - 1 }
+}
+
+@inline
+priv fn set_one(mut w: Vec<u64>, i: u64) { w[i / 64] |= 1u64 << (i % 64) }
+
+priv fn any_bit(w: [u64]) -> bool {
+    for x in w {
+        if x != 0 { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn count_bits(w: [u64]) -> u64 {
+    let n: u64 = 0
+    for x in w { n += x.popcount() }
+    n
+}
+
+priv fn and_bits(mut a: Vec<u64>, b: [u64]) {
+    for i in 0..a.len() { a[i] &= b[i] }
+}
+
+priv fn or_bits(mut a: Vec<u64>, b: [u64]) {
+    for i in 0..a.len() { a[i] |= b[i] }
+}
+
+priv fn and_not_bits(mut a: Vec<u64>, b: [u64]) {
+    for i in 0..a.len() { a[i] &= ~b[i] }
+}
+
+/// Sets `out` to the rows for which `pred` holds.
+@inline(always)
+@overflow(wrap)
+priv fn bits_where(rows: u64, mut out: Vec<u64>, pred: (u64) -> bool) {
+    clear_bits(mut out, rows)
+    for w in 0..out.len() {
+        let from = w * 64
+        let n = if rows - from < 64 { rows - from } else { 64 }
+        let acc: u64 = 0
+        for j in 0..n { acc |= (if pred(from + j) { 1u64 } else { 0u64 }) << j }
+        out[w] = acc
+    }
+}
+
+/// Appends the indexes of the set bits, ascending.
+@overflow(wrap)
+priv fn list_bits(w: [u64], mut out: Vec<u32>) {
+    for k in 0..w.len() {
+        let x = w[k]
+        if x == std.u64.MAX {
+            for j in 0..64 { out.push((k * 64 + j).to_u32()) }
+            continue
+        }
+        while x != 0 {
+            out.push((k * 64 + x.trailing_zeros()).to_u32())
+            x &= x - 1
+        }
+    }
+}

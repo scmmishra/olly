@@ -1,0 +1,181 @@
+namespace olly.bench
+
+// A small keep-alive HTTP/1.1 client over `std.sys.Net`. `http.Client.Live` dials for every request
+// and copies the body, which would make the client the bottleneck of the load test.
+//
+// There is no request timeout. `run.py` limits the run time of the whole process.
+
+/// Where the server is.
+@derive(Copy)
+pub struct Target {
+    addr: std.sys.SocketAddr
+}
+
+/// Reads `http://HOST:PORT`. `HOST` is an IP address or `localhost`.
+pub fn Target.parse(url: str) -> Target fails { ToolError } {
+    let text = url.trim()
+    if !text.starts_with("http://") { fail ToolError { msg: "--url must start with http://, got '$url'" } }
+    let end = if text.ends_with("/") && text.len() > 7 { text.len() - 1 } else { text.len() }
+    let host = text[7..end].clone()
+    if host.starts_with("localhost:") { host = host.replace("localhost", "127.0.0.1") }
+    let addr = std.sys.SocketAddr.parse(host) catch { _ => fail ToolError { msg: "--url must be http://IP:PORT, got '$url'" } }
+    Target { addr }
+}
+
+/// One connection. After a failed request it is dead until `Conn.reopen`.
+pub struct Conn {
+    target: Target
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+}
+
+pub struct Reply {
+    pub status: u16
+    /// Seconds from a `Retry-After` header.
+    pub retry_after: Option<u64>
+    pub body: std.bytes.Bytes
+    /// The server closes the connection after this reply.
+    pub last: bool
+}
+
+/// The request got no valid reply.
+pub struct NoReply {
+    pub why: str
+}
+
+priv const CONNECT_TIMEOUT_SECS: i64 = 5
+priv const RECV_CHUNK: u64 = 65_536
+
+priv fn dial(t: Target) -> std.os.Fd needs { std.sys.Net } fails { NoReply } {
+    std.sys.Net.connect(t.addr, .Some(std.os.Timespec { sec: CONNECT_TIMEOUT_SECS, nsec: 0 })) catch {
+        e => fail NoReply { why: "cannot connect to ${t.addr.text()}: ${e.kind}" }
+    }
+}
+
+pub fn Conn.open(t: Target) -> Conn needs { std.sys.Net } fails { NoReply } {
+    let fd = dial(t)?
+    Conn { target: t, fd: move fd, rx: std.bytes.Bytes.new() }
+}
+
+pub fn Conn.reopen(mut c: Conn) needs { std.sys.Net } fails { NoReply } {
+    let fresh = dial(c.target)?
+    let old = std.mem.replace(mut c.fd, move fresh)
+    std.sys.Net.close_quiet(move old)
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends a request and reads the reply. `headers` holds complete header lines, each ending in CRLF.
+pub fn Conn.request(mut c: Conn, method: str, path: str, headers: str, body: [u8]) -> Reply needs { std.sys.Net } fails { NoReply } {
+    let head = "$method $path HTTP/1.1\r\nHost: ${c.target.addr.text()}\r\n${headers}Content-Length: ${body.len()}\r\n\r\n"
+    // A server may answer and close before it has read the whole body, so a failed send is not the last word.
+    let sent = try c.send(head, body)
+    let reply = try c.receive()
+    match move reply {
+        .Ok(r) => {
+            if sent.is_err() { r.last = true }
+            if r.last { c.reopen()? }
+            r
+        }
+        .Err(e) => {
+            if sent is .Err(s) { fail NoReply { why: s.why.clone() } }
+            fail e
+        }
+    }
+}
+
+priv fn Conn.send(mut c: Conn, head: [u8], body: [u8]) needs { std.sys.Net } fails { NoReply } {
+    try {
+        let n = std.sys.Net.send_vectored2(c.fd, head, body)?
+        if n < head.len() {
+            std.sys.Net.send(c.fd, head[n..head.len()])?
+            std.sys.Net.send(c.fd, body)?
+        } else {
+            std.sys.Net.send(c.fd, body[n - head.len()..body.len()])?
+        }
+    } catch {
+        e => fail NoReply { why: "send failed: ${e.kind}" }
+    }
+}
+
+/// Appends more bytes to `c.rx`. Returns false when the server closed the connection.
+priv fn Conn.more(mut c: Conn) -> bool needs { std.sys.Net } fails { NoReply } {
+    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, RECV_CHUNK) catch { e => fail NoReply { why: "receive failed: ${e.kind}" } }
+    n > 0
+}
+
+priv fn Conn.receive(mut c: Conn) -> Reply needs { std.sys.Net } fails { NoReply } {
+    c.rx.clear()
+    loop {
+        let head_end = std.bytes.find(c.rx, 0, c.rx.len(), "\r\n\r\n")
+        if head_end < c.rx.len() {
+            let head = http.parse_reply_head(c.rx, false) catch { _ => fail NoReply { why: "the reply is not HTTP" } }
+            if head.status >= 200 { return c.receive_body(head)? }
+            // An interim reply, such as 100. The final one follows.
+            c.rx.consume(head_end + 4)
+            continue
+        }
+        if !c.more()? { fail NoReply { why: "the server closed the connection without a reply" } }
+    }
+}
+
+priv fn cut_short() -> NoReply { NoReply { why: "the reply was cut short" } }
+
+priv fn Conn.receive_body(mut c: Conn, head: http.ReplyHead) -> Reply needs { std.sys.Net } fails { NoReply } {
+    let retry = header_value(head.headers, "retry-after")
+    let reply = Reply {
+        status: head.status
+        retry_after: (try std.num.parse_u64(retry)).ok()
+        body: std.bytes.Bytes.new()
+        last: head.minor == 0 || std.text.ascii_lower_str(header_value(head.headers, "connection")) == "close"
+    }
+    match head.framing {
+        .Empty => ()
+        .Sized { len } => {
+            while c.rx.len() < head.body_start + len {
+                if !c.more()? { fail cut_short() }
+            }
+            reply.body.push_bytes(c.rx.view_range(head.body_start, head.body_start + len))
+        }
+        .UntilClose => {
+            while c.more()? {}
+            reply.body.push_bytes(c.rx.view_range(head.body_start, c.rx.len()))
+            reply.last = true
+        }
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            let at = head.body_start
+            loop {
+                at += decoder.feed(c.rx.view_range(at, c.rx.len()), mut reply.body) catch { _ => fail NoReply { why: "bad chunked reply" } }
+                if decoder.is_done() { break }
+                if !c.more()? { fail cut_short() }
+            }
+        }
+    }
+    reply
+}
+
+/// The value of the first header `name`, or "". `name` is lowercase.
+priv fn header_value(headers: str, name: str) -> str {
+    for line in headers.lines() {
+        let colon = line.find(":") catch { _ => continue }
+        let key: str = std.text.ascii_lower_str(line[0..colon].clone())
+        if key == name {
+            let value: str = line[colon + 1..line.len()].clone().trim()
+            return value
+        }
+    }
+    ""
+}
+
+/// How long to wait before a request that got 429 or 503 is sent again. At most `MAX_WAIT_SECS`.
+priv fn retry_wait(r: Reply) -> std.time.Duration {
+    std.time.seconds(std.num.min(r.retry_after ?? 1, MAX_WAIT_SECS).to_i64())
+}
+
+priv const MAX_WAIT_SECS: u64 = 30
+
+priv fn is_backpressure(status: u16) -> bool { status == 429 || status == 503 }

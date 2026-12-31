@@ -1,0 +1,222 @@
+namespace olly.seg
+
+test "the body is stored as templates and its parts read separately" {
+    provide { std.sys.MemFs } {
+        let recs: Vec<olly.core.Record> = []
+        for i in 0..100 { recs.push(olly.core.Record { ts: i.to_i64(), body: if i == 50 { "" } else { "user $i did a_${i}x, ok" } }) }
+        let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
+        let _ = write_segment("/b.seg", olly.core.Signal.Logs, 1, bufs, 0, 1000)?
+        let s = Segment.open("/b.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        assert s.body_is_template(0)
+        let templates = StrList.new()
+        s.read_templates(0, mut sc, mut templates)?
+        assert templates.len() == 1 && templates.entry(0).eq(b"user \xFF did \xFF, ok")
+        let ids: Vec<u32> = []
+        s.read_template_ids(0, mut sc, mut ids)?
+        assert ids.len() == 100 && ids[49] == 0 && ids[50] == 1
+        let vars = StrList.new()
+        s.read_body_vars(0, mut sc, mut vars)?
+        assert vars.len() == 198 && vars.entry(3).eq(b"a_1x")
+        let first: Vec<u32> = []
+        first_vars(templates, ids, vars.len(), mut first)?
+        assert first[50] == 100 && first[51] == 100 && first[52] == 102
+        let body = BodyCol.new()
+        s.read_body(0, mut sc, mut body)?
+        let all = StrList.new()
+        body.append_all(mut all)
+        assert all.len() == 100
+        for i in 0..100 { assert all.entry(i).eq(recs[i].body) }
+    }
+}
+
+test "the body falls back to strings with many templates or a marker byte" {
+    provide { std.sys.MemFs } {
+        for marker in [false, true] {
+            let rb = olly.core.RowBuilder.new()
+            let bodies: Vec<Vec<u8>> = []
+            for i in 0..100 {
+                let b: Vec<u8> = []
+                if marker { b.push_bytes(b"bad \xFF byte 7") } else { b.push_bytes("w".repeat(i + 1)) }
+                rb.begin(i.to_i64(), 0, 0, 0, [], [], [], "s", "n", b)
+                rb.end()
+                bodies.push(move b)
+            }
+            let bufs: Vec<olly.core.RowBuf> = [rb.finish()]
+            let _ = write_segment("/b.seg", olly.core.Signal.Logs, 1, bufs, 0, 1000)?
+            let s = Segment.open("/b.seg")?
+            defer Segment.close(move s)
+            let sc = Scratch.new()
+            assert !s.body_is_template(0)
+            let c = BodyCol.new()
+            s.read_body(0, mut sc, mut c)?
+            let all = StrList.new()
+            c.append_all(mut all)
+            assert all.len() == 100
+            for i in 0..100 { assert all.entry(i).eq(bodies[i]) }
+        }
+    }
+}
+
+/// The value of attribute `key` with type `ty`, if the record has it.
+priv fn attr_of(r: olly.core.Record, col: Column) -> Option<olly.core.Value> {
+    for a in r.attrs {
+        if a.key != col.key { continue }
+        let ty = match a.val {
+            .Str(_) => olly.core.T_STR
+            .Int(_) => olly.core.T_INT
+            .Float(_) => olly.core.T_FLOAT
+            .Bool(_) => olly.core.T_BOOL
+        }
+        if ty == col.ty { return .Some(a.val.clone()) }
+    }
+    .None
+}
+
+/// Statistics never exclude a value that is present, and they count values exactly.
+priv fn stats_hold(s: Segment, want: Vec<olly.core.Record>, rg_rows: u64) -> bool {
+    for a in 0..s.meta.attrs.len() {
+        let col = C_ATTRS + a.to_u32()
+        let counts: Vec<u64> = Vec.filled(s.group_count(), 0u64)
+        for i in 0..want.len() {
+            let .Some(v) = attr_of(want[i], s.meta.attrs[a]) else { continue }
+            let rg = i / rg_rows
+            counts[rg] += 1
+            let .Some(c) = s.chunk(rg, col) else { return false }
+            let ok = match v {
+                .Str(x) => c.may_equal(x)
+                .Int(x) => c.min_i64() <= x && x <= c.max_i64()
+                .Float(x) => if x.is_nan() { c.min_f64() < -1.0e300 } else { c.min_f64() <= x && x <= c.max_f64() }
+                .Bool(_) => true
+            }
+            if !ok { return false }
+        }
+        for rg in 0..counts.len() {
+            let n: u64 = if s.chunk(rg, col) is .Some(c) { c.present.to_u64() } else { 0 }
+            if n != counts[rg] { return false }
+        }
+    }
+    for i in 0..want.len() {
+        let .Some(ts) = s.chunk(i / rg_rows, C_TS) else { return false }
+        let .Some(seq) = s.chunk(i / rg_rows, C_SEQ) else { return false }
+        let .Some(dur) = s.chunk(i / rg_rows, C_DUR) else { return false }
+        let r = want.get_view(i) ?? return false
+        if r.ts < ts.min_i64() || r.ts > ts.max_i64() || r.seq < seq.lo || r.seq > seq.hi { return false }
+        if r.dur < dur.min_i64() || r.dur > dur.max_i64() { return false }
+        if r.seq < s.meta.min_seq || r.seq > s.meta.max_seq { return false }
+        if r.service != "" {
+            let .Some(c) = s.chunk(i / rg_rows, C_SERVICE) else { return false }
+            if !c.may_equal(r.service) { return false }
+        }
+    }
+    true
+}
+
+test "statistics and the trace index have no false negatives" {
+    provide { std.sys.MemFs } {
+        let bufs = sample_bufs(400)
+        let want = expected(bufs, std.i64.MIN, std.i64.MAX)
+        let _ = write_segment_with("/s.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 64 })?
+        let s = Segment.open("/s.seg")?
+        defer Segment.close(move s)
+        assert stats_hold(s, want, 64)
+        let ix = s.load_trace_index()?
+        assert index_finds_all(s, ix, want, 64)
+        let hits: u64 = 0
+        for i in 0..5000 {
+            let id = le8(std.hash.mix64(i + 5_000_000))
+            id.push_u64_le(std.hash.mix64(i + 9_000_000))
+            for rg in 0..s.group_count() { if ix.may_contain(rg, id) { hits += 1 } }
+        }
+        // 5000 absent ids in 13 row groups: about 0.1% may answer true.
+        assert hits < 650
+        assert !ix.may_contain(0, b"short") && !ix.may_contain(99, want[0].trace_id)
+        let few = s.chunk(1, C_SERVICE)
+        assert few is .Some(c) && c.lo != std.u64.MAX && c.lo != 0
+        assert s.attr_col("host", olly.core.T_STR) is .Some(_)
+        assert s.attr_col("host", olly.core.T_INT) is .None
+        assert s.attr_col("http.status", olly.core.T_INT) is .Some(_)
+    }
+}
+
+test "constant and missing columns take no bytes" {
+    provide { std.sys.MemFs } {
+        let recs: Vec<olly.core.Record> = Vec.from_fn(50) { i =>
+            olly.core.Record { ts: i.to_i64(), service: "api", attrs: [olly.core.Attr { key: "f", val: olly.core.Value.Float(0.0 / 0.0) }] }
+        }
+        let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
+        assert check_round(bufs, 0, 100, 16)?
+        let s = Segment.open("/t.seg")?
+        defer Segment.close(move s)
+        for col in [C_DUR, C_NUM1, C_NUM2, C_SERVICE, C_ATTRS] {
+            let c = s.chunk(0, col)
+            assert c is .Some(x) && x.enc == Enc.Const && x.stored_len == 0
+        }
+        for col in [C_TRACE, C_SPAN, C_PARENT, C_NAME, C_BODY] { assert s.chunk(0, col) is .None }
+        assert s.load_trace_index()?.may_contain(0, b"0123456789abcdef") == false
+        let sc = Scratch.new()
+        let ints = IntCol {}
+        assert try { s.read_int(0, C_SERVICE, mut sc, mut ints)?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
+        assert try { s.read_ts(9, mut sc, mut ints.vals)?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
+        assert try { let _ = s.materialize(9, [0])?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
+        assert try { let _ = s.materialize(0, [16])?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
+    }
+}
+
+// ---- random records ----
+
+priv fn draw_text(mut t: std.Tape) -> str {
+    match t.pick(6) {
+        0 => ""
+        1 => "alpha ${t.pick(5)}"
+        2 => "id=${t.pick(1_000_000)} took ${t.pick(90)}ms /x_${t.pick(3)}"
+        3 => "a".repeat(t.pick(400))
+        _ => t.utf8(30)
+    }
+}
+
+priv fn draw_record(mut t: std.Tape) -> olly.core.Record {
+    let r = olly.core.Record { ts: t.int_span(-20, 20), num1: t.pick(3).to_u8(), num2: t.pick(256).to_u8() }
+    if t.bool() { r.dur = t.uint_span(0, std.u64.MAX).to_i64() }
+    if t.bool() { r.trace_id = Vec.from_fn(16) { i => (i * t.pick(3)).to_u8() } }
+    if t.bool() { r.span_id = le8(t.pick(9)) }
+    if t.bool() { r.parent_id = le8(t.uint_span(0, std.u64.MAX)) }
+    r.service = draw_text(mut t)
+    r.name = draw_text(mut t)
+    r.body = draw_text(mut t)
+    for _ in 0..t.pick(5) {
+        let val = match t.pick(4) {
+            0 => olly.core.Value.Str(draw_text(mut t))
+            1 => olly.core.Value.Int(t.uint_span(0, std.u64.MAX).to_i64())
+            2 => olly.core.Value.Float(std.f64.from_bits(t.uint_span(0, std.u64.MAX)))
+            _ => olly.core.Value.Bool(t.bool())
+        }
+        r.attrs.push(olly.core.Attr { key: "k${t.pick(6)}", val })
+    }
+    r
+}
+
+test "random records round-trip" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let bufs: Vec<olly.core.RowBuf> = []
+        let seq: u64 = 0
+        for _ in 0..1 + t.pick(3) {
+            let recs: Vec<olly.core.Record> = []
+            for _ in 0..t.pick(40) { recs.push(draw_record(mut t)) }
+            bufs.push(buf_of(recs, seq))
+            seq += recs.len() + t.pick(5)
+        }
+        let lo = t.int_span(-22, 5)
+        let hi = lo + t.int_span(0, 45)
+        let rg_rows = 1 + t.pick(30)
+        assert check_round(bufs, lo, hi, rg_rows)?
+        let want = expected(bufs, lo, hi)
+        if want.len() > 0 {
+            let s = Segment.open("/t.seg")?
+            defer Segment.close(move s)
+            assert stats_hold(s, want, rg_rows)
+            assert index_finds_all(s, s.load_trace_index()?, want, rg_rows)
+        }
+    }
+}

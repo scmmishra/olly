@@ -1,0 +1,384 @@
+namespace olly.api
+
+// Query JSON to `olly.core.Query`. The forms are in docs/SEMANTICS.md, "JSON forms".
+// Nesting is bounded by `std.json.Pull`, which refuses input deeper than `std.json.MAX_DEPTH`.
+
+/// Parses and checks a query. Every regex is compiled once here, so a bad pattern fails early.
+pub fn parse_query(json: [u8]) -> olly.core.Query fails { BadQuery } {
+    let q = try { parse_top(json)? } catch {
+        std.json.Bad { at, expected, .. } => fail BadQuery { msg: "invalid JSON at byte $at: expected $expected" }
+        BadQuery { msg } => fail BadQuery { msg }
+    }
+    let _ = Patterns.compile(q.patterns)?
+    q
+}
+
+priv fn parse_top(json: [u8]) -> olly.core.Query fails { BadQuery, std.json.Bad } {
+    // Field aliases depend on the signal, and "signal" may come after "filter". So it is read first.
+    let q = olly.core.Query { signal: find_signal(json)? }
+    let p = std.json.Pull.new(json)
+    let seen: Vec<str> = []
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        if seen.contains(key) { fail BadQuery { msg: "key \"$key\" appears twice" } }
+        parse_top_key(mut p, key, mut q)?
+        seen.push(move key)
+    }
+    q
+}
+
+/// Reads "signal" and checks that `json` is exactly one well-formed object.
+priv fn find_signal(json: [u8]) -> olly.core.Signal fails { BadQuery, std.json.Bad } {
+    let p = std.json.Pull.new(json)
+    if !(p.peek_kind()? is .Object) { fail BadQuery { msg: "a query must be a JSON object" } }
+    let found: Option<olly.core.Signal> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "signal") {
+            let name = want_str(mut p, "\"signal\"")?
+            found = olly.core.Signal.parse(name)
+            if found.is_none() { fail BadQuery { msg: "unknown signal \"$name\": use \"logs\" or \"traces\"" } }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if p.next_doc()?.is_some() { fail BadQuery { msg: "unexpected data after the query object" } }
+    let .Some(signal) = found else { fail BadQuery { msg: "\"signal\" is required" } }
+    signal
+}
+
+priv fn parse_top_key(mut p: std.json.Pull, key: str, mut q: olly.core.Query) fails { BadQuery, std.json.Bad } {
+    match key {
+        "signal" => p.skip_value()?
+        "start" => q.start = want_i64(mut p, "\"start\"")?
+        "end" => q.end = want_i64(mut p, "\"end\"")?
+        "filter" => q.filter = parse_filter(mut p, mut q)?
+        "order" => {
+            let name = want_str(mut p, "\"order\"")?
+            match name {
+                "asc" => q.order_desc = false
+                "desc" => q.order_desc = true
+                _ => fail BadQuery { msg: "unknown order \"$name\": use \"asc\" or \"desc\"" }
+            }
+        }
+        "limit" => q.limit = want_u64(mut p, "\"limit\"")?
+        "cursor" => q.cursor = .Some(parse_cursor(want_str(mut p, "\"cursor\"")?)?)
+        "group_by" => {
+            want_array(mut p, "\"group_by\"")?
+            while p.next_elem_kind()? is .Some(_) {
+                let g = parse_group_key(mut p, mut q)?
+                q.group_by.push(move g)
+            }
+        }
+        "aggs" => {
+            want_array(mut p, "\"aggs\"")?
+            while p.next_elem_kind()? is .Some(_) {
+                let a = parse_agg(mut p, mut q)?
+                q.aggs.push(move a)
+            }
+        }
+        "timeout_ms" => q.timeout_ms = want_u64(mut p, "\"timeout_ms\"")?
+        "max_memory_bytes" => q.max_memory_bytes = want_u64(mut p, "\"max_memory_bytes\"")?
+        "id" => q.id = want_u64(mut p, "\"id\"")?
+        _ => fail BadQuery { msg: "unknown key \"$key\"" }
+    }
+}
+
+// ---- typed readers. `what` names the value in the error message. ----
+// Bind an interpolated `what` to a local first: compiler 0.0.28 refuses it as a direct argument (`BorrowedReturn`).
+
+priv fn want_str(mut p: std.json.Pull, what: str) -> str fails { BadQuery, std.json.Bad } {
+    if !(p.peek_kind()? is .Str) { fail BadQuery { msg: "$what must be a string" } }
+    p.read_str()?
+}
+
+priv fn want_array(mut p: std.json.Pull, what: str) fails { BadQuery, std.json.Bad } {
+    if !(p.peek_kind()? is .Array) { fail BadQuery { msg: "$what must be an array" } }
+    p.enter_array()?
+}
+
+/// The text of an integer: a JSON number without `.`, `e` or `E`.
+priv fn want_int_text(mut p: std.json.Pull, what: str) -> str fails { BadQuery, std.json.Bad } {
+    if !(p.peek_kind()? is .Number) { fail BadQuery { msg: "$what must be an integer" } }
+    let raw = p.read_raw()?
+    if !is_int_text(raw) { fail BadQuery { msg: "$what must be an integer" } }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn want_i64(mut p: std.json.Pull, what: str) -> i64 fails { BadQuery, std.json.Bad } {
+    let text = want_int_text(mut p, what)?
+    std.num.parse_i64(text) catch { _ => fail BadQuery { msg: "$what does not fit a signed 64-bit integer" } }
+}
+
+priv fn want_u64(mut p: std.json.Pull, what: str) -> u64 fails { BadQuery, std.json.Bad } {
+    let text = want_int_text(mut p, what)?
+    std.num.parse_u64(text) catch { _ => fail BadQuery { msg: "$what must be between 0 and ${std.u64.MAX}" } }
+}
+
+priv fn is_int_text(raw: [u8]) -> bool {
+    for c in raw {
+        if c == '.' || c == 'e' || c == 'E' { return false }
+    }
+    true
+}
+
+/// An integer that fits i64 is `Int`. Any other number is `Float`.
+priv fn parse_number(raw: [u8]) -> olly.core.Value fails { BadQuery } {
+    if is_int_text(raw) {
+        if (try std.num.parse_i64_bytes(raw)).ok() is .Some(v) { return olly.core.Value.Int(v) }
+    }
+    let v = std.num.parse_f64_bytes(raw) catch { _ => fail BadQuery { msg: "bad number" } }
+    olly.core.Value.Float(v)
+}
+
+priv fn parse_value(mut p: std.json.Pull, op: str) -> olly.core.Value fails { BadQuery, std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => olly.core.Value.Str(p.read_str()?)
+        .Number => parse_number(p.read_raw()?)?
+        .Bool => olly.core.Value.Bool(p.read_bool()?)
+        _ => fail BadQuery { msg: "\"$op\" compares with a string, a number or a boolean" }
+    }
+}
+
+/// `"<ts>:<seq>"`, for example `"1767139199000000000:42"`.
+priv fn parse_cursor(text: str) -> olly.core.Cursor fails { BadQuery } {
+    let at = text.find(":") catch { _ => fail BadQuery { msg: "\"cursor\" must look like \"<ts>:<seq>\"" } }
+    let ts = std.num.parse_i64(text[..at]) catch { _ => fail BadQuery { msg: "\"cursor\" has a bad timestamp" } }
+    let seq = std.num.parse_u64(text[at + 1..]) catch { _ => fail BadQuery { msg: "\"cursor\" has a bad sequence number" } }
+    olly.core.Cursor { ts, seq }
+}
+
+// ---- fields and ids ----
+
+/// Resolves a field name. A name that is not a known field or alias is an attribute key.
+priv fn field_named(mut q: olly.core.Query, name: str) -> olly.core.Field {
+    match name {
+        "ts" => return olly.core.Field.Ts
+        "duration" => return olly.core.Field.Dur
+        "num1" => return olly.core.Field.Num1
+        "num2" => return olly.core.Field.Num2
+        "trace_id" => return olly.core.Field.TraceId
+        "span_id" => return olly.core.Field.SpanId
+        "parent_span_id" => return olly.core.Field.ParentId
+        "service" | "resource.service.name" => return olly.core.Field.Service
+        "name" => return olly.core.Field.Name
+        "body" => return olly.core.Field.Body
+        _ => ()
+    }
+    if q.signal is .Logs {
+        match name {
+            "severity_number" => return olly.core.Field.Num1
+            "severity_text" => return olly.core.Field.Name
+            _ => ()
+        }
+    } else {
+        match name {
+            "kind" => return olly.core.Field.Num1
+            "status_code" => return olly.core.Field.Num2
+            "span_name" => return olly.core.Field.Name
+            "status_message" => return olly.core.Field.Body
+            _ => ()
+        }
+    }
+    q.attr(name)
+}
+
+/// Byte length of an id field, or 0 for a field that is not an id.
+priv fn id_len(f: olly.core.Field) -> u64 {
+    match f {
+        .TraceId => 16
+        .SpanId | .ParentId => 8
+        _ => 0
+    }
+}
+
+priv fn parse_id(mut p: std.json.Pull, len: u64) -> Vec<u8> fails { BadQuery, std.json.Bad } {
+    let hex = want_str(mut p, "an id value")?
+    let id = std.enc.hex_decode_vec(hex) catch { _ => fail BadQuery { msg: "id \"$hex\" is not a hex string" } }
+    if id.len() != len { fail BadQuery { msg: "id \"$hex\" must have ${len * 2} hex digits" } }
+    id
+}
+
+// ---- filters ----
+
+priv fn parse_filter(mut p: std.json.Pull, mut q: olly.core.Query) -> olly.core.Filter fails { BadQuery, std.json.Bad } {
+    if !(p.peek_kind()? is .Object) { fail BadQuery { msg: "a filter must be an object" } }
+    p.enter_object()?
+    let .Some(raw) = p.next_field_key()? else { fail BadQuery { msg: "a filter must have one operator" } }
+    let op = std.json.key_str(raw)?
+    let f = parse_op(mut p, mut q, op)?
+    if p.next_field_key()?.is_some() { fail BadQuery { msg: "a filter must have only one operator, combine them with \"and\"" } }
+    f
+}
+
+priv fn parse_op(mut p: std.json.Pull, mut q: olly.core.Query, op: str) -> olly.core.Filter fails { BadQuery, std.json.Bad } {
+    match op {
+        "and" => olly.core.Filter.And(parse_filters(mut p, mut q, op)?)
+        "or" => olly.core.Filter.Or(parse_filters(mut p, mut q, op)?)
+        "not" => olly.core.Filter.Not(Box.new(parse_filter(mut p, mut q)?))
+        "exists" => olly.core.Filter.Exists(field_named(mut q, want_str(mut p, "\"exists\"")?))
+        "eq" => parse_cmp(mut p, mut q, op, olly.core.Op.Eq)?
+        "ne" => parse_cmp(mut p, mut q, op, olly.core.Op.Ne)?
+        "lt" => parse_cmp(mut p, mut q, op, olly.core.Op.Lt)?
+        "lte" => parse_cmp(mut p, mut q, op, olly.core.Op.Le)?
+        "gt" => parse_cmp(mut p, mut q, op, olly.core.Op.Gt)?
+        "gte" => parse_cmp(mut p, mut q, op, olly.core.Op.Ge)?
+        "in" => parse_in(mut p, mut q)?
+        "contains" | "icontains" | "prefix" | "iprefix" | "token" | "regex" => parse_search(mut p, mut q, op)?
+        _ => fail BadQuery { msg: "unknown filter operator \"$op\"" }
+    }
+}
+
+priv fn parse_filters(mut p: std.json.Pull, mut q: olly.core.Query, op: str) -> Vec<olly.core.Filter> fails { BadQuery, std.json.Bad } {
+    let what = "\"$op\""
+    want_array(mut p, what)?
+    let parts: Vec<olly.core.Filter> = []
+    while p.next_elem_kind()? is .Some(_) {
+        parts.push(parse_filter(mut p, mut q)?)
+    }
+    parts
+}
+
+/// Opens `[field, value]`, returns the field name and moves to the value. `close_pair` ends it.
+priv fn open_pair(mut p: std.json.Pull, op: str) -> str fails { BadQuery, std.json.Bad } {
+    let list = "\"$op\""
+    let what = "the field name of \"$op\""
+    want_array(mut p, list)?
+    want_elem(mut p, op)?
+    let name = want_str(mut p, what)?
+    want_elem(mut p, op)?
+    name
+}
+
+priv fn want_elem(mut p: std.json.Pull, op: str) fails { BadQuery, std.json.Bad } {
+    if p.next_elem_kind()? is .None { fail BadQuery { msg: "\"$op\" needs [field, value]" } }
+}
+
+priv fn close_pair(mut p: std.json.Pull, op: str) fails { BadQuery, std.json.Bad } {
+    if p.next_elem_kind()?.is_some() { fail BadQuery { msg: "\"$op\" takes only [field, value]" } }
+}
+
+priv fn parse_cmp(mut p: std.json.Pull, mut q: olly.core.Query, name: str, op: olly.core.Op) -> olly.core.Filter fails { BadQuery, std.json.Bad } {
+    let field = field_named(mut q, open_pair(mut p, name)?)
+    let width = id_len(field)
+    if width == 0 {
+        let value = parse_value(mut p, name)?
+        close_pair(mut p, name)?
+        return olly.core.Filter.Cmp { field, op, value }
+    }
+    if !(op is .Eq | .Ne) { fail BadQuery { msg: "\"$name\" does not work on an id field, use \"eq\", \"ne\", \"in\" or \"exists\"" } }
+    let id = parse_id(mut p, width)?
+    close_pair(mut p, name)?
+    let same = olly.core.Filter.IdEq { field, id }
+    if op is .Eq { return same }
+    olly.core.Filter.And([olly.core.Filter.Exists(field), olly.core.Filter.Not(Box.new(same))])
+}
+
+priv fn parse_in(mut p: std.json.Pull, mut q: olly.core.Query) -> olly.core.Filter fails { BadQuery, std.json.Bad } {
+    let field = field_named(mut q, open_pair(mut p, "in")?)
+    let width = id_len(field)
+    want_array(mut p, "the value list of \"in\"")?
+    if width == 0 {
+        let values: Vec<olly.core.Value> = []
+        while p.next_elem_kind()? is .Some(_) { values.push(parse_value(mut p, "in")?) }
+        close_pair(mut p, "in")?
+        return olly.core.Filter.In { field, values }
+    }
+    let ids: Vec<olly.core.Filter> = []
+    while p.next_elem_kind()? is .Some(_) {
+        ids.push(olly.core.Filter.IdEq { field, id: parse_id(mut p, width)? })
+    }
+    close_pair(mut p, "in")?
+    olly.core.Filter.Or(ids)
+}
+
+/// The string searches. Case-insensitive needles and tokens are lowercased here, as `Filter` requires.
+priv fn parse_search(mut p: std.json.Pull, mut q: olly.core.Query, op: str) -> olly.core.Filter fails { BadQuery, std.json.Bad } {
+    let field = field_named(mut q, open_pair(mut p, op)?)
+    if id_len(field) != 0 { fail BadQuery { msg: "\"$op\" does not work on an id field, use \"eq\", \"ne\", \"in\" or \"exists\"" } }
+    let what = "the value of \"$op\""
+    let text = want_str(mut p, what)?
+    close_pair(mut p, op)?
+    match op {
+        "contains" => olly.core.Filter.Contains { field, needle: text, ci: false }
+        "icontains" => olly.core.Filter.Contains { field, needle: std.text.ascii_lower_str(text), ci: true }
+        "prefix" => olly.core.Filter.Prefix { field, needle: text, ci: false }
+        "iprefix" => olly.core.Filter.Prefix { field, needle: std.text.ascii_lower_str(text), ci: true }
+        "token" => olly.core.Filter.Token { field, token: std.text.ascii_lower_str(text) }
+        _ => olly.core.Filter.Regex { field, re: pattern_index(mut q, move text) }
+    }
+}
+
+/// Index of `src` in `q.patterns`, adding it when new.
+priv fn pattern_index(mut q: olly.core.Query, move src: str) -> u32 {
+    for i in 0..q.patterns.len() {
+        if q.patterns[i] == src { return i.to_u32() }
+    }
+    q.patterns.push(move src)
+    (q.patterns.len() - 1).to_u32()
+}
+
+// ---- aggregation ----
+
+priv fn parse_group_key(mut p: std.json.Pull, mut q: olly.core.Query) -> olly.core.GroupKey fails { BadQuery, std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => olly.core.GroupKey.Field(field_named(mut q, p.read_str()?))
+        .Object => {
+            p.enter_object()?
+            let .Some(raw) = p.next_field_key()? else { fail BadQuery { msg: "a group key object must be {\"bucket\": width}" } }
+            if !std.json.key_eq(raw, "bucket") { fail BadQuery { msg: "a group key object must be {\"bucket\": width}" } }
+            let width = want_i64(mut p, "\"bucket\"")?
+            if width <= 0 { fail BadQuery { msg: "\"bucket\" must be greater than 0" } }
+            if p.next_field_key()?.is_some() { fail BadQuery { msg: "a group key object must be {\"bucket\": width}" } }
+            olly.core.GroupKey.Bucket(width)
+        }
+        _ => fail BadQuery { msg: "a group key must be a field name or {\"bucket\": width}" }
+    }
+}
+
+priv fn agg_named(name: str) -> Option<olly.core.AggFn> {
+    match name {
+        "count" => .Some(olly.core.AggFn.Count)
+        "count_distinct" => .Some(olly.core.AggFn.CountDistinct)
+        "sum" => .Some(olly.core.AggFn.Sum)
+        "min" => .Some(olly.core.AggFn.Min)
+        "max" => .Some(olly.core.AggFn.Max)
+        "avg" => .Some(olly.core.AggFn.Avg)
+        "quantile" => .Some(olly.core.AggFn.Quantile)
+        _ => .None
+    }
+}
+
+priv fn parse_agg(mut p: std.json.Pull, mut q: olly.core.Query) -> olly.core.Agg fails { BadQuery, std.json.Bad } {
+    if !(p.peek_kind()? is .Object) { fail BadQuery { msg: "an aggregate must be an object" } }
+    let name: Option<str> = .None
+    let field: Option<olly.core.Field> = .None
+    let rank: Option<f64> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        match key {
+            "fn" if name.is_none() => name = .Some(want_str(mut p, "\"fn\"")?)
+            "field" if field.is_none() => field = .Some(field_named(mut q, want_str(mut p, "the \"field\" of an aggregate")?))
+            "q" if rank.is_none() => rank = .Some(parse_rank(mut p)?)
+            "fn" | "field" | "q" => fail BadQuery { msg: "key \"$key\" appears twice in an aggregate" }
+            _ => fail BadQuery { msg: "unknown key \"$key\" in an aggregate" }
+        }
+    }
+    let .Some(fn_name) = name else { fail BadQuery { msg: "an aggregate needs \"fn\"" } }
+    let .Some(func) = agg_named(fn_name) else { fail BadQuery { msg: "unknown aggregate function \"$fn_name\"" } }
+    if field.is_none() && func != olly.core.AggFn.Count { fail BadQuery { msg: "aggregate \"$fn_name\" needs a \"field\"" } }
+    let wants_rank = func == olly.core.AggFn.Quantile
+    if wants_rank && rank.is_none() { fail BadQuery { msg: "aggregate \"quantile\" needs \"q\"" } }
+    if !wants_rank && rank.is_some() { fail BadQuery { msg: "\"q\" is only for the \"quantile\" aggregate" } }
+    olly.core.Agg { func, field, q: rank ?? 0.0 }
+}
+
+priv fn parse_rank(mut p: std.json.Pull) -> f64 fails { BadQuery, std.json.Bad } {
+    if !(p.peek_kind()? is .Number) { fail BadQuery { msg: "\"q\" must be a number" } }
+    let raw = p.read_raw()?
+    let v = std.num.parse_f64_bytes(raw) catch { _ => fail BadQuery { msg: "\"q\" must be a number" } }
+    if !(v >= 0.0 && v <= 1.0) { fail BadQuery { msg: "\"q\" must be between 0 and 1" } }
+    v
+}

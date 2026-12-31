@@ -1,0 +1,183 @@
+namespace olly.query
+
+// Body searches on template-encoded row groups, against the oracle.
+
+priv fn body_rec(i: u64, body: str) -> olly.core.Record { olly.core.Record { ts: 1000 + i.to_i64(), seq: i + 1, body: body.clone() } }
+
+priv fn body_contains(needle: str, ci: bool) -> olly.core.Filter { olly.core.Filter.Contains { field: olly.core.Field.Body, needle: needle.clone(), ci } }
+
+priv fn body_prefix(needle: str, ci: bool) -> olly.core.Filter { olly.core.Filter.Prefix { field: olly.core.Field.Body, needle: needle.clone(), ci } }
+
+priv fn body_token(token: str) -> olly.core.Filter { olly.core.Filter.Token { field: olly.core.Field.Body, token: token.clone() } }
+
+priv fn body_cmp(op: olly.core.Op, v: str) -> olly.core.Filter { olly.core.Filter.Cmp { field: olly.core.Field.Body, op, value: olly.core.Value.Str(v.clone()) } }
+
+/// Rows that pass `f`, by the engine. Fails the caller's assert (`std.u64.MAX`) when it differs from the oracle.
+priv fn hits(f: olly.core.Filter, patterns: [str], recs: [olly.core.Record], w: World) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Stop } {
+    let q = olly.core.Query { filter: f.clone(), limit: 100_000 }
+    for p in patterns { q.patterns.push(p.clone()) }
+    if !agrees(q, recs, w, std.i64.MIN) { return std.u64.MAX }
+    let n: u64 = try {
+        run_rows(q, olly.api.Patterns.compile(q.patterns)?, w.mem, w.segs, Ctl {})?.rows.len()
+    } catch { _ => std.u64.MAX }
+    n
+}
+
+priv fn all_templates(w: World) -> bool {
+    w.segs[0].with { f =>
+        let ok = f.seg.group_count() > 0
+        for rg in 0..f.seg.group_count() { ok = ok && f.seg.body_is_template(rg) }
+        ok
+    }
+}
+
+/// 60 rows in 4 row groups: six shapes, ten rows each.
+priv fn shaped() -> Vec<olly.core.Record> {
+    Vec.from_fn(60) { i =>
+        let k = i / 6
+        let body = match i % 6 {
+            0 => "User $k logged in from 10.0.0.$k"
+            1 => "connection reset by peer"
+            2 => "k$k-v${k}x took ${k}ms"
+            3 => "größe ${k}€ überschritten"
+            4 => " [id$k] "
+            _ => ""
+        }
+        body_rec(i, body)
+    }
+}
+
+test "contains on templates: static, variable, and across both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = shaped()
+        let w = one_segment(dir, recs, 16)?
+        defer close_world(move w)
+        assert all_templates(w)
+        let cases: [(str, bool, u64); 30] = [
+            ("logged in", false, 10), ("Logged in", false, 0), ("logged in", true, 10), ("reset", false, 10),
+            // Inside a variable, a whole one, and every variable of the shape.
+            ("7", false, 4), ("id7", false, 1), ("d7", false, 1), ("7ms", false, 1), ("v3x", true, 1), ("ms", false, 10),
+            // Static text, a separator and a variable.
+            ("user 7 logged", true, 1), ("User 7 logged", false, 1), ("ser 7 l", false, 1), ("r 7", false, 1), ("7 logged", false, 1),
+            // Two variables with a separator between them, and pieces of them.
+            ("k3-v3x", false, 1), ("3-v3", false, 1), ("k3-v4x", false, 0), ("0.0.7", false, 1), ("k3v3", false, 0),
+            // Ends of the body and separators at the edges.
+            ("User", false, 10), ("5ms", false, 1), (" [id5] ", false, 1), ("] ", false, 10), (" ", false, 50), (" [", false, 10),
+            // Unicode and the empty needle.
+            ("€ über", false, 10), ("5€", false, 1), ("ÜBER", true, 0), ("", false, 50),
+        ]
+        for c in cases {
+            let n = hits(body_contains(c.0, c.1), [], recs, w)
+            assert n == c.2
+        }
+    }
+}
+
+test "prefix, token, regex and equality on templates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = shaped()
+        let w = one_segment(dir, recs, 16)?
+        defer close_world(move w)
+        let prefixes: [(str, bool, u64); 14] = [
+            ("User", false, 10), ("Us", false, 10), ("User ", false, 10), ("User 7", false, 1), ("User 7 logged in from 10.0", false, 1),
+            ("user 7 LOGGED", false, 0), ("user 7 logged", true, 1), ("k", false, 10), ("k3-", false, 1), ("k3-v", false, 1), ("3", false, 0),
+            (" [id", false, 10), ("connection reset by peer!", false, 0), ("", false, 50),
+        ]
+        for c in prefixes { assert hits(body_prefix(c.0, c.1), [], recs, w) == c.2 }
+        let tokens: [(str, u64); 10] = [
+            ("user", 10), ("use", 0), ("7", 1), ("10", 10), ("id7", 1), ("7ms", 1), ("überschritten", 10), ("connection", 10), ("a b", 0), ("", 0),
+        ]
+        for c in tokens { assert hits(body_token(c.0), [], recs, w) == c.1 }
+        let regexes: [(str, u64); 6] = [("^User [3-5] ", 3), ("peer$", 10), (r"\d+ms", 10), ("(?i)USER 7", 1), ("^$", 0), ("x*", 50)]
+        for c in regexes { assert hits(olly.core.Filter.Regex { field: olly.core.Field.Body, re: 0 }, [c.0.clone()], recs, w) == c.1 }
+        assert hits(body_cmp(.Eq, "k3-v3x took 3ms"), [], recs, w) == 1
+        assert hits(body_cmp(.Eq, "k3-v3x took 4ms"), [], recs, w) == 0
+        assert hits(body_cmp(.Eq, "connection reset by peer"), [], recs, w) == 10
+        assert hits(body_cmp(.Eq, "Connection reset by peer"), [], recs, w) == 0
+        assert hits(body_cmp(.Ne, "k3-v3x took 3ms"), [], recs, w) == 49
+        assert hits(body_cmp(.Ne, "connection reset by peer"), [], recs, w) == 40
+        assert hits(body_cmp(.Lt, "User 5"), [], recs, w) == 15
+        assert hits(body_cmp(.Ge, "k3"), [], recs, w) == 7
+        let some = olly.core.Filter.In { field: olly.core.Field.Body, values: [olly.core.Value.Str("k3-v3x took 3ms"), olly.core.Value.Str(" [id2] "), olly.core.Value.Int(3)] }
+        assert hits(some, [], recs, w) == 2
+        assert hits(olly.core.Filter.Exists(olly.core.Field.Body), [], recs, w) == 50
+    }
+}
+
+// ---- random text over a small alphabet, so that pieces collide often ----
+
+priv const PIECES: [str; 14] = ["a", "A", "b", "1", "2", "_", " ", "-", ".", "é", "ab", "a1", " a", "É"]
+
+priv fn random_text(mut r: std.rand.Rng, most: u64) -> str {
+    let s = ""
+    for _ in 0..r.below(most + 1) { s.push(PIECES[r.below(PIECES.len())]) }
+    s
+}
+
+/// A body from one of a few shapes, where `#` is replaced by a random token with a digit.
+priv fn from_shape(mut r: std.rand.Rng, shape: str) -> str {
+    let s = ""
+    for part in shape.split("#") {
+        s.push(part)
+        s.push(["1", "2a", "a1", "é2", "12", "_1"][r.below(6)])
+    }
+    s
+}
+
+/// A piece of `s` between characters, sometimes with one character changed.
+priv fn piece_of(mut r: std.rand.Rng, s: str) -> str {
+    if s.len() == 0 { return random_text(mut r, 3) }
+    let from = s.floor_char_boundary(r.below(s.len()))
+    let to = s.floor_char_boundary(std.num.min(from + r.range_u64(1, 9), s.len()))
+    let out = s[from..to].clone()
+    if r.below(4) == 0 { out.push(PIECES[r.below(PIECES.len())]) }
+    out
+}
+
+test "differential: body searches on random templates" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let shapes: Vec<str> = []
+        for _ in 0..6 {
+            let s = random_text(mut r, 5)
+            s.push(["", "#", " #", "# "][r.below(4)])
+            s.push(random_text(mut r, 4))
+            shapes.push(s)
+        }
+        let recs: Vec<olly.core.Record> = Vec.from_fn(90) { i => body_rec(i, from_shape(mut r, shapes[r.below(6)])) }
+        let w = one_segment(dir, recs, 30)?
+        defer close_world(move w)
+        assert all_templates(w)
+        let wrong: u64 = 0
+        for _ in 0..80 {
+            let ci = r.below(2) == 0
+            let text = piece_of(mut r, recs[r.below(90)].body)
+            if ci { text = std.text.ascii_lower_str(text) }
+            let f = match r.below(6) {
+                0 | 1 | 2 => body_contains(text, ci)
+                3 => {
+                    // Usually the start of a real body.
+                    let from = if r.below(3) == 0 { text } else { recs[r.below(90)].body.clone() }
+                    let lower = std.text.ascii_lower_str(from)
+                    let start = (if ci { lower } else { from })
+                    let k = start.floor_char_boundary(std.num.min(start.len(), r.below(9)))
+                    let part = start[..k].clone()
+                    body_prefix(part, ci)
+                }
+                4 => body_token(std.text.ascii_lower_str(text))
+                _ => {
+                    let ops: [olly.core.Op; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+                    body_cmp(ops[r.below(6)], recs[r.below(90)].body)
+                }
+            }
+            if hits(f, [], recs, w) == std.u64.MAX { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}

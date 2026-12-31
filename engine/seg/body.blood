@@ -1,0 +1,113 @@
+namespace olly.seg
+
+// Body templates. A token is a maximal run of `olly.core.is_token_byte` bytes. A token with an ASCII
+// digit is a variable. The template is the body with each variable replaced by the byte VAR_MARK.
+// UTF-8 text never holds VAR_MARK. A row group with a body that does is stored as plain strings.
+
+/// Stands for one variable inside a template.
+pub const VAR_MARK: u8 = 0xFF
+
+priv const TOKEN: u8 = 1
+priv const DIGIT: u8 = 2
+
+/// Byte classes for the tokenizer: 0 separator, TOKEN, TOKEN | DIGIT.
+priv fn byte_classes() -> Vec<u8> {
+    Vec.from_fn(256) { i =>
+        let c = i.to_u8()
+        if c >= '0' && c <= '9' { TOKEN | DIGIT } else if olly.core.is_token_byte(c) { TOKEN } else { 0 }
+    }
+}
+
+/// Writes the template of `body` to `tmpl` and appends its variables to `vars`.
+priv fn split_body(body: [u8], cls: [u8], mut tmpl: Vec<u8>, mut vars: StrList) {
+    let n = body.len()
+    let at: u64 = 0
+    let copied: u64 = 0
+    tmpl.clear()
+    while at < n {
+        while at < n && cls[body[at].to_u64()] == 0 { at += 1 }
+        let start = at
+        let seen: u8 = 0
+        while at < n {
+            let c = cls[body[at].to_u64()]
+            if c == 0 { break }
+            seen |= c
+            at += 1
+        }
+        if seen & DIGIT != 0 {
+            tmpl.push_bytes(body[copied..start])
+            tmpl.push_byte(VAR_MARK)
+            list_push(mut vars, body[start..at])
+            copied = at
+        }
+    }
+    tmpl.push_bytes(body[copied..n])
+}
+
+/// All parts of the body column of one row group.
+pub struct BodyCol {
+    /// False when the row group fell back to a string column. Then only `text` is filled.
+    pub is_template: bool = false
+    pub text: StrCol
+    pub templates: StrList
+    /// Template of each row, or `templates.len()` when the row has no body.
+    pub ids: Vec<u32> = []
+    /// Variables of all rows, in row order and then in body order.
+    pub vars: StrList
+    /// Index in `vars` of the first variable of each row, plus one end entry.
+    pub first_var: Vec<u32> = []
+}
+
+pub fn BodyCol.new() -> BodyCol {
+    BodyCol { text: StrCol.new(), templates: StrList.new(), vars: StrList.new() }
+}
+
+/// Fills `first`, the index of each row's first variable, plus one end entry.
+/// Fails when the templates do not use exactly `n_vars` variables.
+pub fn first_vars(templates: StrList, ids: [u32], n_vars: u64, mut first: Vec<u32>) fails { SegError } {
+    let counts: Vec<u64> = Vec.with_capacity(templates.len() + 1)
+    for e in 0..templates.len() { counts.push(std.bytes.count_byte(templates.entry(e), VAR_MARK)) }
+    counts.push(0)
+    set_len(mut first, ids.len() + 1, 0u32)
+    let at: u64 = 0
+    for i in 0..ids.len() {
+        let e = ids[i].to_u64()
+        if e >= counts.len() { fail bad("template id out of range") }
+        first[i] = at.to_u32()
+        at += counts[e]
+    }
+    if at != n_vars { fail bad("variable count does not match the templates") }
+    first[ids.len()] = at.to_u32()
+}
+
+/// Appends the body of row `i` to `out`. A row without a body appends nothing.
+pub fn BodyCol.append_row(b: BodyCol, i: u64, mut out: Vec<u8>) {
+    if !b.is_template {
+        if b.text.get(i) is .Some(s) { out.push_bytes(s) }
+        return
+    }
+    let e = b.ids[i].to_u64()
+    if e >= b.templates.len() { return }
+    let t = b.templates.entry(e)
+    let v = b.first_var[i].to_u64()
+    let from: u64 = 0
+    loop {
+        let mark = std.bytes.find_byte(t, from, t.len(), VAR_MARK)
+        out.push_bytes(t[from..mark])
+        if mark == t.len() { return }
+        out.push_bytes(b.vars.entry(v))
+        v += 1
+        from = mark + 1
+    }
+}
+
+/// Rebuilds every body into `out`, one entry per row (empty for a row without a body).
+pub fn BodyCol.append_all(b: BodyCol, mut out: StrList) {
+    let rows = if b.is_template { b.ids.len() } else if b.text.is_dict { b.text.ids.len() } else { b.text.list.len() }
+    list_clear(mut out)
+    out.offs.reserve(rows)
+    for i in 0..rows {
+        b.append_row(i, mut out.data)
+        out.offs.push(out.data.len().to_u32())
+    }
+}

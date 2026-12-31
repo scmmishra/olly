@@ -1,0 +1,113 @@
+namespace olly.otlp
+
+/// Appends an OTLP `ExportLogsServiceRequest`. `seq` is not part of OTLP and is left out.
+pub fn encode_logs_proto(records: [olly.core.Record], mut out: std.bytes.Bytes) {
+    encode_proto(records, olly.core.Signal.Logs, mut out)
+}
+
+/// Appends an OTLP `ExportTraceServiceRequest`.
+pub fn encode_traces_proto(records: [olly.core.Record], mut out: std.bytes.Bytes) {
+    encode_proto(records, olly.core.Signal.Traces, mut out)
+}
+
+priv fn encode_proto(records: [olly.core.Record], sig: olly.core.Signal, mut out: std.bytes.Bytes) {
+    let w = proto.Writer.with_capacity(records.len() * 256)
+    let at: u64 = 0
+    while at < records.len() {
+        let end = resource_end(records, at)
+        let group = w.begin_message(1)
+        let res = w.begin_message(1)
+        if records[at].service.len() > 0 { write_kv_str(mut w, 1, "service.name", records[at].service) }
+        write_attrs(mut w, 1, records[at].attrs, Part.Resource)
+        w.end_message(1, res)
+        while at < end {
+            let stop = scope_end(records, at, end)
+            let scoped = w.begin_message(2)
+            write_scope(mut w, records[at])
+            for i in at..stop {
+                match sig {
+                    .Logs => write_log(mut w, records[i])
+                    .Traces => write_span(mut w, records[i])
+                }
+            }
+            w.end_message(2, scoped)
+            at = stop
+        }
+        w.end_message(1, group)
+    }
+    out.push_bytes(w.view_of())
+}
+
+priv fn write_scope(mut w: proto.Writer, r: olly.core.Record) {
+    let m = w.begin_message(1)
+    for a in r.attrs {
+        if !is_scope_field(a) { continue }
+        if a.val is .Str(s) {
+            if a.key == "scope.name" { w.string(1, s) } else { w.string(2, s) }
+        }
+    }
+    write_attrs(mut w, 3, r.attrs, Part.Scope)
+    w.end_message(1, m)
+}
+
+priv fn write_log(mut w: proto.Writer, r: olly.core.Record) {
+    let m = w.begin_message(2)
+    w.fixed64(1, r.ts.to_u64())
+    w.enum_i32(2, r.num1.to_i32())
+    w.string(3, r.name)
+    let body = w.begin_message(5)
+    w.present_string(1, r.body)
+    w.end_message(5, body)
+    write_attrs(mut w, 6, r.attrs, Part.Own)
+    w.bytes(9, r.trace_id)
+    w.bytes(10, r.span_id)
+    w.end_message(2, m)
+}
+
+priv fn write_span(mut w: proto.Writer, r: olly.core.Record) {
+    let m = w.begin_message(2)
+    w.bytes(1, r.trace_id)
+    w.bytes(2, r.span_id)
+    w.bytes(4, r.parent_id)
+    w.string(5, r.name)
+    w.enum_i32(6, r.num1.to_i32())
+    w.fixed64(7, r.ts.to_u64())
+    w.fixed64(8, end_time(r))
+    write_attrs(mut w, 9, r.attrs, Part.Own)
+    let status = w.begin_message(15)
+    w.string(2, r.body)
+    w.enum_i32(3, r.num2.to_i32())
+    w.end_message(15, status)
+    w.end_message(2, m)
+}
+
+priv fn write_attrs(mut w: proto.Writer, field: proto.FieldNumber, attrs: [olly.core.Attr], part: Part) {
+    for a in attrs {
+        if part_of(a.key) != part || is_scope_field(a) { continue }
+        write_kv(mut w, field, bare_key(a.key, part), a.val)
+    }
+}
+
+priv fn write_kv_str(mut w: proto.Writer, field: proto.FieldNumber, key: str, v: str) {
+    let kv = w.begin_message(field)
+    w.present_string(1, key)
+    let any = w.begin_message(2)
+    w.present_string(1, v)
+    w.end_message(2, any)
+    w.end_message(field, kv)
+}
+
+priv fn write_kv(mut w: proto.Writer, field: proto.FieldNumber, key: str, v: olly.core.Value) {
+    let kv = w.begin_message(field)
+    w.present_string(1, key)
+    let any = w.begin_message(2)
+    // The value is a oneof, so empty strings and zeros must be written too.
+    match v {
+        .Str(s) => w.present_string(1, s)
+        .Bool(x) => w.present_bool(2, x)
+        .Int(x) => w.present_int64(3, x)
+        .Float(x) => w.present_double(4, x)
+    }
+    w.end_message(2, any)
+    w.end_message(field, kv)
+}

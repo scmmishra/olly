@@ -1,0 +1,334 @@
+namespace olly.seg
+
+// Decoded columns of one row group, and the byte layouts they come from.
+// Every decoder checks lengths and index ranges, so a bad chunk fails and never traps.
+
+/// A list of byte strings: entry `e` is `data[offs[e]..offs[e + 1]]`.
+pub struct StrList {
+    pub data: Vec<u8>
+    /// `len() + 1` offsets. Empty only in a list that was never filled.
+    pub offs: Vec<u32>
+}
+
+pub fn StrList.new() -> StrList { StrList { data: [], offs: [0] } }
+
+@inline
+pub fn StrList.len(l: StrList) -> u64 { l.offs.len() - 1 }
+
+@inline
+pub fn StrList.entry(l: StrList, e: u64) -> [u8] from { l } {
+    l.data.view_range(l.offs[e].to_u64(), l.offs[e + 1].to_u64())
+}
+
+priv fn list_clear(mut l: StrList) {
+    l.data.clear()
+    l.offs.truncate(1)
+}
+
+@inline
+priv fn list_push(mut l: StrList, s: [u8]) {
+    l.data.push_bytes(s)
+    l.offs.push(l.data.len().to_u32())
+}
+
+/// Integer column. `vals` has one entry per row, 0 where the row has no value.
+pub struct IntCol {
+    pub vals: Vec<i64> = []
+    /// Bitmap of rows that have a value (see `bit`).
+    pub present: Vec<u64> = []
+    pub n_present: u64 = 0
+}
+
+/// Float column. `vals` has one entry per row, 0.0 where the row has no value.
+pub struct FloatCol {
+    pub vals: Vec<f64> = []
+    pub present: Vec<u64> = []
+    pub n_present: u64 = 0
+}
+
+/// Bool column. Both fields are bitmaps. A bit in `vals` is 0 where the row has no value.
+pub struct BoolCol {
+    pub vals: Vec<u64> = []
+    pub present: Vec<u64> = []
+    pub n_present: u64 = 0
+}
+
+/// Column of 8-byte ids (`span_id`, `parent_id`). Row `i` is `data[i * 8..i * 8 + 8]`, zeros when missing.
+pub struct IdCol {
+    pub data: Vec<u8> = []
+    pub present: Vec<u64> = []
+    pub n_present: u64 = 0
+}
+
+/// Trace ids: distinct ids back to back (16 bytes each) and the entry index of each row.
+pub struct TraceCol {
+    pub dict: Vec<u8> = []
+    /// Per row an index into `dict`, or `dict_len()` when the row has no trace id.
+    pub ids: Vec<u32> = []
+}
+
+@inline
+pub fn TraceCol.dict_len(c: TraceCol) -> u64 { c.dict.len() / 16 }
+
+/// The trace id of row `i`: 16 bytes, or empty.
+pub fn TraceCol.get(c: TraceCol, i: u64) -> [u8] from { c } {
+    let e = c.ids[i].to_u64()
+    if e < c.dict_len() { c.dict.view_range(e * 16, e * 16 + 16) } else { c.dict.view_range(0, 0) }
+}
+
+/// String column in one of two forms.
+///
+/// `is_dict`: `list` holds the distinct values, `ids[i]` is the entry of row `i`, or `list.len()` when
+/// the row has no value. So a table with `list.len() + 1` slots can be indexed by any id.
+/// Otherwise `list` holds one entry per row (empty when missing), and `present` tells missing rows
+/// from empty strings. `present` is filled in the plain form only, `ids` in the dictionary form only.
+pub struct StrCol {
+    pub is_dict: bool = true
+    pub list: StrList
+    pub ids: Vec<u32> = []
+    pub present: Vec<u64> = []
+    pub n_present: u64 = 0
+}
+
+pub fn StrCol.new() -> StrCol { StrCol { list: StrList.new() } }
+
+/// The value of row `i`, or `.None` when the row has none.
+pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
+    if c.is_dict {
+        let e = c.ids[i].to_u64()
+        if e < c.list.len() { .Some(c.list.entry(e)) } else { .None }
+    } else if bit(c.present, i) {
+        .Some(c.list.entry(i))
+    } else {
+        .None
+    }
+}
+
+// ---- layouts ----
+// Chunk bytes after decompression. `rows` and `np` (rows with a value) come from the footer.
+// [bitmap] is present only when np < rows.
+//   Ints    [bitmap] ints(np), values biased
+//   Delta   first: u64, ints(rows - 1) of zigzag(next - previous)
+//   Bytes   rows bytes
+//   Float   [bitmap] np * 8 bytes
+//   Bool    [bitmap] bitmap over rows with the values
+//   Fixed8  [bitmap] np * 8 bytes
+//   Trace   n: u32, n * 16 bytes, ints(rows) of entry indexes (n = none)
+//   Dict    n: u32, list(n), ints(rows) of entry indexes (n = none)
+//   Plain   [bitmap] list(np)
+//   Templates and Vars   n: u32, list(n)
+//   TemplateIds          ints(rows) of template indexes (template count = none)
+// list(n) is ints(n) of entry lengths, then the entry bytes.
+
+priv fn put_list(mut out: Vec<u8>, l: StrList, mut tmp: Vec<u64>) {
+    tmp.clear()
+    for e in 0..l.len() { tmp.push((l.offs[e + 1] - l.offs[e]).to_u64()) }
+    put_ints(mut out, tmp)
+    out.push_bytes(l.data)
+}
+
+priv fn get_list(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
+    // Restores the "never empty" rule of `offs` when a read fails half way.
+    get_list_inner(d, mut at, n, mut out) catch {
+        SegError { msg } => {
+            out.data.clear()
+            out.offs.clear()
+            out.offs.push(0)
+            fail SegError { msg }
+        }
+    }
+}
+
+priv fn get_list_inner(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
+    get_u32s(d, mut at, n, 0xFFFF_FFFF, mut out.offs)?
+    let total: u64 = 0
+    for i in 0..n {
+        let len = out.offs[i].to_u64()
+        out.offs[i] = total.to_u32()
+        total += len
+    }
+    out.offs.push(total.to_u32())
+    let bytes = take(d, mut at, total)?
+    if total > 0xFFFF_FFFF { fail bad("string data is too long") }
+    out.data.clear()
+    out.data.push_bytes(bytes)
+}
+
+/// Moves the `np` packed values at the front of `v` to the rows set in `present`.
+priv fn spread<T: std.Copy>(mut v: Vec<T>, present: [u64], rows: u64, np: u64, zero: T) {
+    set_len(mut v, rows, zero)
+    if np == rows { return }
+    let j = np
+    let i = rows
+    while i > 0 {
+        i -= 1
+        if bit(present, i) {
+            j -= 1
+            // Slot j < i is rewritten when the loop reaches it.
+            v.swap(i, j)
+        } else {
+            v[i] = zero
+        }
+    }
+}
+
+/// Reads the presence bitmap of a chunk, or fills it when every row has a value.
+priv fn get_present(d: [u8], mut at: u64, rows: u64, np: u64, mut out: Vec<u64>) fails { SegError } {
+    if np == rows {
+        fill_ones(mut out, rows)
+        return
+    }
+    if get_words(d, mut at, rows, mut out)? != np { fail bad("presence bitmap does not match the footer") }
+}
+
+priv fn done(d: [u8], at: u64) fails { SegError } {
+    if at != d.len() { fail bad("chunk has trailing bytes") }
+}
+
+priv fn decode_ints(d: [u8], rows: u64, np: u64, mut out: IntCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    get_ints(d, mut at, np, mut out.vals, 0i64) { x => unbias(x) }?
+    done(d, at)?
+    spread(mut out.vals, out.present, rows, np, 0i64)
+    out.n_present = np
+}
+
+priv fn decode_floats(d: [u8], rows: u64, np: u64, mut out: FloatCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    let p = take(d, mut at, np * 8)?
+    done(d, at)?
+    set_len(mut out.vals, np, 0.0f64)
+    for i in 0..np { out.vals[i] = std.f64.from_bits(std.bytes.load_u64_le(p, i * 8)) }
+    spread(mut out.vals, out.present, rows, np, 0.0f64)
+    out.n_present = np
+}
+
+priv fn decode_bools(d: [u8], rows: u64, np: u64, mut out: BoolCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    let _ = get_words(d, mut at, rows, mut out.vals)?
+    done(d, at)?
+    for i in 0..out.vals.len() {
+        if out.vals[i] & ~out.present[i] != 0 { fail bad("bool value on a row without one") }
+    }
+    out.n_present = np
+}
+
+priv fn decode_ids8(d: [u8], rows: u64, np: u64, mut out: IdCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    let p = take(d, mut at, np * 8)?
+    done(d, at)?
+    out.data.clear()
+    out.data.reserve_u8(rows * 8)
+    if np == rows {
+        out.data.push_bytes(p)
+    } else {
+        let j: u64 = 0
+        for i in 0..rows {
+            if bit(out.present, i) {
+                out.data.push_u64_le(std.bytes.load_u64_le(p, j * 8))
+                j += 1
+            } else {
+                out.data.push_u64_le(0)
+            }
+        }
+    }
+    out.n_present = np
+}
+
+priv fn decode_trace(d: [u8], rows: u64, mut out: TraceCol) fails { SegError } {
+    let at: u64 = 0
+    let n = take_u32(d, mut at)?
+    let p = take(d, mut at, n * 16)?
+    get_u32s(d, mut at, rows, n, mut out.ids)?
+    done(d, at)?
+    out.dict.clear()
+    out.dict.push_bytes(p)
+}
+
+priv fn decode_dict(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegError } {
+    let at: u64 = 0
+    let n = take_u32(d, mut at)?
+    if n > rows { fail bad("more dictionary entries than rows") }
+    get_list(d, mut at, n, mut out.list)?
+    get_u32s(d, mut at, rows, n, mut out.ids)?
+    done(d, at)?
+    out.is_dict = true
+    out.present.clear()
+    out.n_present = np
+}
+
+priv fn decode_plain(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    get_list(d, mut at, np, mut out.list)?
+    done(d, at)?
+    if np < rows {
+        // Offsets of `np` entries become offsets of `rows` entries: a missing row repeats its start.
+        set_len(mut out.list.offs, rows + 1, 0u32)
+        let end = out.list.data.len().to_u32()
+        let j = np
+        let i = rows
+        out.list.offs[rows] = end
+        while i > 0 {
+            i -= 1
+            if bit(out.present, i) {
+                j -= 1
+                end = out.list.offs[j]
+            }
+            out.list.offs[i] = end
+        }
+    }
+    out.is_dict = false
+    out.ids.clear()
+    out.n_present = np
+}
+
+/// Every row holds `value`.
+priv fn const_str(value: [u8], rows: u64, mut out: StrCol) {
+    list_clear(mut out.list)
+    list_push(mut out.list, value)
+    fill_all(mut out.ids, rows, 0u32)
+    out.present.clear()
+    out.is_dict = true
+    out.n_present = rows
+}
+
+/// No row has a value.
+priv fn empty_str(rows: u64, mut out: StrCol) {
+    list_clear(mut out.list)
+    fill_all(mut out.ids, rows, 0u32)
+    out.present.clear()
+    out.is_dict = true
+    out.n_present = 0
+}
+
+@inline
+priv fn zigzag(d: u64) -> u64 { (d << 1) ^ (d.to_i64() >> 63).to_u64() }
+
+@overflow(wrap)
+priv fn put_deltas(mut out: Vec<u8>, xs: [u64], mut tmp: Vec<u64>) {
+    tmp.clear()
+    for i in 1..xs.len() { tmp.push(zigzag(xs[i] - xs[i - 1])) }
+    out.push_u64_le(xs[0])
+    put_ints(mut out, tmp)
+}
+
+/// Undoes `put_deltas` for a non-empty column.
+@overflow(wrap)
+priv fn decode_deltas<T: std.Copy>(d: [u8], rows: u64, mut out: Vec<T>, zero: T, to: (u64) -> T, from: (T) -> u64) fails { SegError } {
+    if rows == 0 { fail bad("empty row group") }
+    let at: u64 = 0
+    let acc = take_u64(d, mut at)?
+    get_ints(d, mut at, rows - 1, mut out, zero) { z => to((z >> 1) ^ (0 - (z & 1))) }?
+    done(d, at)?
+    set_len(mut out, rows, zero)
+    for i in 0..rows {
+        let step = from(out[i])
+        out[i] = to(acc)
+        acc += step
+    }
+}

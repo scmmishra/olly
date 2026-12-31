@@ -1,0 +1,272 @@
+namespace olly.bench
+
+priv const T0: i64 = 1_767_139_200_000_000_000
+priv const DAY_NS: i64 = 86_400 * SECOND_NS
+
+priv fn config(rows: u64) -> GenConfig { GenConfig { rows, start_ts: T0, span_ns: DAY_NS, span_rows: rows } }
+
+priv fn limits() -> olly.otlp.Limits { olly.otlp.Limits { now_ns: T0, lookback_ns: 10 * DAY_NS } }
+
+priv fn same_value(a: olly.core.Value, b: olly.core.Value) -> bool {
+    match a {
+        .Str(x) => b is .Str(y) && x == y
+        .Int(x) => b is .Int(y) && x == y
+        .Float(x) => b is .Float(y) && x.to_bits() == y.to_bits()
+        .Bool(x) => b is .Bool(y) && x == y
+    }
+}
+
+/// Equal apart from `seq`. Attributes are compared by key, in any order.
+priv fn same_record(a: olly.core.Record, b: olly.core.Record) -> bool {
+    if a.ts != b.ts || a.dur != b.dur || a.num1 != b.num1 || a.num2 != b.num2 { return false }
+    if !a.trace_id.eq(b.trace_id) || !a.span_id.eq(b.span_id) || !a.parent_id.eq(b.parent_id) { return false }
+    if a.service != b.service || a.name != b.name || a.body != b.body || a.attrs.len() != b.attrs.len() { return false }
+    for x in a.attrs {
+        let found = false
+        for y in b.attrs {
+            if x.key == y.key && same_value(x.val, y.val) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+test "the same seed and index give the same record" {
+    let c = config(1_000_000)
+    let g = Gen.new(7, c)
+    for i in [0u64, 1, 999, 1024, 77_777, 999_999] {
+        assert same_record(log_record(7, i, c), g.record(olly.core.Signal.Logs, i))
+        assert same_record(span_record(7, i, c), g.record(olly.core.Signal.Traces, i))
+        assert !same_record(log_record(8, i, c), log_record(7, i, c))
+        assert !same_record(span_record(8, i, c), span_record(7, i, c))
+    }
+}
+
+test "a reused row keeps nothing of the row before" {
+    let g = Gen.new(3, config(100_000))
+    let row = Row.new()
+    for i in 0..300u64 {
+        g.fill(olly.core.Signal.Logs, i, mut row)
+        assert same_record(g.to_record(row), g.record(olly.core.Signal.Logs, i))
+        g.fill(olly.core.Signal.Traces, i, mut row)
+        assert same_record(g.to_record(row), g.record(olly.core.Signal.Traces, i))
+    }
+}
+
+priv fn decoded(body: [u8], sig: olly.core.Signal, f: Format) -> olly.core.RowBuf fails { olly.otlp.BadPayload } {
+    let rb = olly.core.RowBuilder.new()
+    let d = match f {
+        .Ndjson => olly.otlp.decode_ndjson(body, limits(), mut rb)?
+        .Proto => if sig is .Logs { olly.otlp.decode_logs_proto(body, limits(), mut rb)? } else { olly.otlp.decode_traces_proto(body, limits(), mut rb)? }
+        .Json => if sig is .Logs { olly.otlp.decode_logs_json(body, limits(), mut rb)? } else { olly.otlp.decode_traces_json(body, limits(), mut rb)? }
+    }
+    assert d.rejected == 0
+    rb.finish()
+}
+
+/// Every format of a batch decodes to the generated records.
+priv fn check_round_trip(sig: olly.core.Signal, f: Format) fails { olly.otlp.BadPayload } {
+    let g = Gen.new(11, config(50_000))
+    let e = Encoder.new()
+    for first in [0u64, 5000, 49_000] {
+        let body = std.bytes.Bytes.new()
+        g.encode(sig, f, first, 1000, mut e, mut body)
+        let rows = decoded(body, sig, f)?
+        assert rows.len() == 1000
+        let want = batch_records(g, sig, e.order)
+        for i in 0..1000 { assert same_record(rows.record(i), want[i]) }
+    }
+}
+
+test "log payloads decode to the same records" {
+    check_round_trip(olly.core.Signal.Logs, Format.Proto)?
+    check_round_trip(olly.core.Signal.Logs, Format.Json)?
+    check_round_trip(olly.core.Signal.Logs, Format.Ndjson)?
+}
+
+test "span payloads decode to the same records" {
+    check_round_trip(olly.core.Signal.Traces, Format.Proto)?
+    check_round_trip(olly.core.Signal.Traces, Format.Json)?
+}
+
+test "the direct protobuf writer gives the bytes of the otlp encoder" {
+    let g = Gen.new(5, config(100_000))
+    let e = Encoder.new()
+    for first in [0u64, 3, 20_000] {
+        for logs in [true, false] {
+            let sig = if logs { olly.core.Signal.Logs } else { olly.core.Signal.Traces }
+            let fast = std.bytes.Bytes.new()
+            g.encode(sig, Format.Proto, first, 700, mut e, mut fast)
+            let records = batch_records(g, sig, e.order)
+            let slow = std.bytes.Bytes.new()
+            if logs { olly.otlp.encode_logs_proto(records, mut slow) } else { olly.otlp.encode_traces_proto(records, mut slow) }
+            assert fast.view_of().eq(slow.view_of())
+        }
+    }
+}
+
+test "a trace batch holds each of its rows once" {
+    let g = Gen.new(5, config(100_000))
+    let order: Vec<(u64, u64)> = []
+    batch_order(g, olly.core.Signal.Traces, 100, 5000, mut order)
+    let row = Row.new()
+    let seen: Vec<bool> = Vec.filled(5000, false)
+    for x in order {
+        assert !seen[x.1 - 100]
+        seen[x.1 - 100] = true
+        g.fill(olly.core.Signal.Traces, x.1, mut row)
+        assert row.pod == x.0
+    }
+    assert order.len() == 5000
+}
+
+test "log distributions" {
+    let n: u64 = 40_000
+    // Ten lines per second, so that a late line passes many others.
+    let c = GenConfig { span_ns: 4000 * SECOND_NS, ..config(n) }
+    let g = Gen.new(1, c)
+    let row = Row.new()
+    let services: Vec<u64> = Vec.filled(SERVICE_COUNT, 0)
+    let templates: Vec<u64> = Vec.filled(TEMPLATES.len(), 0)
+    let sev = [0u64, 0, 0]
+    let traced: u64 = 0
+    let unicode: u64 = 0
+    let late: u64 = 0
+    let newest = T0
+    for i in 0..n {
+        g.fill(olly.core.Signal.Logs, i, mut row)
+        services[g.pods[row.pod].svc] += 1
+        templates[row.template] += 1
+        if row.num1 == WARN { sev[1] += 1 } else if row.num1 == ERROR { sev[2] += 1 } else { sev[0] += 1 }
+        if row.has_trace { traced += 1 }
+        if !row.body.view_of().is_ascii() { unicode += 1 }
+        if row.ts < newest { late += 1 }
+        newest = std.num.max(newest, row.ts)
+        assert row.ts >= T0 && row.ts < T0 + c.span_ns
+        assert newest - row.ts <= MAX_LATE_NS
+        assert row.slots.len() >= 3 && row.slots.len() <= 8
+    }
+    assert services[0] * 100 / n >= 21 && services[0] * 100 / n <= 27
+    assert services[0] > 20 * services[19] && services[19] > 0
+    for t in templates { assert t > 0 }
+    assert sev[0] * 100 / n >= 88
+    assert sev[1] * 1000 / n >= 15 && sev[1] * 1000 / n <= 70
+    assert sev[2] * 1000 / n >= 10 && sev[2] * 1000 / n <= 50
+    assert traced * 100 / n >= 30 && traced * 100 / n <= 37
+    assert unicode * 1000 / n >= 10 && unicode * 1000 / n <= 60
+    assert late * 1000 / n >= 4 && late * 1000 / n <= 16
+}
+
+test "several log lines share a trace id, and the trace is in the span stream" {
+    let n: u64 = 64_000
+    let g = Gen.new(2, config(n))
+    let row = Row.new()
+    let logs: Map<u64, u64> = Map.new()
+    let traced: u64 = 0
+    for i in 0..n / 4 {
+        g.fill(olly.core.Signal.Logs, i, mut row)
+        if row.has_trace {
+            traced += 1
+            logs.insert(row.trace_lo, row.trace_hi)
+        }
+    }
+    assert traced > 4 * logs.len()
+    let spans: Set<u64> = Set.new()
+    for i in 0..n {
+        g.fill(olly.core.Signal.Traces, i, mut row)
+        spans.insert(row.trace_lo)
+    }
+    for t in logs.keys_view() { assert spans.contains(t) }
+}
+
+test "the rare phrase and the rare token come about once per million lines" {
+    let phrases: u64 = 0
+    let tokens: u64 = 0
+    let first_phrase: Option<u64> = .None
+    let first_token: Option<u64> = .None
+    for i in 0..8_000_000u64 {
+        match rare_of(1, i) {
+            .Phrase => {
+                phrases += 1
+                if first_phrase.is_none() { first_phrase = .Some(i) }
+            }
+            .Token => {
+                tokens += 1
+                if first_token.is_none() { first_token = .Some(i) }
+            }
+            .No => ()
+        }
+    }
+    assert phrases >= 2 && phrases <= 18
+    assert tokens >= 2 && tokens <= 18
+    let c = config(8_000_000)
+    assert log_record(1, first_phrase ?? 0, c).body == RARE_PHRASE
+    assert log_record(1, first_token ?? 0, c).body.ends_with(" core=$RARE_TOKEN")
+}
+
+test "spans form complete trees with parents that start first" {
+    let n: u64 = 8 * SPAN_BLOCK
+    let g = Gen.new(9, config(n))
+    let row = Row.new()
+    let start: Map<u64, i64> = Map.new()
+    let sizes: Map<u64, u64> = Map.new()
+    let failed: u64 = 0
+    for i in 0..n {
+        g.fill(olly.core.Signal.Traces, i, mut row)
+        assert row.slots.len() >= 6 && row.slots.len() <= 10
+        if row.parent_id != 0 { assert start.get(row.parent_id)? <= row.ts }
+        assert !start.contains(row.span_id)
+        start.insert(row.span_id, row.ts)
+        let pos = span_pos(9, i)
+        assert pos.span < MAX_SPANS
+        sizes.insert(pos.trace, (sizes.lookup(pos.trace) ?? 0) + 1)
+        if row.num2 == 2 {
+            failed += 1
+            assert row.body.len() > 0
+        }
+    }
+    assert sizes.len() == config(n).traces()
+    let keys = sizes.keys_view()
+    for t in keys {
+        let len = sizes.get(t)?
+        assert len == trace_len(9, t) && len >= 4 && len <= 12
+    }
+    assert failed * 1000 / n >= 12 && failed * 1000 / n <= 30
+}
+
+test "every flow is a tree" {
+    for f in FLOWS {
+        for s in 1..MAX_SPANS { assert f.parents[s].to_u64() < s && f.ops[s].to_u64() < SPAN_OPS.len() }
+    }
+}
+
+test "one attribute key has a type that depends on the service" {
+    let g = Gen.new(4, config(100_000))
+    let row = Row.new()
+    let ints: u64 = 0
+    let strings: u64 = 0
+    for i in 0..5000 {
+        g.fill(olly.core.Signal.Logs, i, mut row)
+        for a in row.slots {
+            if a.key != K_EVENT_CODE { continue }
+            if g.pods[row.pod].svc % 2 == 0 {
+                assert a.tag == olly.core.T_INT
+                ints += 1
+            } else {
+                assert a.tag == olly.core.T_STR
+                strings += 1
+            }
+        }
+    }
+    assert ints > 100 && strings > 100
+}
+
+test "text helpers" {
+    let out = std.bytes.Bytes.new()
+    push_time(mut out, T0 + 45_296_789 * 1_000_000)
+    out.push_byte(' ')
+    push_millis(mut out, 12_045)
+    out.push_byte(' ')
+    push_cents(mut out, 1207)
+    assert out.to_str()? == "2025-12-31T12:34:56.789Z 12.045 12.07"
+}

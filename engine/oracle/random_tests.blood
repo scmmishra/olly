@@ -1,0 +1,329 @@
+namespace olly.oracle
+
+// Random tests over generated data. A plain `blood test` runs 8 seeds. For a deep run:
+//   blood test oracle -k random --seeds 0:2000 --engine native --release
+
+priv fn signal_of(seed: u64) -> olly.core.Signal { olly.core.Signal.from_index(seed % 2) }
+
+/// A new seed for step `i` of a test run.
+priv fn sub_seed(seed: u64, i: u64) -> u64 { std.rand.splitmix_word(seed, i) }
+
+// ---- the engine's row evaluator against the oracle ----
+
+/// Seqs of the rows where `core/eval.blood` and the oracle disagree about `q.filter`.
+priv fn disagreements(records: Vec<olly.core.Record>, b: olly.core.RowBuf, q: olly.core.Query) -> Vec<u64> fails { olly.api.BadQuery } {
+    let pats = olly.api.Patterns.compile(q.patterns)?
+    let ev = olly.core.RowEval.new(q.keys, b)
+    let out: Vec<u64> = []
+    for i in 0..records.len() {
+        let engine = olly.core.row_matches(ev, q.filter, b, i, { re, s => pats.matches(re, s) })
+        if engine != matches(records[i], q, q.filter, pats) { out.push(records[i].seq) }
+    }
+    out
+}
+
+priv fn row_buf(records: Vec<olly.core.Record>) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    for r in records { rb.push_record(r) }
+    rb.finish()
+}
+
+/// Prints the query as JSON when the two differ, so the case can be repeated by hand (`--show-output`, not in release).
+priv fn assert_agreement(records: Vec<olly.core.Record>, b: olly.core.RowBuf, q: olly.core.Query) fails { olly.api.BadQuery } {
+    let bad = disagreements(records, b, q)?
+    if bad.len() > 0 { let _ = dbg("seqs $bad differ for ${query_text(q)}") }
+    assert bad.len() == 0
+}
+
+test "random: row_matches agrees with the oracle" (seed: u64) {
+    let records = gen_records(seed, 80, signal_of(seed))
+    let b = row_buf(records)
+    assert b.len() == 80
+    for i in 0..40 { assert_agreement(records, b, gen_query(sub_seed(seed, i), records, signal_of(seed)))? }
+}
+
+test "random: row_matches agrees with the oracle on single nodes" (seed: u64) {
+    // Without And, Or and Not around them, a wrong leaf cannot be hidden by its neighbours.
+    let records = gen_records(seed, 80, signal_of(seed))
+    let b = row_buf(records)
+    let r = std.rand.seeded(seed)
+    for _ in 0..60 {
+        let q = olly.core.Query {}
+        let f = gen_leaf(mut r, mut q, records)
+        q.filter = f
+        assert_agreement(records, b, q)?
+    }
+}
+
+test "random: row_matches agrees with the oracle on nan and infinity" (seed: u64) {
+    let records = gen_records(seed, 80, signal_of(seed))
+    let b = row_buf(records)
+    let ops: [olly.core.Op; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+    let odd: [f64; 4] = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, -0.0]
+    let keys: [str; 4] = ["latency", "count", "ok", "http.status_code"]
+    for key in keys {
+        for x in odd {
+            for op in ops {
+                let q = olly.core.Query {}
+                let field = q.attr(key)
+                q.filter = olly.core.Filter.Cmp { field, op, value: olly.core.Value.Float(x) }
+                assert_agreement(records, b, q)?
+            }
+        }
+    }
+}
+
+// ---- paging ----
+
+test "random: paging returns every row once, in order" (seed: u64) {
+    let records = gen_records(seed, 150, signal_of(seed))
+    for i in 0..12 {
+        let q = gen_query(sub_seed(seed, i), records, signal_of(seed))
+        q.cursor = .None
+        q.limit = 1000
+        let all = run_rows(records, q, ALL_TIME)?
+        assert all.next.is_none()
+        q.limit = i % 7 + 1
+        let walked: Vec<u64> = []
+        let pages: u64 = 0
+        loop {
+            let page = run_rows(records, q, ALL_TIME)?
+            assert page.rows.len() <= q.limit
+            for r in page.rows { walked.push(r.seq) }
+            pages += 1
+            if page.next.is_none() { break }
+            q.cursor = page.next
+        }
+        assert walked == [r.seq for r in all.rows]
+        assert pages == all.rows.len() / q.limit + 1
+        for k in 1..all.rows.len() {
+            let ord = cmp_pos(all.rows[k - 1].ts, all.rows[k - 1].seq, all.rows[k].ts, all.rows[k].seq)
+            assert if q.order_desc { ord is .Greater } else { ord is .Less }
+        }
+    }
+}
+
+// ---- groups ----
+
+test "random: groups are sorted, distinct and cover every matching row" (seed: u64) {
+    let records = gen_records(seed, 150, signal_of(seed))
+    for i in 0..20 {
+        let q = gen_query(sub_seed(seed, i), records, signal_of(seed))
+        q.aggs = [olly.core.Agg { func: olly.core.AggFn.Count }]
+        let res = run_groups(records, q, ALL_TIME)?
+        let total: f64 = 0.0
+        for g in res.groups { total += g.vals[0] ?? 0.0 }
+        q.cursor = .None
+        q.limit = 1000
+        assert total == run_rows(records, q, ALL_TIME)?.rows.len().to_f64()
+        for k in 1..res.groups.len() { assert cmp_keys(res.groups[k - 1].key, res.groups[k].key) is .Less }
+    }
+}
+
+// ---- JSON round trip ----
+
+priv fn same_values(a: Vec<olly.core.Value>, b: Vec<olly.core.Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_value(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_filters(a: Vec<olly.core.Filter>, b: Vec<olly.core.Filter>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_filter(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_filter(a: olly.core.Filter, b: olly.core.Filter) -> bool {
+    match (a, b) {
+        (.True, .True) => true
+        (.Cmp { field: f, op: o, value: v }, .Cmp { field: g, op: p, value: w }) => f == g && o == p && same_value(v, w)
+        (.In { field: f, values: v }, .In { field: g, values: w }) => f == g && same_values(v, w)
+        (.IdEq { field: f, id: v }, .IdEq { field: g, id: w }) => f == g && v == w
+        (.Exists(f), .Exists(g)) => f == g
+        (.Contains { field: f, needle: v, ci: c }, .Contains { field: g, needle: w, ci: d }) => f == g && v == w && c == d
+        (.Prefix { field: f, needle: v, ci: c }, .Prefix { field: g, needle: w, ci: d }) => f == g && v == w && c == d
+        (.Token { field: f, token: v }, .Token { field: g, token: w }) => f == g && v == w
+        (.Regex { field: f, re: v }, .Regex { field: g, re: w }) => f == g && v == w
+        (.And(v), .And(w)) => same_filters(v, w)
+        (.Or(v), .Or(w)) => same_filters(v, w)
+        (.Not(v), .Not(w)) => same_filter(v.view(), w.view())
+        _ => false
+    }
+}
+
+priv fn same_group_keys(a: olly.core.Query, b: olly.core.Query) -> bool {
+    if a.group_by.len() != b.group_by.len() { return false }
+    for i in 0..a.group_by.len() {
+        let same = match (a.group_by[i], b.group_by[i]) {
+            (.Field(f), .Field(g)) => f == g
+            (.Bucket(v), .Bucket(w)) => v == w
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn same_aggs(a: olly.core.Query, b: olly.core.Query) -> bool {
+    if a.aggs.len() != b.aggs.len() { return false }
+    for i in 0..a.aggs.len() {
+        if a.aggs[i].func != b.aggs[i].func || a.aggs[i].field != b.aggs[i].field || a.aggs[i].q != b.aggs[i].q { return false }
+    }
+    true
+}
+
+priv fn same_query(a: olly.core.Query, b: olly.core.Query) -> bool {
+    let head = a.signal == b.signal && a.start == b.start && a.end == b.end && a.order_desc == b.order_desc && a.limit == b.limit
+    let limits = a.cursor == b.cursor && a.timeout_ms == b.timeout_ms && a.max_memory_bytes == b.max_memory_bytes && a.id == b.id
+    head && limits && a.keys == b.keys && a.patterns == b.patterns && same_filter(a.filter, b.filter) && same_group_keys(a, b) && same_aggs(a, b)
+}
+
+test "random: a query survives the trip through JSON" (seed: u64) {
+    let records = gen_records(seed, 60, signal_of(seed))
+    for i in 0..60 {
+        let q = gen_query(sub_seed(seed, i), records, signal_of(seed))
+        q.timeout_ms = i
+        q.max_memory_bytes = i * 1000
+        q.id = sub_seed(seed, i) * (i % 2)
+        let text = query_text(q)
+        let back = olly.api.parse_query(text)?
+        if !same_query(q, back) { let _ = dbg("changed on the way: $text") }
+        assert same_query(q, back)
+    }
+}
+
+test "random: result JSON is valid for any generated data" (seed: u64) {
+    let records = gen_records(seed, 120, signal_of(seed))
+    let rows = run_rows(records, olly.core.Query { limit: 100 }, ALL_TIME)?
+    let out = std.bytes.Bytes.new()
+    olly.api.rows_to_json(signal_of(seed), rows, mut out)
+    let p = std.json.Pull.new(out)
+    p.skip_value()?
+    assert p.next_doc()?.is_none()
+    for i in 0..20 {
+        let q = gen_query(sub_seed(seed, i), records, signal_of(seed))
+        if q.aggs.len() == 0 { continue }
+        out.clear()
+        olly.api.groups_to_json(run_groups(records, q, ALL_TIME)?, mut out)
+        let g = std.json.Pull.new(out)
+        g.skip_value()?
+        assert g.next_doc()?.is_none()
+    }
+}
+
+// ---- the generators keep their promises ----
+
+test "generated records are deterministic and varied" {
+    let a = gen_records(7, 3000, olly.core.Signal.Logs)
+    let b = gen_records(7, 3000, olly.core.Signal.Logs)
+    let late: u64 = 0
+    let ties: u64 = 0
+    let long: u64 = 0
+    let no_trace: u64 = 0
+    let nans: u64 = 0
+    let services: Set<str> = Set.new()
+    let traces: Set<Vec<u8>> = Set.new()
+    let kinds_seen: Set<str> = Set.new()
+    for i in 0..a.len() {
+        assert a[i].seq == i + 1 && a[i].ts == b[i].ts && a[i].body == b[i].body && a[i].attrs.len() == b[i].attrs.len()
+        if i > 0 && a[i].ts < a[i - 1].ts { late += 1 }
+        if i > 0 && a[i].ts == a[i - 1].ts { ties += 1 }
+        if a[i].body.len() >= 1000 { long += 1 }
+        if a[i].trace_id.len() == 0 { no_trace += 1 } else { let _ = traces.insert(a[i].trace_id.clone()) }
+        let _ = services.insert(a[i].service.clone())
+        for x in a[i].attrs {
+            let kind = match x.val {
+                .Str(_) => "str"
+                .Int(_) => "int"
+                .Float(f) => if f.is_nan() { "nan" } else { "float" }
+                .Bool(_) => "bool"
+            }
+            let _ = kinds_seen.insert("${x.key}:$kind")
+            if kind == "nan" { nans += 1 }
+        }
+    }
+    assert late > 100 && ties > 100 && long > 5 && no_trace > 100 && nans > 10
+    // 3 to 8 services, and the missing one.
+    assert services.len() >= 4 && services.len() <= 9
+    assert traces.len() > 100 && traces.len() * 2 < a.len() - no_trace
+    let latency: [str; 5] = ["latency:str", "latency:int", "latency:float", "latency:bool", "latency:nan"]
+    for k in latency { assert kinds_seen.contains(k) }
+    assert kinds_seen.contains("http.status_code:int") && kinds_seen.contains("http.status_code:str")
+    assert gen_records(8, 1, olly.core.Signal.Logs)[0].ts != a[0].ts
+}
+
+priv fn note_nodes(f: olly.core.Filter, mut seen: Set<str>) {
+    let name = match f {
+        .True => "true"
+        .Cmp { op, value, .. } => {
+            let _ = seen.insert(match op { .Eq => "eq", .Ne => "ne", .Lt => "lt", .Le => "le", .Gt => "gt", .Ge => "ge" })
+            match value { .Str(_) => "cmp str", .Int(_) => "cmp int", .Float(_) => "cmp float", .Bool(_) => "cmp bool" }
+        }
+        .In { .. } => "in"
+        .IdEq { .. } => "id"
+        .Exists(_) => "exists"
+        .Contains { ci, .. } => if ci { "icontains" } else { "contains" }
+        .Prefix { ci, .. } => if ci { "iprefix" } else { "prefix" }
+        .Token { .. } => "token"
+        .Regex { .. } => "regex"
+        .And(parts) => {
+            for p in parts { note_nodes(p, mut seen) }
+            "and"
+        }
+        .Or(parts) => {
+            for p in parts { note_nodes(p, mut seen) }
+            "or"
+        }
+        .Not(inner) => {
+            note_nodes(inner.view(), mut seen)
+            "not"
+        }
+    }
+    let _ = seen.insert(name)
+}
+
+test "generated queries use every node and are not trivial" {
+    let records = gen_records(3, 200, olly.core.Signal.Traces)
+    let seen: Set<str> = Set.new()
+    let some: u64 = 0
+    let filtered: u64 = 0
+    for seed in 0..600 {
+        let q = gen_query(seed, records, olly.core.Signal.Traces)
+        note_nodes(q.filter, mut seen)
+        for a in q.aggs { let _ = seen.insert("agg ${agg_label(a.func)}") }
+        if q.cursor.is_some() { let _ = seen.insert("cursor") }
+        let pats = olly.api.Patterns.compile(q.patterns)?
+        let n = visible_matches(records, q, ALL_TIME, pats).len()
+        if !(q.filter is .True) {
+            filtered += 1
+            if n > 0 && n < records.len() { some += 1 }
+        }
+    }
+    let wanted: [str; 31] = [
+        "true", "in", "id", "exists", "contains", "icontains", "prefix", "iprefix", "token", "regex", "and", "or", "not",
+        "cmp str", "cmp int", "cmp float", "cmp bool", "eq", "ne", "lt", "le", "gt", "ge",
+        "agg count", "agg count_distinct", "agg sum", "agg min", "agg max", "agg avg", "agg quantile", "cursor",
+    ]
+    for w in wanted { assert seen.contains(w) }
+    assert some * 2 > filtered
+}
+
+priv fn agg_label(f: olly.core.AggFn) -> str {
+    match f { .Count => "count", .CountDistinct => "count_distinct", .Sum => "sum", .Min => "min", .Max => "max", .Avg => "avg", .Quantile => "quantile" }
+}
+
+test "generators work without records" {
+    for seed in 0..50 {
+        let q = gen_query(seed, [], olly.core.Signal.Logs)
+        if q.aggs.len() > 0 {
+            assert run_groups([], q, 0)?.groups.len() == (if q.group_by.len() == 0 { 1u64 } else { 0u64 })
+        } else {
+            assert run_rows([], q, 0)?.rows.len() == 0
+        }
+    }
+}

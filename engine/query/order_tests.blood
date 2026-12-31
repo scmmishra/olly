@@ -1,0 +1,57 @@
+namespace olly.query
+
+// The packed order of groups against the entry-by-entry comparison.
+
+/// Appends a random entry of one of a few kinds. Every kind has some missing values.
+priv fn put_random(mut r: std.rand.Rng, kind: u64, mut out: Vec<u8>) {
+    if r.below(6) == 0 {
+        out.push(E_NONE)
+        return
+    }
+    match kind {
+        0 => put_int(mut out, r.range_i64(-50, 50))
+        1 => put_int(mut out, r.range_i64(0, 5000) * 60_000_000_000 + 1_760_000_000_000_000_000)
+        2 => put_str(mut out, ["", "a", "ab", "b", "é", "service-1", "service-10", "service-2"][r.below(8)])
+        3 => put_str(mut out, "u${r.below(100_000)}")
+        4 => put_int(mut out, [std.i64.MIN, -1, 0, std.i64.MAX][r.below(4)])
+        5 => put_float(mut out, r.range_f64(-2.0, 2.0))
+        6 => put_bool(mut out, r.below(2) == 0)
+        _ => if r.below(2) == 0 { put_int(mut out, 3) } else { put_str(mut out, "3") }
+    }
+}
+
+test "packed keys sort like encoded keys" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let packed: u64 = 0
+    for _ in 0..40 {
+        let kinds: Vec<u64> = Vec.from_fn(r.below(4)) { _ => r.below(if r.below(3) == 0 { 8 } else { 3 }) }
+        let keys = key_table(seed)
+        let k: Vec<u8> = []
+        for _ in 0..r.below(if r.below(8) == 0 { 9000 } else { 300 }) {
+            k.clear()
+            for kind in kinds { put_random(mut r, kind, mut k) }
+            let _ = keys.add(k)
+        }
+        let want: Vec<u32> = Vec.from_fn(keys.len()) { i => i.to_u32() }
+        sort_ids(keys, mut want)
+        if packed_order(keys, kinds.len()) is .Some(got) {
+            assert got == want
+            packed += 1
+        }
+    }
+    assert packed > 10
+}
+
+test "keys that do not fit are left to the comparison" {
+    for kind in [4u64, 5, 6, 7] {
+        let r = std.rand.seeded(kind)
+        let keys = key_table(1)
+        let k: Vec<u8> = []
+        for _ in 0..100 {
+            k.clear()
+            put_random(mut r, kind, mut k)
+            let _ = keys.add(k)
+        }
+        assert packed_order(keys, 1).is_none()
+    }
+}

@@ -142,7 +142,7 @@ priv fn add_num(mut a: Num, x: f64) {
 priv struct State {
     counts: Vec<u64> = []
     nums: Vec<Num> = []
-    set: PairSet
+    set: Distinct
     quants: Quants
 }
 
@@ -150,6 +150,10 @@ priv struct State {
 priv struct Partial {
     keys: KeyTable
     states: Vec<State>
+    // What was last counted against the limits of the query, and the key size at which to count again.
+    counted_bytes: u64 = 0
+    counted_groups: u64 = 0
+    report_at: u64 = 0
 }
 
 /// The states a query needs, and for each aggregate the index of its state.
@@ -180,7 +184,7 @@ priv fn agg_plan(q: olly.core.Query) -> AggPlan {
 priv fn new_partial(p: AggPlan) -> Partial {
     Partial {
         keys: key_table(p.seed)
-        states: Vec.from_fn(p.wants.len()) { _ => State { set: PairSet {}, quants: Quants {} } }
+        states: Vec.from_fn(p.wants.len()) { _ => State { set: new_distinct(), quants: Quants {} } }
     }
 }
 
@@ -196,16 +200,21 @@ priv fn fit_states(p: AggPlan, mut t: Partial) {
                 while t.states[i].nums.len() < n { t.states[i].nums.push(NO_NUM) }
             }
             S_VALUES => t.states[i].quants.set_groups(n)
-            _ => ()
+            _ => t.states[i].set.set_groups(n)
         }
     }
 }
 
-/// Rough heap size, including the result rows the groups will become.
+/// Rough heap size.
 priv fn partial_bytes(t: Partial) -> u64 {
-    let n = t.keys.bytes() + t.keys.len() * 128
+    let n = t.keys.bytes()
     for s in t.states { n += s.counts.len() * 8 + s.nums.len() * 32 + s.set.bytes() + s.quants.bytes() }
     n
+}
+
+/// Rough heap size of the result rows the groups will become.
+priv fn result_bytes(q: olly.core.Query, t: Partial) -> u64 {
+    t.keys.data.len() + t.keys.len() * (48 + q.group_by.len() * 32 + q.aggs.len() * 16)
 }
 
 @overflow(wrap)
@@ -221,9 +230,9 @@ priv fn merge_num(mut a: Num, b: Num) {
     if b.hi > a.hi { a.hi = b.hi }
 }
 
-/// Adds the groups of `o` to `t`.
+/// Adds the groups of `o` to `t`. Both have the seed of the plan.
 priv fn merge_partial(p: AggPlan, mut t: Partial, o: Partial) {
-    let to: Vec<u64> = Vec.from_fn(o.keys.len()) { g => t.keys.add(o.keys.key(g)) }
+    let to: Vec<u64> = Vec.from_fn(o.keys.len()) { g => t.keys.add_hashed(o.keys.key(g), o.keys.hashes[g]) }
     fit_states(p, mut t)
     for i in 0..p.wants.len() {
         match p.wants[i].kind {
@@ -236,44 +245,93 @@ priv fn merge_partial(p: AggPlan, mut t: Partial, o: Partial) {
             S_VALUES => {
                 for g in 0..to.len() { t.states[i].quants.merge(to[g], o.states[i].quants, g) }
             }
-            _ => {
-                for k in 0..o.states[i].set.groups.len() {
-                    let g = o.states[i].set.groups[k]
-                    if g != 0 { t.states[i].set.add(to[(g - 1).to_u64()].to_u32(), o.states[i].set.hashes[k]) }
-                }
-            }
+            _ => t.states[i].set.merge(o.states[i].set, to)
         }
     }
 }
 
 // ---- results ----
 
-priv fn finish(q: olly.core.Query, p: AggPlan, move t: Partial) -> olly.core.GroupsResult {
-    // Distinct counts are spread over the table, so count them once for all groups.
+/// Turns groups into sorted result rows, built in parallel. Keys that do not pack are cut into ranges of
+/// the key order, and each range is sorted on its own, so that sort is not left to one thread either.
+priv fn finish(q: olly.core.Query, p: AggPlan, move t: Partial) -> olly.core.GroupsResult needs { std.tasks.Tasks } {
     for i in 0..p.wants.len() {
-        if p.wants[i].kind == S_DISTINCT {
-            t.states[i].counts = Vec.filled(t.keys.len(), 0u64)
-            for k in 0..t.states[i].set.groups.len() {
-                let g = t.states[i].set.groups[k]
-                if g != 0 { t.states[i].counts[(g - 1).to_u64()] += 1 }
-            }
+        if p.wants[i].kind == S_DISTINCT { t.states[i].counts = t.states[i].set.results() }
+        if p.wants[i].kind == S_VALUES { t.states[i].quants.sort_values() }
+    }
+    let packed = packed_order(t.keys, q.group_by.len())
+    let ranges = if packed is .Some(order) { cut(order) } else { key_ranges(t.keys) }
+    if packed.is_none() {
+        std.tasks.par_for_chunks_mut(mut ranges, 1) { _, some =>
+            for ids in mut some { sort_ids(t.keys, mut ids) }
         }
     }
+    let parts = std.tasks.par_map_dynamic(ranges, 1) { ids => build_groups(q, p, t, ids) }
     let groups: Vec<olly.core.Group> = []
-    for g in 0..t.keys.len() {
-        let key: Vec<Option<olly.core.Value>> = []
-        let d = t.keys.key(g)
-        let at: u64 = 0
-        while at < d.len() { key.push(take_entry(d, mut at)) }
-        let vals: Vec<Option<f64>> = []
-        for a in 0..q.aggs.len() { vals.push(agg_value(q.aggs[a], mut t.states[p.of_agg[a]], g)) }
-        groups.push(olly.core.Group { key, vals })
-    }
-    groups.sort_unstable_by { a, b => cmp_keys(a.key, b.key) }
+    for part in move parts { groups.append_move(move part) }
     olly.core.GroupsResult { groups }
 }
 
-priv fn agg_value(a: olly.core.Agg, mut s: State, g: u64) -> Option<f64> {
+priv fn cut(ids: [u32]) -> Vec<Vec<u32>> {
+    Vec.from_fn(ids.len() / RANGE_GROUPS + 1) { i => ids[i * RANGE_GROUPS..std.num.min((i + 1) * RANGE_GROUPS, ids.len())].to_vec() }
+}
+
+/// Fewer groups than this are sorted and built on one thread.
+priv const RANGE_GROUPS: u64 = 4096
+/// Sampled keys per range. More make the ranges more even.
+priv const RANGE_SAMPLES: u64 = 16
+
+/// All group numbers, cut into ranges of the key order: every key of a range sorts before those of the next.
+priv fn key_ranges(keys: KeyTable) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let n = keys.len()
+    let k = std.num.min(n / RANGE_GROUPS + 1, std.tasks.Tasks.width() * 4)
+    if k == 1 { return [Vec.from_fn(n) { g => g.to_u32() }] }
+    let sample: Vec<u32> = Vec.from_fn(k * RANGE_SAMPLES) { i => (i * n / (k * RANGE_SAMPLES)).to_u32() }
+    sort_ids(keys, mut sample)
+    let ends: Vec<u32> = Vec.from_fn(k - 1) { i => sample[(i + 1) * RANGE_SAMPLES] }
+    let tiles: Vec<u64> = Vec.from_fn(k) { i => i }
+    let cut = std.tasks.par_map_dynamic(tiles, 1) { i =>
+        let out: Vec<Vec<u32>> = Vec.from_fn(k) { _ => [] }
+        for g in i * n / k..(i + 1) * n / k { out[range_of(keys, ends, g)].push(g.to_u32()) }
+        out
+    }
+    Vec.from_fn(k) { r =>
+        let ids: Vec<u32> = []
+        for c in cut { ids.append_copy(c[r]) }
+        ids
+    }
+}
+
+/// How many of the sorted keys `ends` are at or before key `g`.
+priv fn range_of(keys: KeyTable, ends: [u32], g: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ends.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cmp_keys(keys.key(ends[mid].to_u64()), keys.key(g)) is .Greater { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+priv fn sort_ids(keys: KeyTable, mut ids: Vec<u32>) {
+    ids.sort_unstable_by { a, b => cmp_keys(keys.key(a.to_u64()), keys.key(b.to_u64())) }
+}
+
+priv fn build_groups(q: olly.core.Query, p: AggPlan, t: Partial, order: [u32]) -> Vec<olly.core.Group> {
+    let out = Vec.with_capacity<olly.core.Group>(order.len())
+    for g in order {
+        let key = Vec.with_capacity<Option<olly.core.Value>>(q.group_by.len())
+        let d = t.keys.key(g.to_u64())
+        let at: u64 = 0
+        while at < d.len() { key.push(take_entry(d, mut at)) }
+        let vals = Vec.with_capacity<Option<f64>>(q.aggs.len())
+        for a in 0..q.aggs.len() { vals.push(agg_value(q.aggs[a], t.states[p.of_agg[a]], g.to_u64())) }
+        out.push(olly.core.Group { key, vals })
+    }
+    out
+}
+
+priv fn agg_value(a: olly.core.Agg, s: State, g: u64) -> Option<f64> {
     match a.func {
         .Count | .CountDistinct => .Some(s.counts[g].to_f64())
         .Quantile => s.quants.quantile(g, a.q)
@@ -290,37 +348,50 @@ priv fn agg_value(a: olly.core.Agg, mut s: State, g: u64) -> Option<f64> {
     }
 }
 
-priv fn cmp_keys(a: Vec<Option<olly.core.Value>>, b: Vec<Option<olly.core.Value>>) -> Ordering {
-    for i in 0..a.len() {
-        let c = cmp_entry(a[i], b[i])
+/// Order of two encoded keys of the same query: entry by entry, as docs/SEMANTICS.md defines it.
+priv fn cmp_keys(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let c = cmp_entry(a, i, b, j)
         if !(c is .Equal) { return c }
+        i += entry_len(a, i)
+        j += entry_len(b, j)
     }
     Ordering.Equal
 }
 
-priv fn cmp_entry(a: Option<olly.core.Value>, b: Option<olly.core.Value>) -> Ordering {
-    if a is .Some(x) && b is .Some(y) { return cmp_value(x, y) }
-    a.is_some().cmp(b.is_some())
-}
-
-priv fn value_rank(v: olly.core.Value) -> u64 {
-    match v {
-        .Bool(_) => 0
-        .Int(_) | .Float(_) => 1
-        .Str(_) => 2
+/// Length of the entry at `at`, with its tag.
+priv fn entry_len(d: [u8], at: u64) -> u64 {
+    match d[at] {
+        E_NONE => 1
+        E_BOOL => 2
+        E_STR => 5 + std.bytes.load_u32_le(d, at + 1).to_u64()
+        _ => 9
     }
 }
 
-priv fn cmp_value(a: olly.core.Value, b: olly.core.Value) -> Ordering {
-    match (a, b) {
-        (.Bool(x), .Bool(y)) => x.cmp(y)
-        (.Str(x), .Str(y)) => std.bytes.cmp(x, y)
-        (.Int(x), .Int(y)) => x.cmp(y)
-        (.Float(x), .Float(y)) => if x.is_nan() || y.is_nan() { x.is_nan().cmp(y.is_nan()) } else { f64_ord(x, y) }
-        (.Int(x), .Float(y)) => int_before_float(x, y)
-        (.Float(x), .Int(y)) => if int_before_float(y, x) is .Less { Ordering.Greater } else { Ordering.Less }
-        _ => value_rank(a).cmp(value_rank(b))
+priv fn tag_rank(tag: u8) -> u8 { if tag == E_FLOAT { E_INT } else { tag } }
+
+priv fn cmp_entry(a: [u8], i: u64, b: [u8], j: u64) -> Ordering {
+    if tag_rank(a[i]) != tag_rank(b[j]) { return tag_rank(a[i]).cmp(tag_rank(b[j])) }
+    match a[i] {
+        E_NONE => Ordering.Equal
+        E_BOOL => a[i + 1].cmp(b[j + 1])
+        E_STR => std.bytes.cmp(a[i + 5..i + entry_len(a, i)], b[j + 5..j + entry_len(b, j)])
+        _ => cmp_number(a, i, b, j)
     }
+}
+
+/// Int or float against int or float.
+priv fn cmp_number(a: [u8], i: u64, b: [u8], j: u64) -> Ordering {
+    let x = std.bytes.load_i64_le(a, i + 1)
+    let y = std.bytes.load_i64_le(b, j + 1)
+    let fx = std.f64.from_bits(x.to_u64())
+    let fy = std.f64.from_bits(y.to_u64())
+    if a[i] == E_INT { return if b[j] == E_INT { x.cmp(y) } else { int_before_float(x, fy) } }
+    if b[j] == E_INT { return if int_before_float(y, fx) is .Less { Ordering.Greater } else { Ordering.Less } }
+    if fx.is_nan() || fy.is_nan() { fx.is_nan().cmp(fy.is_nan()) } else { f64_ord(fx, fy) }
 }
 
 /// `Less` when `x` sorts before `y`, else `Greater`. Exact: `x` is never rounded. On a tie the int is first.

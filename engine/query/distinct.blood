@@ -1,0 +1,157 @@
+namespace olly.query
+
+// CountDistinct per group: the exact set of value hashes up to EXACT_DISTINCT, then a HyperLogLog sketch.
+//
+// A sketch has 2^16 registers of one byte. Its standard error is 1.04 / 2^8 = 0.41%, so the 2% that
+// docs/SEMANTICS.md allows are almost five standard errors. It takes a sixth of the memory of the smallest
+// set it replaces. It depends only on the set of hashes, not on their order or on how workers shared them.
+
+/// Exact up to this many distinct values per group (docs/SEMANTICS.md).
+priv const EXACT_DISTINCT: u64 = 16_384
+priv const SKETCH_BITS: u64 = 16
+priv const REGISTERS: u64 = 65_536
+/// Largest register: the 48 hash bits after the register number are all 0.
+priv const MAX_REGISTER: u64 = 49
+
+priv const LN_2: f64 = 0.6931471805599453
+
+/// The distinct values of every group of one field.
+pub struct Distinct {
+    /// Pairs of the exact groups, and `stale` pairs of groups that got a sketch since the last `settle`.
+    pairs: PairSet
+    stale: u64 = 0
+    /// Distinct values of each exact group.
+    counts: Vec<u64> = []
+    /// Index in `sketches`, or `NO_ENTRY`.
+    sketch_of: Vec<u32> = []
+    sketches: Vec<Vec<u8>> = []
+}
+
+priv fn new_distinct() -> Distinct { Distinct { pairs: PairSet {} } }
+
+pub fn Distinct.set_groups(mut s: Distinct, n: u64) {
+    while s.counts.len() < n {
+        s.counts.push(0)
+        s.sketch_of.push(NO_ENTRY)
+    }
+}
+
+/// `h` is the hash of a value of `group`.
+@inline
+pub fn Distinct.add(mut s: Distinct, group: u32, h: u64) {
+    let k = s.sketch_of[group.to_u64()]
+    if k != NO_ENTRY {
+        sketch_hash(mut s.sketches[k.to_u64()], h)
+    } else if s.pairs.add(group, h) {
+        s.counts[group.to_u64()] += 1
+        if s.counts[group.to_u64()] > EXACT_DISTINCT { s.to_sketch(group.to_u64()) }
+    }
+}
+
+/// Gives group `g` an empty sketch. Its pairs move there at the next `settle`. That scans the whole table,
+/// so it waits until half of the table is stale.
+pub fn Distinct.to_sketch(mut s: Distinct, g: u64) {
+    s.sketch_of[g] = s.sketches.len().to_u32()
+    s.sketches.push(Vec.filled(REGISTERS, 0u8))
+    s.stale += s.counts[g]
+    if s.stale * 2 > s.pairs.n { s.settle() }
+}
+
+/// Moves the stale pairs to their sketches.
+pub fn Distinct.settle(mut s: Distinct) {
+    if s.stale == 0 { return }
+    s.stale = 0
+    let old = std.mem.replace(mut s.pairs, PairSet {})
+    for i in 0..old.groups.len() {
+        if old.groups[i] == 0 { continue }
+        let g = old.groups[i] - 1
+        let k = s.sketch_of[g.to_u64()]
+        if k != NO_ENTRY { sketch_hash(mut s.sketches[k.to_u64()], old.hashes[i]) } else { let _ = s.pairs.add(g, old.hashes[i]) }
+    }
+}
+
+/// Adds the groups of `o`. Group `g` of `o` is group `to[g]` here.
+pub fn Distinct.merge(mut s: Distinct, o: Distinct, to: [u64]) {
+    for g in 0..to.len() {
+        let k = o.sketch_of[g]
+        if k == NO_ENTRY { continue }
+        if s.sketch_of[to[g]] == NO_ENTRY { s.to_sketch(to[g]) }
+        merge_registers(mut s.sketches[s.sketch_of[to[g]].to_u64()], o.sketches[k.to_u64()])
+    }
+    for i in 0..o.pairs.groups.len() {
+        let g = o.pairs.groups[i]
+        if g != 0 { s.add(to[(g - 1).to_u64()].to_u32(), o.pairs.hashes[i]) }
+    }
+}
+
+/// The count of every group, exact or estimated.
+pub fn Distinct.results(mut s: Distinct) -> Vec<u64> {
+    s.settle()
+    Vec.from_fn(s.counts.len()) { g =>
+        let k = s.sketch_of[g]
+        // A group gets a sketch only when it has more than EXACT_DISTINCT values.
+        if k == NO_ENTRY { s.counts[g] } else { std.num.max(std.f64.round(sketch_count(s.sketches[k.to_u64()])).to_u64(), EXACT_DISTINCT + 1) }
+    }
+}
+
+pub fn Distinct.bytes(s: Distinct) -> u64 { s.pairs.bytes() + s.counts.len() * 12 + s.sketches.len() * REGISTERS }
+
+// ---- one sketch ----
+
+@inline
+@overflow(wrap)
+priv fn sketch_hash(mut regs: Vec<u8>, h: u64) {
+    let at = h >> (64 - SKETCH_BITS)
+    let rank = std.num.min((h << SKETCH_BITS).leading_zeros() + 1, MAX_REGISTER).to_u8()
+    if rank > regs[at] { regs[at] = rank }
+}
+
+priv fn merge_registers(mut a: Vec<u8>, b: [u8]) {
+    for i in 0..a.len() { a[i] = if b[i] > a[i] { b[i] } else { a[i] } }
+}
+
+/// The improved estimator of O. Ertl, "New cardinality estimation algorithms for HyperLogLog sketches"
+/// (2017), algorithm 6. It has no bias at small or large counts and needs no correction table.
+priv fn sketch_count(regs: [u8]) -> f64 {
+    let c: Vec<u64> = Vec.filled(MAX_REGISTER + 1, 0u64)
+    for r in regs { c[r.to_u64()] += 1 }
+    let m = REGISTERS.to_f64()
+    let z = m * tau(1.0 - c[MAX_REGISTER].to_f64() / m)
+    let k = MAX_REGISTER - 1
+    while k > 0 {
+        z = 0.5 * (z + c[k].to_f64())
+        k -= 1
+    }
+    z += m * sigma(c[0].to_f64() / m)
+    m * m / (2.0 * LN_2 * z)
+}
+
+/// x + x^2 + 2 x^4 + 4 x^8 + ..., for the registers that are still 0.
+priv fn sigma(x: f64) -> f64 {
+    if x == 1.0 { return std.f64.INFINITY }
+    let p = x
+    let y: f64 = 1.0
+    let z = x
+    loop {
+        p *= p
+        let last = z
+        z += p * y
+        y += y
+        if z == last { return z }
+    }
+}
+
+/// The counterpart of `sigma` for the registers that are full.
+priv fn tau(x: f64) -> f64 {
+    if x == 0.0 || x == 1.0 { return 0.0 }
+    let p = x
+    let y: f64 = 1.0
+    let z = 1.0 - x
+    loop {
+        p = std.f64.sqrt(p)
+        let last = z
+        y *= 0.5
+        z -= (1.0 - p) * (1.0 - p) * y
+        if z == last { return z / 3.0 }
+    }
+}

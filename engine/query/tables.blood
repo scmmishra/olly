@@ -49,10 +49,12 @@ pub fn KeyTable.reset(mut t: KeyTable) {
 }
 
 /// Number of `key`, adding it when it is new.
+pub fn KeyTable.add(mut t: KeyTable, key: [u8]) -> u64 { t.add_hashed(key, std.hash.wyhash(key, t.seed)) }
+
+/// `add` for a key whose hash under this table's seed is known.
 @overflow(wrap)
-pub fn KeyTable.add(mut t: KeyTable, key: [u8]) -> u64 {
+pub fn KeyTable.add_hashed(mut t: KeyTable, key: [u8], h: u64) -> u64 {
     if t.slots.len() < (t.ends.len() + 1) * 2 { t.grow() }
-    let h = std.hash.wyhash(key, t.seed)
     let mask = t.slots.len() - 1
     let at = h & mask
     loop {
@@ -113,7 +115,7 @@ pub fn Numbering.add(mut t: Numbering, x: u64) -> u32 {
     }
 }
 
-/// A set of (group, value hash) pairs: the distinct values of every group in one table.
+/// A set of (group, value hash) pairs, for the exact groups of `Distinct`.
 pub struct PairSet {
     /// Group + 1, or 0 for a free slot.
     groups: Vec<u32> = []
@@ -125,21 +127,23 @@ pub struct PairSet {
 @overflow(wrap)
 priv fn pair_slot(group: u32, h: u64) -> u64 { std.hash.mix64(h + group.to_u64() * 0x9E37_79B9_7F4A_7C15) }
 
+/// True when the pair is new.
 @inline
 @overflow(wrap)
-pub fn PairSet.add(mut s: PairSet, group: u32, h: u64) {
+pub fn PairSet.add(mut s: PairSet, group: u32, h: u64) -> bool {
     if s.groups.len() < (s.n + 1) * 2 { s.grow() }
     let mask = s.groups.len() - 1
     let at = pair_slot(group, h) & mask
     loop {
         let g = s.groups[at]
         if g == 0 { break }
-        if g == group + 1 && s.hashes[at] == h { return }
+        if g == group + 1 && s.hashes[at] == h { return false }
         at = (at + 1) & mask
     }
     s.groups[at] = group + 1
     s.hashes[at] = h
     s.n += 1
+    true
 }
 
 pub fn PairSet.grow(mut s: PairSet) {
@@ -148,7 +152,7 @@ pub fn PairSet.grow(mut s: PairSet) {
     let hashes = std.mem.replace(mut s.hashes, Vec.filled(k, 0u64))
     s.n = 0
     for i in 0..groups.len() {
-        if groups[i] != 0 { s.add(groups[i] - 1, hashes[i]) }
+        if groups[i] != 0 { let _ = s.add(groups[i] - 1, hashes[i]) }
     }
 }
 

@@ -108,6 +108,21 @@ test "prefix, token, regex and equality on templates" {
     }
 }
 
+// A `str` cannot hold the byte 0xFF, so these needles are written into the prepared form directly.
+test "a needle with the variable mark matches no template" {
+    let pats = olly.api.Patterns.compile([])?
+    let mark: [u8; 1] = [olly.seg.VAR_MARK]
+    // The template of "id 7 x".
+    let t: [u8; 6] = [0x69, 0x64, 0x20, olly.seg.VAR_MARK, 0x20, 0x78]
+    let searches = [body_contains("", false), body_contains("id ", true), body_prefix("id ", false), body_token("id")]
+    for f in searches {
+        let n = prepare(f)
+        assert !n.in_no_text && classify(f, n, pats, t) == EVERY_ROW
+        n.in_no_text = has_mark(mark)
+        assert n.in_no_text && classify(f, n, pats, t) == NO_ROW
+    }
+}
+
 // ---- random text over a small alphabet, so that pieces collide often ----
 
 priv const PIECES: [str; 14] = ["a", "A", "b", "1", "2", "_", " ", "-", ".", "é", "ab", "a1", " a", "É"]

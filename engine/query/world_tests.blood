@@ -61,6 +61,18 @@ priv fn scatter(dir: std.r#test.TempDir, recs: [olly.core.Record], signal: olly.
     w
 }
 
+/// Replaces every distinct count that may be an estimate, and is close enough for one, by the exact count.
+priv fn accept_estimates(q: olly.core.Query, want: olly.core.GroupsResult, mut got: olly.core.GroupsResult) {
+    if want.groups.len() != got.groups.len() { return }
+    for g in 0..want.groups.len() {
+        for a in 0..q.aggs.len() {
+            if q.aggs[a].func is .CountDistinct && want.groups[g].vals[a] is .Some(x) && got.groups[g].vals[a] is .Some(y) {
+                if x > EXACT_DISTINCT.to_f64() && (x - y).abs() <= 0.02 * x { got.groups[g].vals[a] = .Some(x) }
+            }
+        }
+    }
+}
+
 /// Runs `q` on the engine and the oracle. Prints the query when they differ (`--show-output`, not in release).
 priv fn agrees(q: olly.core.Query, recs: [olly.core.Record], w: World, cutoff_ts: i64) -> bool needs { std.sys.Fs, std.tasks.Tasks, Stop } {
     let ctl = Ctl { cutoff_ts }
@@ -69,7 +81,10 @@ priv fn agrees(q: olly.core.Query, recs: [olly.core.Record], w: World, cutoff_ts
         if q.aggs.len() == 0 {
             olly.oracle.same_rows(run_rows(q, pats, w.mem.view_linear(), w.segs.view_linear(), ctl)?, olly.oracle.run_rows(recs, q, cutoff_ts)?)
         } else {
-            olly.oracle.same_groups(q, recs.len(), run_groups(q, pats, w.mem.view_linear(), w.segs.view_linear(), ctl)?, olly.oracle.run_groups(recs, q, cutoff_ts)?)
+            let want = olly.oracle.run_groups(recs, q, cutoff_ts)?
+            let got = run_groups(q, pats, w.mem.view_linear(), w.segs.view_linear(), ctl)?
+            accept_estimates(q, want, mut got)
+            olly.oracle.same_groups(q, recs.len(), got, want)
         }
     } catch { _ => false }
     if !ok {

@@ -80,6 +80,102 @@ test "a query over a million groups fails" {
     }
 }
 
+/// `parts` batches of `each` rows. Batch `p` holds the timestamps from `p * apart` on.
+priv fn numbered(parts: u64, each: u64, apart: u64) -> World {
+    let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+    for p in 0..parts {
+        let rb = olly.core.RowBuilder.new()
+        for i in 0..each {
+            rb.begin((p * apart + i).to_i64(), 0, 0, 0, [], [], [], "", "", "")
+            rb.end()
+        }
+        let b = rb.finish()
+        b.base_seq = p * each + 1
+        w.mem.push_linear(std.sync.Shared.new(move b))
+    }
+    w
+}
+
+test "groups that several workers hold count once against the group limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        // The same 300k groups in each of 8 batches: 2.4M held in sum if nothing merged early.
+        let w = numbered(8, 300_000, 0)
+        defer close_world(move w)
+        let pats = olly.api.Patterns.compile([])?
+        let got = run_groups(count_by(.Ts), pats, w.mem, w.segs, Ctl {})?
+        assert got.groups.len() == 300_000 && !got.groups.any({ g => g.vals[0] != .Some(8.0) })
+        // Batches that share half of their groups: 1.05M distinct ones.
+        let wide = numbered(6, 300_000, 150_000)
+        defer close_world(move wide)
+        assert (try run_groups(count_by(.Ts), pats, wide.mem, wide.segs, Ctl {})) is .Err(.MemoryExceeded)
+    }
+}
+
+test "merging partials keeps every kind of state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let recs: Vec<olly.core.Record> = Vec.from_fn(6000) { i =>
+            olly.core.Record { ts: i.to_i64(), seq: i + 1, dur: (i * 7 % 1000).to_i64(), service: "s${i % 700}", body: if i % 3 == 0 { "" } else { "b${i % 11}" } }
+        }
+        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move w)
+        for p in 0..60 { w.mem.push_linear(std.sync.Shared.new(batch_of(recs[p * 100..p * 100 + 100]))) }
+        let aggs: Vec<olly.core.Agg> = [
+            olly.core.Agg { func: .Count }, olly.core.Agg { func: .Count, field: .Some(.Body) }, olly.core.Agg { func: .CountDistinct, field: .Some(.Body) },
+            olly.core.Agg { func: .Sum, field: .Some(.Dur) }, olly.core.Agg { func: .Min, field: .Some(.Dur) }, olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.5 },
+        ]
+        assert agrees(olly.core.Query { group_by: [.Field(.Service)], aggs: aggs.clone() }, recs, w, std.i64.MIN)
+        assert agrees(olly.core.Query { aggs }, recs, w, std.i64.MIN)
+    }
+}
+
+/// The error of a query for `limit` rows with this budget.
+priv fn row_error(limit: u64, w: World, max_memory_bytes: u64) -> str needs { std.sys.Fs, std.tasks.Tasks, Stop } {
+    errors(olly.core.Query { limit }, w, Ctl { max_memory_bytes }).0
+}
+
+/// 50 rows with an 8 kB body each.
+priv fn wide_rows(same: bool) -> Vec<olly.core.Record> {
+    Vec.from_fn(50) { i =>
+        let body = "x "
+        for _ in 0..12 { body.push(body.clone()) }
+        body.push(if same { "end" } else { "end${i}k" })
+        olly.core.Record { ts: i.to_i64(), seq: i + 1, body }
+    }
+}
+
+test "large rows are checked against the budget before they are built" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // One body shared by all rows takes 8 kB in the file and 400 kB in the result.
+        for same in [true, false] {
+            let recs = wide_rows(same)
+            let name = "wide-$same.seg"
+            let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+            defer close_world(move w)
+            w.segs.push_linear(write_seg(dir, name, olly.core.Signal.Logs, [batch_of(recs)], 25)?)
+            let m = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+            defer close_world(move m)
+            m.mem.push_linear(std.sync.Shared.new(batch_of(recs)))
+            assert row_error(50, w, 300_000) == "memory" && row_error(50, m, 300_000) == "memory"
+            assert row_error(50, w, 1_000_000) == "" && row_error(50, m, 1_000_000) == ""
+            assert row_error(5, w, 300_000) == "" && row_error(5, m, 300_000) == ""
+        }
+    }
+}
+
+test "a group key with large values stops inside a unit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let recs: Vec<olly.core.Record> = wide_rows(false)
+        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move w)
+        w.mem.push_linear(std.sync.Shared.new(batch_of(recs)))
+        let q = count_by(.Body)
+        assert errors(q, w, Ctl { max_memory_bytes: 200_000 }).1 == "memory"
+        assert errors(q, w, Ctl { max_memory_bytes: 5_000_000 }).1 == ""
+    }
+}
+
 test "queries that make no sense are refused" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
@@ -89,6 +185,7 @@ test "queries that make no sense are refused" {
             .Cmp { field: .TraceId, op: .Lt, value: .Str("a") }, .In { field: .SpanId, values: [] }, .IdEq { field: .Body, id: [] },
             .Exists(.Attr(3)), .Not(Box.new(.Regex { field: .Body, re: 0 })), .And([.Or([.Token { field: .Attr(1), token: "x" }])]),
         ]
+        assert errors(olly.core.Query { limit: MAX_LIMIT }, w, Ctl {}).0 == "" && errors(olly.core.Query { limit: MAX_LIMIT + 1 }, w, Ctl {}).0 == "bad"
         for f in filters { assert errors(olly.core.Query { filter: f.clone(), aggs: [count.clone()], keys: ["k"] }, w, Ctl {}) == ("bad", "bad") }
         assert errors(olly.core.Query { aggs: [count.clone()], group_by: [.Bucket(0)] }, w, Ctl {}) == ("", "bad")
         assert errors(olly.core.Query { aggs: [count.clone()], group_by: [.Field(.Attr(0))] }, w, Ctl {}) == ("", "bad")

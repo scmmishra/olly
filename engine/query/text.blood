@@ -60,6 +60,8 @@ priv enum VarSearch {
 /// A string filter prepared for template-encoded bodies.
 priv struct Needle {
     vars: VarSearch
+    /// A search for token bytes with a digit. Only variables hold digits, so no template can match.
+    vars_only: bool = false
     /// Bytes searched for in the variables. Only for `Inside` and `Whole`.
     text: Vec<u8> = []
     ci: bool = false
@@ -70,6 +72,12 @@ priv struct Needle {
     right: Vec<u8> = []
     /// Masked values of an equality or `In` filter.
     masked: Vec<Vec<u8>> = []
+    /// A search matches no row of a template without these bytes, unless a variable alone holds the needle.
+    /// Empty when nothing is known.
+    must: Vec<u8> = []
+    /// The needle of a search holds `VAR_MARK`. That byte never occurs in UTF-8, so no body holds the
+    /// needle, but the mark of a variable in a template would look like a match.
+    in_no_text: bool = false
 }
 
 priv fn has_digit(s: [u8]) -> bool {
@@ -99,24 +107,32 @@ priv fn prepare(f: olly.core.Filter) -> Needle {
         }
         .Contains { needle, ci, .. } => {
             n.ci = ci
+            n.in_no_text = has_mark(needle)
             if all_token_bytes(needle) {
                 n.vars = VarSearch.Inside
                 n.text = std.bytes.of_str(needle)
+                n.vars_only = has_digit(needle)
+                n.must = std.bytes.of_str(needle)
             } else {
                 split_needle(needle, false, mut n)
+                n.must = n.core.clone()
             }
         }
         .Prefix { needle, ci, .. } => {
             n.ci = ci
+            n.in_no_text = has_mark(needle)
             split_needle(needle, true, mut n)
         }
         .Token { token, .. } => {
             n.ci = true
+            n.in_no_text = has_mark(token)
             // A variable always holds a digit, so a token without one can only be static text.
             if has_digit(token) && all_token_bytes(token) {
                 n.vars = VarSearch.Whole
                 n.text = std.bytes.of_str(token)
+                n.vars_only = true
             }
+            n.must = std.bytes.of_str(token)
         }
         _ => ()
     }
@@ -146,6 +162,7 @@ priv fn has_mark(t: [u8]) -> bool { std.bytes.find_byte(t, 0, t.len(), olly.seg.
 /// Classifies one template. `NO_ROW` leaves room for a hit in the variables when `n.vars` is not `None`.
 priv fn classify(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, t: [u8]) -> u8 {
     if !has_mark(t) { return if str_holds(f, pats, t) { EVERY_ROW } else { NO_ROW } }
+    if n.in_no_text { return NO_ROW }
     match f {
         .Cmp { op, value, .. } => {
             if !(value is .Str(_)) { return if op is .Ne { EVERY_ROW } else { NO_ROW } }
@@ -210,6 +227,36 @@ priv fn right_fits(n: Needle, after: [u8]) -> bool {
     after[0] == olly.seg.VAR_MARK || olly.core.has_prefix(after, n.right, n.ci)
 }
 
+/// Classifies every template of a row group, and `NO_ROW` for the id that stands for a missing body.
+priv fn classify_all(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.seg.StrList) -> Vec<u8> {
+    let cls: Vec<u8> = Vec.filled(templates.len() + 1, NO_ROW)
+    if n.vars_only { return cls }
+    if n.must.len() == 0 {
+        for e in 0..templates.len() { cls[e] = classify(f, n, pats, templates.entry(e)) }
+        return cls
+    }
+    // One search over all templates back to back. Only those with a hit are looked at one by one.
+    let d = templates.data.view_of()
+    let find = finder(n.must, n.ci)
+    let at: u64 = 0
+    let e: u64 = 0
+    loop {
+        let hit = find.next(d, at)
+        if hit == d.len() { return cls }
+        e = seek(templates.offs, e, hit)
+        cls[e] = classify(f, n, pats, templates.entry(e))
+        at = templates.offs[e + 1].to_u64()
+    }
+}
+
+/// True when some template decides nothing about rows that have variables.
+priv fn open_marks(cls: [u8], templates: olly.seg.StrList) -> bool {
+    for e in 0..templates.len() {
+        if cls[e] == NO_ROW && has_mark(templates.entry(e)) { return true }
+    }
+    false
+}
+
 /// Largest `i >= from` with `offs[i] <= x`. Needs `offs[from] <= x` and ascending offsets.
 priv fn seek(offs: [u32], from: u64, x: u64) -> u64 {
     let step: u64 = 1
@@ -225,21 +272,46 @@ priv fn seek(offs: [u32], from: u64, x: u64) -> u64 {
     lo
 }
 
+/// Searches one needle in many places. The needle is not empty.
+priv struct Finder {
+    text: Vec<u8>
+    ci: bool
+    pair: regex.FastIcasePair
+}
+
+priv fn finder(text: [u8], ci: bool) -> Finder { {
+    let t = [if ci { olly.core.ascii_lower(c) } else { c } for c in text]
+    let pair = regex.fast_icase_pair_new(t)
+    Finder { text: t, ci, pair }
+} }
+
+/// Position of the first match in `d` at or after `at`, or `d.len()`.
+priv fn Finder.next(f: Finder, d: [u8], at: u64) -> u64 {
+    if d.len() < at + f.text.len() { return d.len() }
+    if !f.ci { return std.bytes.find(d, at, d.len(), f.text) }
+    let starts = d.len() - f.text.len() + 1
+    let hit = regex.fast_icase_find_from(d, at, starts, f.text, f.pair)
+    if hit >= starts { d.len() } else { hit }
+}
+
+/// True when `text`, the variables of a row group that `read_var_text` gave, holds the needle at all, maybe
+/// across two variables.
+priv fn in_any_var(text: [u8], n: Needle) -> bool { finder(n.text, n.ci).next(text, 0) < text.len() }
+
 /// Marks the rows that have a variable holding the needle. One pass over the variable bytes.
 priv fn var_hits(b: olly.seg.BodyCol, n: Needle, mut out: Vec<u64>) {
     let d = b.vars.data.view_of()
     let offs = b.vars.offs.view_of()
     let first = b.first_var.view_of()
     let len = n.text.len()
-    if len == 0 || d.len() < len { return }
-    let icase = regex.fast_icase_pair_new(n.text)
-    let starts = d.len() - len + 1
+    if len == 0 { return }
+    let find = finder(n.text, n.ci)
     let at: u64 = 0
     let v: u64 = 0
     let row: u64 = 0
-    while at < starts {
-        let hit = if n.ci { regex.fast_icase_find_from(d, at, starts, n.text, icase) } else { std.bytes.find(d, at, d.len(), n.text) }
-        if hit >= starts { return }
+    loop {
+        let hit = find.next(d, at)
+        if hit == d.len() { return }
         v = seek(offs, v, hit)
         let end = offs[v + 1].to_u64()
         // Variables lie back to back, so a hit may run into the next one.

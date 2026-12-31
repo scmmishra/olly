@@ -1,0 +1,217 @@
+namespace olly.query
+
+// From segments and batches to units of work. An aggregation plans everything at once (`plan_units`).
+// The workers of a row query share a `Walk`, which opens a segment only when the scan reaches it.
+
+/// Rows of a memtable batch in one unit.
+priv const MEM_UNIT_ROWS: u64 = 16384
+
+@derive(Copy)
+priv struct Unit {
+    /// True: `src` is a batch and the unit is its rows `at..at + n`. False: `src` is a segment and `at` a row group.
+    mem: bool
+    src: u32
+    at: u32
+    n: u64
+    min_ts: i64
+    max_ts: i64
+}
+
+/// What finding the units of a query needs.
+priv struct Planner {
+    q: view olly.core.Query
+    /// The arranged filter.
+    f: view olly.core.Filter
+    pats: view olly.api.Patterns
+    segs: [std.sync.Shared<olly.seg.SegFile>]
+    t: Span
+    /// A trace index can rule out row groups.
+    traced: bool
+    /// Bytes of trace indexes this query may still add to the cache.
+    room: std.sync.Atomic<i64>
+}
+
+/// Trace indexes that stay in memory, per signal. An index takes about 0.33 bytes per row, so this is
+/// enough for about 800M rows. An index that does not fit is read again by every lookup that needs it.
+/// Queries that load at the same moment do not see each other's indexes and may pass the cap together.
+priv const TRACE_CACHE_BYTES: u64 = 268_435_456
+
+priv fn planner(q: olly.core.Query, f: olly.core.Filter, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], t: Span) -> Planner from { q, f, pats, segs } {
+    let traced = wants_trace(f)
+    let room = TRACE_CACHE_BYTES.to_i64()
+    if traced {
+        for s in segs { room -= s.with({ f => f.trace_cached() }).to_i64() }
+    }
+    Planner { q, f, pats, segs, t, traced, room: std.sync.Atomic.new(room) }
+}
+
+/// True when a trace index can rule out row groups for `f`.
+priv fn wants_trace(f: olly.core.Filter) -> bool {
+    match f {
+        .IdEq { field, .. } => field is .TraceId
+        .And(parts) | .Or(parts) => {
+            for p in parts {
+                if wants_trace(p) { return true }
+            }
+            false
+        }
+        .Not(inner) => wants_trace(inner.view())
+        _ => false
+    }
+}
+
+/// Pieces of the batches that overlap the time range.
+priv fn batch_units(mem: [std.sync.Shared<olly.core.RowBuf>], t: Span) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    for i in 0..mem.len() {
+        mem[i].with { b =>
+            if b.len() > 0 && meets(t, b.min_ts, b.max_ts) {
+                let at: u64 = 0
+                while at < b.len() {
+                    let n = std.num.min(b.len() - at, MEM_UNIT_ROWS)
+                    out.push(Unit { mem: true, src: i.to_u32(), at: at.to_u32(), n, min_ts: b.min_ts, max_ts: b.max_ts })
+                    at += n
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Indexes of the segments that may hold a visible row.
+priv fn segments_in_range(p: Planner) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.segs.len() {
+        if p.segs[i].with({ s => s.seg.meta.signal == p.q.signal && meets(p.t, s.seg.meta.min_ts, s.seg.meta.max_ts) }) { out.push(i) }
+    }
+    out
+}
+
+/// Appends the row groups of the segments `srcs` that may hold a matching row.
+priv fn open_segments(p: Planner, srcs: [u64], mut out: Vec<Unit>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let found = std.tasks.par_map_dynamic(srcs, 1) { i => try group_units(p, i) }
+    for r in move found { out.append_copy(r?) }
+}
+
+priv fn group_units(p: Planner, src: u64) -> Vec<Unit> needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let out: Vec<Unit> = []
+    (p.segs[src].with { s => try search_footer(p, s, src, mut out) })?
+    out
+}
+
+priv fn search_footer(p: Planner, s: olly.seg.SegFile, src: u64, mut out: Vec<Unit>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if !p.traced {
+        add_groups(p, s.seg, .None, src, mut out)
+        return
+    }
+    s.with_trace(p.room) { index => add_groups(p, s.seg, .Some(index), src, mut out) } catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+priv fn add_groups(p: Planner, seg: olly.seg.Segment, index: Option<view olly.seg.TraceIndex>, src: u64, mut out: Vec<Unit>) {
+    for rg in 0..seg.meta.groups.len() {
+        let g = seg.meta.groups.get_view(rg)
+        let .Some(g) = g else { continue }
+        if !meets(p.t, g.min_ts, g.max_ts) || verdict(p.f, p.q, p.pats, seg, rg, index) == NONE { continue }
+        out.push(Unit { mem: false, src: src.to_u32(), at: rg.to_u32(), n: g.rows, min_ts: g.min_ts, max_ts: g.max_ts })
+    }
+}
+
+/// Every unit that may hold a matching row, and how many segments were opened.
+priv fn plan_units(p: Planner, mem: [std.sync.Shared<olly.core.RowBuf>]) -> (Vec<Unit>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let out = batch_units(mem, p.t)
+    let srcs = segments_in_range(p)
+    open_segments(p, srcs, mut out)?
+    (out, srcs.len())
+}
+
+// ---- row queries ----
+
+/// Rank of the best row in a time range. Smaller is earlier in the result.
+@inline
+priv fn best_rank(desc: bool, min_ts: i64, max_ts: i64) -> u64 { rank_ts(desc, if desc { max_ts } else { min_ts }) }
+
+/// A segment or a unit by its index. The greatest one holds the best row.
+@derive(Copy, Eq, Ord)
+priv struct Ranked {
+    /// Bitwise complement of the rank of its best row, because the heap has its greatest entry on top.
+    good: u64
+    at: u64
+}
+
+/// The units of a row query in result order. The workers share it behind a mutex.
+priv struct Walk {
+    /// Segments not searched yet.
+    sources: std.BinaryHeap<Ranked>
+    /// Units not handed out yet.
+    waiting: std.BinaryHeap<Ranked>
+    /// Every unit found so far. Hits refer to them by index.
+    units: Vec<Unit>
+    opened: u64 = 0
+    /// Rows of the units handed out, and of the largest unit found.
+    rows_out: u64 = 0
+    largest: u64 = 1
+}
+
+/// A query that needs trace indexes opens every segment here, in parallel: it reads files and seldom
+/// fills its page early. For others this only looks at the time range of each segment.
+priv fn start_walk(p: Planner, mem: [std.sync.Shared<olly.core.RowBuf>]) -> Walk needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let w = Walk { sources: std.BinaryHeap.new(), waiting: std.BinaryHeap.new(), units: batch_units(mem, p.t) }
+    let srcs = segments_in_range(p)
+    if p.traced {
+        open_segments(p, srcs, mut w.units)?
+        w.opened = srcs.len()
+    } else {
+        for i in srcs {
+            w.sources.push(Ranked { good: ~p.segs[i].with({ s => best_rank(p.q.order_desc, s.seg.meta.min_ts, s.seg.meta.max_ts) }), at: i })
+        }
+    }
+    wait_from(p.q.order_desc, 0, mut w)
+    w
+}
+
+/// Lets the units from index `from` on wait.
+priv fn wait_from(desc: bool, from: u64, mut w: Walk) {
+    for i in from..w.units.len() {
+        w.waiting.push(Ranked { good: ~best_rank(desc, w.units[i].min_ts, w.units[i].max_ts), at: i })
+        w.largest = std.num.max(w.largest, w.units[i].n)
+    }
+}
+
+/// Index of the unit with the best row among those left. `.None` when no unit can beat rank `worst`,
+/// and then no later call finds one either.
+priv fn next_unit(p: Planner, mut w: Walk, worst: u64) -> Option<u64> {
+    loop {
+        let unit = top_of(w.waiting)
+        let source = top_of(w.sources)
+        // A segment that is not open may hold a better row than the best waiting unit.
+        if source is .Some(s) && ~s.good <= worst && (unit is .None || s.good > good_of(unit)) {
+            let _ = w.sources.pop()
+            let from = w.units.len()
+            p.segs[s.at].with { f => add_groups(p, f.seg, .None, s.at, mut w.units) }
+            w.opened += 1
+            wait_from(p.q.order_desc, from, mut w)
+            continue
+        }
+        let .Some(u) = unit else { return .None }
+        if ~u.good > worst { return .None }
+        let _ = w.waiting.pop()
+        w.rows_out += w.units[u.at].n
+        return .Some(u.at)
+    }
+}
+
+priv fn top_of(h: std.BinaryHeap<Ranked>) -> Option<Ranked> { if h.peek_view() is .Some(x) { .Some(x.to_owned()) } else { .None } }
+
+priv fn good_of(x: Option<Ranked>) -> u64 { if x is .Some(r) { r.good } else { 0 } }
+
+/// About how many more units hold `missing` rows of the result, when those handed out held `have`.
+priv fn units_for(w: Walk, missing: u64, have: u64) -> u64 { if have == 0 { std.u64.MAX } else { missing * w.rows_out / have / w.largest + 1 } }
+
+/// How many workers can find a unit that may beat rank `worst`, at most.
+priv fn work_left(w: Walk, worst: u64) -> u64 {
+    if ~good_of(top_of(w.sources)) <= worst && w.sources.len() > 0 { return std.u64.MAX }
+    if ~good_of(top_of(w.waiting)) <= worst { w.waiting.len() } else { 0 }
+}

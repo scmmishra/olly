@@ -2,6 +2,9 @@ namespace olly.query
 
 // Row queries: the best `limit` rows in (ts, seq) order.
 
+/// Largest `limit` of a row query. A larger one is a bad query: page with the cursor instead.
+pub const MAX_LIMIT: u64 = 100_000
+
 /// Position of a row in the requested order: smaller is earlier in the result.
 @derive(Copy, Eq, Ord)
 priv struct Hit {
@@ -59,29 +62,27 @@ pub fn run_rows(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.sync.Shar
 /// `run_rows`, plus what it read.
 pub fn run_rows_stats(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> (olly.core.RowsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     check_filter(q, q.filter)?
+    if q.limit > MAX_LIMIT { fail bad_query("the limit of a row query must be at most $MAX_LIMIT") }
     let g = guard_of(q, ctl)
     check_limits(g)?
-    let none = olly.core.RowsResult {}
-    if q.limit == 0 { return (none, ScanStats {}) }
+    if q.limit == 0 { return (olly.core.RowsResult {}, ScanStats {}) }
     let t = span_of(q, ctl)
     if q.cursor is .Some(c) {
         if q.order_desc { t.hi = std.num.min(t.hi, c.ts) } else { t.lo = std.num.max(t.lo, c.ts) }
     }
     let f = arrange(q.filter)
-    let units = plan_units(q, f, pats, mem, segs, t)?
-    units.sort_by_key { u => first_rank(q, u) }
-    let job = RowJob { q, f, pats, mem, segs, units, t, g }
-    let (hits, scanned) = scan_units(job)?
-    let rows = fetch_rows(job, hits)?
-    let stats = ScanStats { planned: units.len(), scanned }
+    let p = planner(q, f, pats, segs, t)
+    let job = RowJob { q, f, pats, mem, segs, t, g }
+    let walk = std.sync.Mutex.new(start_walk(p, mem)?)
+    let found = try scan_walk(job, p, walk)
+    let w = std.sync.Mutex.into_inner(move walk)
+    let (hits, scanned) = found?
+    let rows = fetch_rows(job, w.units, hits)?
     let next: Option<olly.core.Cursor> = .None
     let n = rows.len()
     if n == q.limit { next = .Some(olly.core.Cursor { ts: rows[n - 1].ts, seq: rows[n - 1].seq }) }
-    (olly.core.RowsResult { rows, next }, stats)
+    (olly.core.RowsResult { rows, next }, ScanStats { opened: w.opened, planned: w.units.len(), scanned })
 }
-
-/// Rank of the best row a unit can hold.
-priv fn first_rank(q: olly.core.Query, u: Unit) -> u64 { rank_ts(q.order_desc, if q.order_desc { u.max_ts } else { u.min_ts }) }
 
 /// What the workers of a row query share.
 priv struct RowJob {
@@ -90,7 +91,6 @@ priv struct RowJob {
     pats: view olly.api.Patterns
     mem: [std.sync.Shared<olly.core.RowBuf>]
     segs: [std.sync.Shared<olly.seg.SegFile>]
-    units: [Unit]
     t: Span
     g: view Guard
 }
@@ -103,39 +103,57 @@ priv struct RowScan {
     top: Top
 }
 
-priv fn scan_units(j: RowJob) -> (Vec<Hit>, u64) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+/// Scans units in result order until no unit is left that can improve the page.
+priv fn scan_walk(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>) -> (Vec<Hit>, u64) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     let scanned: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let best: std.sync.Mutex<Top> = std.sync.Mutex.new(Top { cap: j.q.limit, heap: std.BinaryHeap.new() })
-    // The first unit alone often fills the page, so it runs before any worker starts.
-    let first = try row_worker(j, next, best, scanned, 1)
-    let results: Vec<Result<(), olly.core.QueryError>> = []
-    if first.is_ok() && j.units.len() > 1 && next.load(.Relaxed) < j.units.len() {
-        results = std.tasks.par_map_dynamic(worker_ids(j.units.len() - 1), 1) { _ => try row_worker(j, next, best, scanned, std.u64.MAX) }
-    }
+    let ran = try scan_rounds(j, p, walk, best, scanned)
     let top = std.sync.Mutex.into_inner(move best)
-    first?
-    for r in move results { r? }
+    ran?
     (top.heap.into_sorted_vec(), scanned.load(.Relaxed))
 }
 
-/// Takes units until none is left, `most` are done, or no later unit can hold a better row.
-priv fn row_worker(j: RowJob, next: std.sync.Atomic<u64>, best: std.sync.Mutex<Top>, scanned: std.sync.Atomic<u64>, most: u64) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+/// The first unit alone often fills the page, so one worker starts. Later rounds have as many workers as the
+/// page needs units, judged by the rows found so far, and at least twice as many as the round before.
+/// Every worker of a round takes one unit. Once all threads are busy, they run to the end.
+priv fn scan_rounds(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>, best: std.sync.Mutex<Top>, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+    let width = std.tasks.Tasks.width()
+    let n: u64 = 1
+    let most: u64 = 1
+    loop {
+        let ended = std.tasks.par_map_dynamic(worker_ids(n), 1) { _ => try row_worker(j, p, walk, best, scanned, most) }
+        for r in move ended { r? }
+        let (worst, have) = best.with { mut t => (bar(t), t.heap.len()) }
+        let (left, guess) = walk.with { mut w => (work_left(w, worst.hi), units_for(w, j.q.limit - have, have)) }
+        if left == 0 { return }
+        n = std.num.min(std.num.min(std.num.max(guess, n * 2), left), width)
+        if n == width { most = std.u64.MAX }
+    }
+}
+
+/// Takes units until `most` are done or no unit left can hold a better row.
+priv fn row_worker(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>, best: std.sync.Mutex<Top>, scanned: std.sync.Atomic<u64>, most: u64) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
     let w = RowScan { s: new_scan(), top: Top { cap: j.q.limit, heap: std.BinaryHeap.new() } }
+    let held: u64 = 0
+    defer track(j.g, held, 0)
     let found: Vec<Hit> = []
     for _ in 0..most {
         if halted(j.g) { return }
-        let i = next.fetch_add(1, .Relaxed)
-        if i >= j.units.len() { return }
         let worst = best.with { mut t => bar(t) }
-        // Units are sorted by their best row, so every later unit is ruled out as well.
-        if first_rank(j.q, j.units[i]) > worst.hi { return }
-        row_unit(j, i, worst, mut w, scanned) catch {
+        let next = walk.with { mut w =>
+            let i = next_unit(p, mut w, worst.hi)
+            if i is .Some(k) { Option<(u64, Unit)>.Some((k, w.units[k])) } else { Option<(u64, Unit)>.None }
+        }
+        let .Some((i, u)) = next else { return }
+        row_unit(j, i, u, worst, mut w, scanned) catch {
             e => {
                 halt(j.g)
                 fail e
             }
         }
+        let now = scan_bytes(w.s)
+        track(j.g, held, now)
+        held = now
         found.clear()
         while w.top.heap.pop() is .Some(h) { found.push(h) }
         best.with { mut t =>
@@ -146,9 +164,8 @@ priv fn row_worker(j: RowJob, next: std.sync.Atomic<u64>, best: std.sync.Mutex<T
     }
 }
 
-priv fn row_unit(j: RowJob, i: u64, worst: Hit, mut w: RowScan, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+priv fn row_unit(j: RowJob, i: u64, u: Unit, worst: Hit, mut w: RowScan, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
     check_limits(j.g)?
-    let u = j.units[i]
     w.top.heap.clear()
     w.list.clear()
     if u.mem {
@@ -159,10 +176,18 @@ priv fn row_unit(j: RowJob, i: u64, worst: Hit, mut w: RowScan, scanned: std.syn
     }
 }
 
+/// Rows are usually in ascending order. Starting at the better end keeps the heap quiet.
+@inline
+priv fn better_first(q: olly.core.Query, k: u64, n: u64) -> u64 { if q.order_desc { n - 1 - k } else { k } }
+
 priv fn batch_hits(j: RowJob, i: u64, u: Unit, b: olly.core.RowBuf, worst: Hit, mut w: RowScan) {
     let ev = olly.core.RowEval.new(j.q.keys, b)
     select_batch(j.f, ev, j.pats, b, u, j.t, mut w.list)
-    for r in w.list { offer_row(j.q, b.ts(r.to_u64()), b.seq(r.to_u64()), i, r, worst, mut w.top) }
+    let n = w.list.len()
+    for k in 0..n {
+        let r = w.list[better_first(j.q, k, n)]
+        offer_row(j.q, b.ts(r.to_u64()), b.seq(r.to_u64()), i, r, worst, mut w.top)
+    }
 }
 
 priv fn group_hits(j: RowJob, i: u64, u: Unit, seg: olly.seg.Segment, worst: Hit, mut w: RowScan) needs { std.sys.Fs } fails { olly.core.QueryError } {
@@ -173,10 +198,9 @@ priv fn group_hits(j: RowJob, i: u64, u: Unit, seg: olly.seg.Segment, worst: Hit
     let rg = u.at.to_u64()
     let at = need_int(mut w.s, seg, rg, olly.seg.C_TS)?
     need_seq(mut w.s, seg, rg)?
-    // Rows are usually in ascending order. Starting at the better end keeps the heap quiet.
     let n = w.list.len()
     for k in 0..n {
-        let r = w.list[if j.q.order_desc { n - 1 - k } else { k }]
+        let r = w.list[better_first(j.q, k, n)]
         offer_row(j.q, w.s.ints[at].data.vals[r.to_u64()], w.s.seq[r.to_u64()], i, r, worst, mut w.top)
     }
 }
@@ -205,7 +229,7 @@ priv struct Pick {
     slots: Vec<u64> = []
 }
 
-priv fn fetch_rows(j: RowJob, hits: Vec<Hit>) -> Vec<olly.core.Record> needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+priv fn fetch_rows(j: RowJob, units: [Unit], hits: Vec<Hit>) -> Vec<olly.core.Record> needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     let picks: Vec<Pick> = []
     let pick_of: Map<u32, u64> = Map.new()
     for k in 0..hits.len() {
@@ -213,12 +237,18 @@ priv fn fetch_rows(j: RowJob, hits: Vec<Hit>) -> Vec<olly.core.Record> needs { s
         let p = pick_of.lookup(h.unit) ?? picks.len()
         if p == picks.len() {
             pick_of.insert(h.unit, p)
-            picks.push(Pick { unit: j.units[h.unit.to_u64()] })
+            picks.push(Pick { unit: units[h.unit.to_u64()] })
         }
         picks[p].rows.push(h.row)
         picks[p].slots.push(k)
     }
-    let parts = std.tasks.par_map_dynamic(picks, 1) { p => try fetch_pick(j, p) }
+    // Usually the footers alone show that the page fits.
+    let most = bytes_held(j.g)
+    for p in picks {
+        if !p.unit.mem { most += j.segs[p.unit.src.to_u64()].with { f => most_bytes(f.seg, p) } }
+    }
+    let measure = most > j.g.max_bytes
+    let parts = std.tasks.par_map_dynamic(picks, 1) { p => try fetch_pick(j, p, measure) }
     let out: Vec<olly.core.Record> = Vec.from_fn(hits.len()) { _ => olly.core.Record { ts: 0 } }
     let at: u64 = 0
     for part in move parts {
@@ -233,27 +263,45 @@ priv fn fetch_rows(j: RowJob, hits: Vec<Hit>) -> Vec<olly.core.Record> needs { s
     out
 }
 
-priv fn fetch_pick(j: RowJob, p: Pick) -> Vec<olly.core.Record> needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+/// Reads the rows of one unit. With `measure` the size of rows from a segment is computed and checked
+/// against the budget before any of them is built.
+priv fn fetch_pick(j: RowJob, p: Pick, measure: bool) -> Vec<olly.core.Record> needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+    if halted(j.g) { return [] }
+    let r = try read_pick(j, p, measure)
+    if r.is_err() { halt(j.g) }
+    r?
+}
+
+priv fn read_pick(j: RowJob, p: Pick, measure: bool) -> Vec<olly.core.Record> needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
     check_limits(j.g)?
     let src = p.unit.src.to_u64()
-    let recs: Vec<olly.core.Record> = []
-    if p.unit.mem {
-        recs = j.mem[src].with { b => [batch_record(b, r.to_u64()) for r in p.rows] }
-    } else {
-        recs = (j.segs[src].with { f => try group_records(f.seg, p) })?
+    if p.unit.mem { return (j.mem[src].with { b => try batch_records(j.g, b, p.rows) })? }
+    let held: u64 = 0
+    if measure {
+        held = (j.segs[src].with { f => try pick_bytes(j.q, f.seg, p) })?
+        track(j.g, 0, held)
+        check_memory(j.g)?
     }
+    let recs = (j.segs[src].with { f => try group_records(f.seg, p) })?
     let bytes: u64 = 0
     for r in recs { bytes += record_bytes(r) }
-    track(j.g, 0, bytes)
-    check_limits(j.g)?
+    track(j.g, held, bytes)
+    check_memory(j.g)?
     recs
 }
 
-/// The record with its attributes sorted by key, as segments return them.
-priv fn batch_record(b: olly.core.RowBuf, i: u64) -> olly.core.Record {
-    let r = b.record(i)
-    r.attrs.sort_by { x, y => std.bytes.cmp(x.key, y.key) }
-    r
+/// The records of the listed batch rows with their attributes sorted by key, as segments return them.
+/// The budget is checked after every row.
+priv fn batch_records(g: Guard, b: olly.core.RowBuf, rows: [u32]) -> Vec<olly.core.Record> fails { olly.core.QueryError } {
+    let out: Vec<olly.core.Record> = []
+    for i in rows {
+        let r = b.record(i.to_u64())
+        r.attrs.sort_by { x, y => std.bytes.cmp(x.key, y.key) }
+        track(g, 0, record_bytes(r))
+        out.push(r)
+        check_memory(g)?
+    }
+    out
 }
 
 priv fn group_records(seg: olly.seg.Segment, p: Pick) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { olly.core.QueryError } {
@@ -263,12 +311,69 @@ priv fn group_records(seg: olly.seg.Segment, p: Pick) -> Vec<olly.core.Record> n
     }
 }
 
-/// Approximate heap size of a record.
+// Approximate heap size of a record: a fixed part, the string bytes, and a fixed part plus the key per attribute.
+priv const RECORD_BYTES: u64 = 256
+priv const ATTR_BYTES: u64 = 64
+
 priv fn record_bytes(r: olly.core.Record) -> u64 {
-    let n: u64 = 256 + r.service.len() + r.name.len() + r.body.len()
+    let n: u64 = RECORD_BYTES + r.service.len() + r.name.len() + r.body.len()
     for a in r.attrs {
-        n += 64 + a.key.len()
+        n += ATTR_BYTES + a.key.len()
         if a.val is .Str(s) { n += s.len() }
+    }
+    n
+}
+
+/// A size that `pick_bytes` hardly ever passes, from the footer alone: a value is seldom longer than its
+/// decoded chunk. The records are measured again once they are built, so a miss costs memory only briefly.
+priv fn most_bytes(seg: olly.seg.Segment, p: Pick) -> u64 {
+    let g = seg.meta.groups[p.unit.at.to_u64()]
+    let row = RECORD_BYTES
+    for i in 0..g.cols.len() {
+        row += g.chunks[i].raw_len.to_u64() + g.chunks[i].value.len()
+        if attr_of(seg, g.cols[i]) is .Some(a) { row += ATTR_BYTES + a.key.len() }
+    }
+    row * p.rows.len()
+}
+
+priv fn attr_of(seg: olly.seg.Segment, col: u32) -> Option<view olly.seg.Column> from { seg } {
+    if col < olly.seg.C_ATTRS { .None } else { seg.meta.attrs.get_view((col - olly.seg.C_ATTRS).to_u64()) }
+}
+
+/// Size of the records of `p`, from the lengths of their strings. Attributes of other types count as present.
+priv fn pick_bytes(q: olly.core.Query, seg: olly.seg.Segment, p: Pick) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let rg = p.unit.at.to_u64()
+    let n = p.rows.len() * RECORD_BYTES
+    let s = new_scan()
+    for f in [olly.core.Field.Service, olly.core.Field.Name, olly.core.Field.Body] {
+        for part in parts_of(seg, rg, q, f) { n += string_bytes(part, seg, p, 0, mut s)? }
+    }
+    for col in seg.meta.groups[rg].cols {
+        next_group(mut s)
+        let .Some(a) = attr_of(seg, col) else { continue }
+        let fixed = ATTR_BYTES + a.key.len()
+        n += if a.ty == olly.core.T_STR { string_bytes(Part { kind: a.ty, col }, seg, p, fixed, mut s)? } else { fixed * p.rows.len() }
+    }
+    n
+}
+
+/// Bytes of the picked rows' values in a string column, plus `fixed` for each value.
+priv fn string_bytes(c: Part, seg: olly.seg.Segment, p: Pick, fixed: u64, mut s: Scan) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let rg = p.unit.at.to_u64()
+    let n: u64 = 0
+    if c.kind == K_BODY {
+        need_vars(mut s, seg, rg)?
+        for r in p.rows {
+            if s.body.ids[r.to_u64()].to_u64() == s.body.templates.len() { continue }
+            s.bytes.clear()
+            s.body.append_row(r.to_u64(), mut s.bytes)
+            n += s.bytes.len()
+        }
+        return n
+    }
+    let at = need_str(mut s, seg, rg, c.col)?
+    for r in p.rows {
+        if s.strs[at].data.get(r.to_u64()) is .Some(v) { n += fixed + v.len() }
     }
     n
 }

@@ -161,6 +161,111 @@ test "a page stops at the first row group that cannot improve it" {
     }
 }
 
+/// Ten rows per segment, `apart` ns between the first rows of two segments. The last segment is the newest.
+priv fn many_segments(dir: std.r#test.TempDir, n: u64, apart: u64) -> (World, Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    let recs: Vec<olly.core.Record> = Vec.from_fn(n * 10) { i =>
+        olly.core.Record { ts: (i / 10 * apart + i % 10).to_i64(), seq: i + 1, service: "s${i / 10}", trace_id: trace_no(i / 10), body: "row $i" }
+    }
+    let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+    errdefer close_world(move w)
+    for s in 0..n { w.segs.push_linear(write_seg(dir, "m$s.seg", olly.core.Signal.Logs, [batch_of(recs[s * 10..s * 10 + 10])], 4)?) }
+    (w, recs)
+}
+
+test "a page opens only the segments it reaches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Neighbouring segments overlap by two rows.
+        let (w, recs) = many_segments(dir, 100, 8)?
+        defer close_world(move w)
+        let most = 3 + std.tasks.Tasks.width()
+        for desc in [true, false] {
+            assert read_for(olly.core.Query { limit: 2, order_desc: desc }, recs, w).opened == 1
+            // This page needs a second row group, and every worker may take one more.
+            assert read_for(olly.core.Query { limit: 4, order_desc: desc }, recs, w).opened <= most
+            assert read_for(olly.core.Query { limit: 1000, order_desc: desc }, recs, w).opened == 100
+            let at: Option<olly.core.Cursor> = .Some(olly.core.Cursor { ts: 400, seq: 501 })
+            assert read_for(olly.core.Query { limit: 2, order_desc: desc, cursor: at }, recs, w).opened <= most
+            // Only one segment holds the row, and the footers of the others rule them out.
+            let far = cmp(.Service, .Eq, .Str(if desc { "s0" } else { "s99" }))
+            let st = read_for(olly.core.Query { limit: 5, order_desc: desc, filter: far }, recs, w)
+            assert st.opened == 100 && st.planned < 60
+        }
+    }
+}
+
+test "workers do not run ahead of what the limit needs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // 40 row groups of 10 rows without overlap.
+        let recs: Vec<olly.core.Record> = Vec.from_fn(400) { i => olly.core.Record { ts: i.to_i64(), seq: i + 1, dur: (i % 10).to_i64() } }
+        let w = one_segment(dir, recs, 10)?
+        defer close_world(move w)
+        for desc in [true, false] {
+            // Limit, row groups that hold the page, and one round of guessing on top.
+            for c in [(5u64, 1u64), (10, 1), (15, 2), (30, 3), (45, 5)] {
+                let n = read_for(olly.core.Query { limit: c.0, order_desc: desc }, recs, w).scanned
+                assert n >= c.1 && n <= c.1 + 1
+            }
+        }
+    }
+}
+
+test "batches and segments share one walk" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (w, recs) = many_segments(dir, 20, 10)?
+        defer close_world(move w)
+        // A batch newer than every segment, and one in the middle of them.
+        for ts in [100_000i64, 95] {
+            let more: Vec<olly.core.Record> = Vec.from_fn(10) { i => olly.core.Record { ts: ts + i.to_i64(), seq: recs.len() + i + 1 } }
+            w.mem.push_linear(std.sync.Shared.new(batch_of(more)))
+            recs.append_move(move more)
+        }
+        let most = 3 + std.tasks.Tasks.width()
+        assert read_for(olly.core.Query { limit: 9 }, recs, w).opened == 0
+        assert read_for(olly.core.Query { limit: 12 }, recs, w).opened <= most
+        for desc in [true, false] {
+            for limit in [1u64, 15, 100, 110, 220, 500] { assert agrees(olly.core.Query { limit, order_desc: desc }, recs, w, std.i64.MIN) }
+        }
+    }
+}
+
+test "the trace index is cached within its room and lookups agree" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (w, recs) = many_segments(dir, 12, 10)?
+        defer close_world(move w)
+        let size = w.segs[0].with { f => f.seg.meta.trace_index_len }
+        assert size > 0 && w.segs[0].with({ f => f.trace_cached() }) == 0
+        // Too little room: the index is used and not kept.
+        for room in [size.to_i64() - 1, -5, size.to_i64()] {
+            let left: std.sync.Atomic<i64> = std.sync.Atomic.new(room)
+            let (hit, miss) = w.segs[0].with { f =>
+                let r = (false, true)
+                let _ = f.with_trace(left) { index => r = (index.may_contain(0, trace_no(0)), index.may_contain(0, trace_no(500))) } catch { _ => () }
+                r
+            }
+            assert hit && !miss
+            assert w.segs[0].with({ f => f.trace_cached() }) == (if room == size.to_i64() { size } else { 0 })
+        }
+        for _ in 0..2 {
+            for k in 0..12 { assert agrees(olly.core.Query { filter: .IdEq { field: .TraceId, id: trace_no(k) } }, recs, w, std.i64.MIN) }
+        }
+        for s in w.segs.view_linear() { assert s.with({ f => f.trace_cached() }) == size }
+        // Many lookups at once load the same indexes.
+        let (fresh, _) = many_segments(dir, 12, 10)?
+        defer close_world(move fresh)
+        let ids: Vec<u64> = Vec.from_fn(48) { i => i % 12 }
+        let ok = std.tasks.par_map_dynamic(ids, 1) { k => agrees(olly.core.Query { filter: .IdEq { field: .TraceId, id: trace_no(k) } }, recs, fresh, std.i64.MIN) }
+        assert !ok.contains(false)
+    }
+}
+
 test "counts without a filter read no column" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?

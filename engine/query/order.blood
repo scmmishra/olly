@@ -1,0 +1,75 @@
+namespace olly.query
+
+// Sorting groups by packed keys. Most aggregations group by a few names, small numbers and a time bucket.
+// Such a key fits in 63 bits: per entry its rank among the values that occur, most significant entry first.
+// Sorting numbers takes a fraction of the time that `cmp_keys` needs to walk two encoded keys.
+
+/// A string entry with more distinct values than this is not ranked: sorting them is the work to be saved.
+priv const MAX_RANKED: u64 = 4096
+
+/// All group numbers in key order, or `.None` when the keys do not fit. Every key has `entries` entries.
+priv fn packed_order(keys: KeyTable, entries: u64) -> Option<Vec<u32>> {
+    let n = keys.len()
+    let words: Vec<(u64, u32)> = Vec.from_fn(n) { g => (0u64, g.to_u32()) }
+    // Where the next entry of each key starts in `keys.data`.
+    let at: Vec<u64> = Vec.from_fn(n) { g => if g == 0 { 0 } else { keys.ends[g - 1] } }
+    let used: u64 = 0
+    for _ in 0..entries {
+        let .Some((codes, size)) = rank_entries(keys, at) else { return .None }
+        let width = 64 - (size - 1).leading_zeros()
+        used += width
+        if used > 63 { return .None }
+        for g in 0..n {
+            words[g].0 = (words[g].0 << width) | codes[g]
+            at[g] += entry_len(keys.data, at[g])
+        }
+    }
+    words.sort_by_key { w => w.0 }
+    .Some(Vec.from_fn(n) { i => words[i].1 })
+}
+
+/// A number for the entry at `at[g]` of every key `g`, in the order of the entries, and a bound above all
+/// numbers. 0 stands for a missing value. `.None` unless the others are all integers or all strings.
+priv fn rank_entries(keys: KeyTable, at: [u64]) -> Option<(Vec<u64>, u64)> {
+    let d = keys.data.view_of()
+    let ints = false
+    let texts = false
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for a in at {
+        match d[a] {
+            E_NONE => ()
+            E_INT => {
+                let x = std.bytes.load_i64_le(d, a + 1)
+                ints = true
+                lo = std.num.min(lo, x)
+                hi = std.num.max(hi, x)
+            }
+            E_STR => texts = true
+            _ => return .None
+        }
+    }
+    if ints && texts { return .None }
+    if texts { return rank_texts(keys, at) }
+    let span = if ints { hi.wrapping_sub(lo).to_u64() } else { 0 }
+    if span >= std.i64.MAX.to_u64() { return .None }
+    let codes: Vec<u64> = [if d[a] == E_NONE { 0u64 } else { std.bytes.load_i64_le(d, a + 1).wrapping_sub(lo).to_u64() + 1 } for a in at]
+    .Some((codes, span + 2))
+}
+
+priv fn rank_texts(keys: KeyTable, at: [u64]) -> Option<(Vec<u64>, u64)> {
+    let d = keys.data.view_of()
+    let texts = key_table(keys.seed)
+    let codes: Vec<u64> = Vec.with_capacity(at.len())
+    for a in at {
+        codes.push(texts.add(d[a..a + entry_len(d, a)]))
+        if texts.len() > MAX_RANKED { return .None }
+    }
+    let sorted: Vec<u32> = Vec.from_fn(texts.len()) { i => i.to_u32() }
+    sort_ids(texts, mut sorted)
+    // A missing value is one of the entries and sorts first.
+    let rank: Vec<u64> = Vec.filled(texts.len(), 0u64)
+    for r in 0..sorted.len() { rank[sorted[r].to_u64()] = r }
+    for c in mut codes { c = rank[c] }
+    .Some((codes, texts.len() + 1))
+}

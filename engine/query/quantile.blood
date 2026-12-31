@@ -159,12 +159,18 @@ pub fn Quants.merge(mut s: Quants, g: u64, o: Quants, from: u64) {
     s.big[s.big_of[g].to_u64()].merge(o.big[b.to_u64()])
 }
 
-pub fn Quants.quantile(mut s: Quants, g: u64, q: f64) -> Option<f64> {
+/// Sorts the exact values of every group. `quantile` needs this once after the last `add` or `merge`.
+pub fn Quants.sort_values(mut s: Quants) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut s.small, 64) { _, groups =>
+        for vals in mut groups { std.slice.sort_f64(mut vals) }
+    }
+}
+
+pub fn Quants.quantile(s: Quants, g: u64, q: f64) -> Option<f64> {
     let b = s.big_of[g]
     if b != NO_ENTRY { return .Some(s.big[b.to_u64()].quantile(q)) }
     let n = s.small[g].len()
     if n == 0 { return .None }
-    std.slice.sort_f64(mut s.small[g])
     .Some(s.small[g][rank_of(q, n) - 1])
 }
 

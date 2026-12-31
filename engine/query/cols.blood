@@ -73,6 +73,20 @@ priv fn next_group(mut s: Scan) {
     s.have_vars = false
 }
 
+/// Rough size of the decoded columns, spare buffers included.
+priv fn scan_bytes(s: Scan) -> u64 {
+    let n = s.bytes.len() + s.seq.len() * 8 + s.trace.dict.len() + s.trace.ids.len() * 4
+    n += list_bytes(s.body.templates) + list_bytes(s.body.vars) + (s.body.ids.len() + s.body.first_var.len()) * 4
+    for c in s.ints { n += (c.data.vals.len() + c.data.present.len()) * 8 }
+    for c in s.floats { n += (c.data.vals.len() + c.data.present.len()) * 8 }
+    for c in s.bools { n += (c.data.vals.len() + c.data.present.len()) * 8 }
+    for c in s.strs { n += list_bytes(c.data.list) + c.data.ids.len() * 4 + c.data.present.len() * 8 }
+    for c in s.ids { n += c.data.data.len() + c.data.present.len() * 8 }
+    n
+}
+
+priv fn list_bytes(l: olly.seg.StrList) -> u64 { l.data.len() + l.offs.len() * 4 }
+
 priv fn io_error(path: str, kind: std.sys.IoKind) -> olly.core.QueryError {
     let msg = "$path: $kind"
     olly.core.QueryError.Io(msg)
@@ -229,8 +243,19 @@ priv fn need_vars(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.F
 }
 
 priv fn read_vars(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
-    seg.read_body_vars(rg, mut s.sc, mut s.body.vars)?
+    seg.read_body_vars_of(rg, s.body.templates, s.body.ids, mut s.sc, mut s.body.vars)?
     olly.seg.first_vars(s.body.templates, s.body.ids, s.body.vars.len(), mut s.body.first_var)?
+}
+
+/// False when no variable of the row group holds the needle. Much cheaper than `need_vars`: it needs
+/// neither the templates nor the rows.
+priv fn vars_may_hold(mut s: Scan, seg: olly.seg.Segment, rg: u64, n: Needle) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if n.text.len() == 0 { return true }
+    seg.read_var_text(rg, n.text, mut s.sc, mut s.bytes) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    in_any_var(s.bytes, n)
 }
 
 // ---- which columns hold a field ----

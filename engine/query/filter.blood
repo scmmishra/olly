@@ -425,19 +425,18 @@ priv fn id_hits(f: olly.core.Filter, c: olly.seg.IdCol, rows: u64, mut out: Vec<
 /// A string filter on template-encoded bodies. Reads the variables only when the templates do not decide.
 priv fn body_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rows = seg.meta.groups[rg].rows
-    need_templates(mut s, seg, rg)?
-    let n = prepare(f)
-    let cls: Vec<u8> = []
-    let marks = false
-    for e in 0..s.body.templates.len() {
-        let t = s.body.templates.entry(e)
-        cls.push(classify(f, n, pats, t))
-        marks = marks || (cls[e] == NO_ROW && has_mark(t))
-    }
-    // The id of a row without a body.
-    cls.push(NO_ROW)
-    let in_vars = marks && !(n.vars is .None)
     clear_bits(mut out, rows)
+    let n = prepare(f)
+    if n.vars_only {
+        // Most row groups hold no variable like that, and then the rows are not needed at all.
+        if !vars_may_hold(mut s, seg, rg, n)? { return }
+        need_vars(mut s, seg, rg)?
+        var_hits(s.body, n, mut out)
+        return
+    }
+    need_templates(mut s, seg, rg)?
+    let cls = classify_all(f, n, pats, s.body.templates)
+    let in_vars = !(n.vars is .None) && open_marks(cls, s.body.templates) && vars_may_hold(mut s, seg, rg, n)?
     if !in_vars && !cls.any({ c => c != NO_ROW }) { return }
     need_template_ids(mut s, seg, rg)?
     let ids = s.body.ids.view_of()

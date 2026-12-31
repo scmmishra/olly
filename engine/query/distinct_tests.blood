@@ -1,0 +1,82 @@
+namespace olly.query
+
+// Distinct counts: exact up to EXACT_DISTINCT values per group, within 2% above.
+
+priv fn off_by(got: u64, want: u64) -> f64 { (got.to_f64() - want.to_f64()).abs() / want.to_f64() }
+
+test "a distinct count is exact up to its limit and within two percent above it" (seed: u64) {
+    let sizes: [u64; 9] = [0, 1, 16_383, 16_384, 16_385, 40_000, 150_000, 400_000, 1_000_000]
+    // Two workers that number the groups differently and share a third of the values.
+    let a = new_distinct()
+    let b = new_distinct()
+    a.set_groups(9)
+    b.set_groups(9)
+    for g in 0..9 {
+        for i in 0..sizes[g] {
+            let h = hash_word(E_INT, i, seed + g)
+            if i % 3 != 0 { a.add(g.to_u32(), h) }
+            if i % 3 != 1 { b.add((8 - g).to_u32(), h) }
+        }
+    }
+    let to: Vec<u64> = Vec.from_fn(9) { g => 8 - g }
+    a.merge(b, to)
+    // Values that were counted before change nothing.
+    for i in 0..20_000 { a.add(5, hash_word(E_INT, i, seed + 5)) }
+    let got = a.results()
+    for g in 0..4 { assert got[g] == sizes[g] }
+    for g in 4..9 { assert got[g] > EXACT_DISTINCT && off_by(got[g], sizes[g]) <= 0.02 }
+}
+
+test "strings, integers and floats spread evenly over a sketch" (seed: u64) {
+    let s = new_distinct()
+    s.set_groups(3)
+    let key: Vec<u8> = []
+    for i in 0..60_000 {
+        s.add(0, hash_str("user-$i", seed))
+        s.add(1, hash_word(E_INT, i << 40, seed))
+        key.clear()
+        put_float(mut key, i.to_f64() / 8.0)
+        s.add(2, hash_entry(key, seed))
+    }
+    for n in s.results() { assert off_by(n, 60_000) <= 0.02 }
+}
+
+test "the memory of distinct counts stops growing with the values" {
+    let s = new_distinct()
+    s.set_groups(20)
+    for i in 0..100_000 {
+        for g in 0..20 { s.add(g.to_u32(), hash_word(E_INT, i, 1)) }
+    }
+    // 20 sketches of 64 kB and no pairs. The pairs alone would take 24 MB or more.
+    assert s.bytes() < 1_500_000
+    for n in s.results() { assert off_by(n, 100_000) <= 0.02 }
+}
+
+test "groups with a sketch, groups without, and other states in one query" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // "big" has 30k users, "even" exactly 16,384 and "small" 100. All of them occur in every source.
+        let recs: Vec<olly.core.Record> = Vec.from_fn(120_000) { i =>
+            let k = i / 3
+            let (service, user) = match i % 3 { 0 => ("big", k % 30_000), 1 => ("even", k % 16_384), _ => ("small", k % 100) }
+            olly.core.Record { ts: i.to_i64(), seq: i + 1, service, attrs: [olly.core.Attr { key: "user", val: .Str("u$user") }, olly.core.Attr { key: "n", val: .Int(user.to_i64()) }] }
+        }
+        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move w)
+        w.segs.push_linear(write_seg(dir, "a.seg", olly.core.Signal.Logs, [batch_of(recs[..70_000])], 16_384)?)
+        for p in 0..5 { w.mem.push_linear(std.sync.Shared.new(batch_of(recs[70_000 + p * 10_000..80_000 + p * 10_000]))) }
+        let aggs: Vec<olly.core.Agg> = [
+            olly.core.Agg { func: .CountDistinct, field: .Some(.Attr(0)) }, olly.core.Agg { func: .Count }, olly.core.Agg { func: .CountDistinct, field: .Some(.Attr(1)) },
+        ]
+        let q = olly.core.Query { keys: ["user", "n"], group_by: [.Field(.Service)], aggs }
+        let pats = olly.api.Patterns.compile([])?
+        let got = run_groups(q, pats, w.mem, w.segs, Ctl { max_memory_bytes: 268_435_456 })?.groups
+        assert got.len() == 3
+        for a in [0u64, 2] {
+            assert off_by((got[0].vals[a] ?? 0.0).to_u64(), 30_000) <= 0.02
+            assert got[1].vals[a] == .Some(16_384.0) && got[2].vals[a] == .Some(100.0)
+        }
+        for g in got { assert g.vals[1] == .Some(40_000.0) }
+    }
+}

@@ -3,8 +3,8 @@ namespace olly.query
 // The read side of the engine. `run_rows` (rows.blood) and `run_groups` (groups.blood) run an
 // `olly.core.Query` over a fixed set of memtable batches and segments, as docs/SEMANTICS.md defines it.
 //
-// The work is cut into units: one row group of a segment, or up to MEM_UNIT_ROWS rows of a batch.
-// Units that the time range or the footer statistics rule out are dropped before the scan starts.
+// The work is cut into units (plan.blood): one row group of a segment, or a piece of a batch.
+// Units that the time range or the footer statistics rule out are dropped without reading a column.
 // Workers take the rest one by one and check the limits before each.
 
 /// Limits of one query run.
@@ -14,7 +14,7 @@ pub struct Ctl {
     pub cutoff_ts: i64 = std.i64.MIN
     /// On the `std.perf.now_ns()` clock. 0 means none.
     pub deadline_ns: u64 = 0
-    /// Budget for results and aggregation state. The decode buffers of the workers are not counted.
+    /// Budget for results, aggregation state and, roughly, the decode buffers of the workers.
     pub max_memory_bytes: u64 = std.u64.MAX
 }
 
@@ -25,20 +25,6 @@ pub shareable service Stop {
 
 pub layer Stop.Never: Stop {
     fn stopped(_query_id: u64) -> bool { false }
-}
-
-/// Rows of a memtable batch in one unit.
-priv const MEM_UNIT_ROWS: u64 = 16384
-
-@derive(Copy)
-priv struct Unit {
-    /// True: `src` is a batch and the unit is its rows `at..at + n`. False: `src` is a segment and `at` a row group.
-    mem: bool
-    src: u32
-    at: u32
-    n: u64
-    min_ts: i64
-    max_ts: i64
 }
 
 /// Visible time range, both ends included. Empty when `lo > hi`.
@@ -52,7 +38,7 @@ priv struct Span {
 pub fn Span.has(t: Span, ts: i64) -> bool { ts >= t.lo && ts <= t.hi }
 
 @inline
-pub fn Span.meets(t: Span, min_ts: i64, max_ts: i64) -> bool { t.lo <= t.hi && min_ts <= t.hi && max_ts >= t.lo }
+priv fn meets(t: Span, min_ts: i64, max_ts: i64) -> bool { t.lo <= t.hi && min_ts <= t.hi && max_ts >= t.lo }
 
 @inline
 pub fn Span.covers(t: Span, min_ts: i64, max_ts: i64) -> bool { min_ts >= t.lo && max_ts <= t.hi }
@@ -68,6 +54,8 @@ priv struct Guard {
     deadline_ns: u64
     max_bytes: u64
     used: std.sync.Atomic<u64>
+    /// Groups held by all workers together. A group counts once per worker that holds it.
+    groups: std.sync.Atomic<u64>
     halted: std.sync.Atomic<bool>
 }
 
@@ -77,6 +65,7 @@ priv fn guard_of(q: olly.core.Query, ctl: Ctl) -> Guard {
         deadline_ns: ctl.deadline_ns
         max_bytes: ctl.max_memory_bytes
         used: std.sync.Atomic.new(0u64)
+        groups: std.sync.Atomic.new(0u64)
         halted: std.sync.Atomic.new(false)
     }
 }
@@ -84,13 +73,26 @@ priv fn guard_of(q: olly.core.Query, ctl: Ctl) -> Guard {
 priv fn check_limits(g: Guard) needs { Stop } fails { olly.core.QueryError } {
     if g.deadline_ns != 0 && std.perf.now_ns() >= g.deadline_ns { fail olly.core.QueryError.Timeout }
     if g.id != 0 && Stop.stopped(g.id) { fail olly.core.QueryError.Cancelled }
-    if g.used.load(.Relaxed) > g.max_bytes { fail olly.core.QueryError.MemoryExceeded }
+    check_memory(g)?
+}
+
+priv fn check_memory(g: Guard) fails { olly.core.QueryError } {
+    if bytes_held(g) > g.max_bytes { fail olly.core.QueryError.MemoryExceeded }
 }
 
 /// Replaces the `before` bytes this worker last reported with `now` bytes.
-priv fn track(g: Guard, before: u64, now: u64) {
-    if now >= before { let _ = g.used.fetch_add(now - before, .Relaxed) } else { let _ = g.used.fetch_sub(before - now, .Relaxed) }
+priv fn track(g: Guard, before: u64, now: u64) { shift(g.used, before, now) }
+
+/// The same for groups.
+priv fn track_groups(g: Guard, before: u64, now: u64) { shift(g.groups, before, now) }
+
+priv fn shift(sum: std.sync.Atomic<u64>, before: u64, now: u64) {
+    if now >= before { let _ = sum.fetch_add(now - before, .Relaxed) } else { let _ = sum.fetch_sub(before - now, .Relaxed) }
 }
+
+priv fn bytes_held(g: Guard) -> u64 { g.used.load(.Relaxed) }
+
+priv fn groups_held(g: Guard) -> u64 { g.groups.load(.Relaxed) }
 
 /// True once a worker failed: the others stop at their next unit.
 priv fn halted(g: Guard) -> bool { g.halted.load(.Relaxed) }
@@ -127,89 +129,6 @@ priv fn check_filter(q: olly.core.Query, f: olly.core.Filter) fails { olly.core.
     }
 }
 
-// ---- units ----
-
-/// True when a trace index can rule out row groups for `f`.
-priv fn wants_trace(f: olly.core.Filter) -> bool {
-    match f {
-        .IdEq { field, .. } => field is .TraceId
-        .And(parts) | .Or(parts) => {
-            for p in parts {
-                if wants_trace(p) { return true }
-            }
-            false
-        }
-        .Not(inner) => wants_trace(inner.view())
-        _ => false
-    }
-}
-
-/// Loads the trace index of `f` unless it is loaded already.
-priv fn warm_trace(f: olly.seg.SegFile) needs { std.sys.Fs } fails { olly.core.QueryError } {
-    f.trace.with { mut slot =>
-        if slot.is_none() {
-            slot = .Some(f.seg.load_trace_index() catch {
-                std.sys.IoError { path, kind } => fail io_error(path, kind)
-                olly.seg.SegError { msg } => fail damaged(msg)
-            })
-        }
-    }
-}
-
-/// Loads the trace indexes the query needs, in parallel.
-priv fn warm_traces(segs: [std.sync.Shared<olly.seg.SegFile>], t: Span) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
-    let need: Vec<u64> = []
-    for i in 0..segs.len() {
-        let m = segs[i].with { f => t.meets(f.seg.meta.min_ts, f.seg.meta.max_ts) }
-        if m { need.push(i) }
-    }
-    let done = std.tasks.par_map_dynamic(need, 1) { i => segs[i].with { f => try warm_trace(f) } }
-    for r in move done { r? }
-}
-
-/// The units that may hold a matching row.
-priv fn plan_units(q: olly.core.Query, f: olly.core.Filter, pats: olly.api.Patterns, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], t: Span) -> Vec<Unit> needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
-    let out: Vec<Unit> = []
-    if t.lo > t.hi { return out }
-    for i in 0..mem.len() {
-        mem[i].with { b =>
-            if b.len() > 0 && t.meets(b.min_ts, b.max_ts) {
-                let at: u64 = 0
-                while at < b.len() {
-                    let n = std.num.min(b.len() - at, MEM_UNIT_ROWS)
-                    out.push(Unit { mem: true, src: i.to_u32(), at: at.to_u32(), n, min_ts: b.min_ts, max_ts: b.max_ts })
-                    at += n
-                }
-            }
-        }
-    }
-    let traced = wants_trace(f)
-    if traced { warm_traces(segs, t)? }
-    for i in 0..segs.len() {
-        segs[i].with { s =>
-            if s.seg.meta.signal == q.signal && t.meets(s.seg.meta.min_ts, s.seg.meta.max_ts) {
-                if traced {
-                    s.trace.with { mut index => add_groups(q, f, pats, s.seg, index, i, t, mut out) }
-                } else {
-                    add_groups(q, f, pats, s.seg, .None, i, t, mut out)
-                }
-            }
-        }
-    }
-    out
-}
-
-priv fn add_groups(q: olly.core.Query, f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, index: Option<olly.seg.TraceIndex>, src: u64, t: Span, mut out: Vec<Unit>) {
-    for rg in 0..seg.meta.groups.len() {
-        let g = seg.meta.groups.get_view(rg)
-        let .Some(g) = g else { continue }
-        if !t.meets(g.min_ts, g.max_ts) { continue }
-        let v = if index is .Some(x) { verdict(f, q, pats, seg, rg, .Some(x)) } else { verdict(f, q, pats, seg, rg, .None) }
-        if v == NONE { continue }
-        out.push(Unit { mem: false, src: src.to_u32(), at: rg.to_u32(), n: g.rows, min_ts: g.min_ts, max_ts: g.max_ts })
-    }
-}
-
 // ---- selecting rows ----
 
 /// Sets `sel` to the visible rows of row group `rg` that pass `f`.
@@ -243,7 +162,9 @@ priv fn worker_ids(n: u64) -> Vec<u64> needs { std.tasks.Tasks } {
 /// What a run read. Tests use it to see that pruning works.
 @derive(Copy)
 pub struct ScanStats {
-    /// Row groups left after pruning.
+    /// Segments whose footer was searched for row groups.
+    pub opened: u64 = 0
+    /// Units left after pruning, in those segments and in the batches.
     pub planned: u64 = 0
     /// Row groups whose filter was evaluated.
     pub scanned: u64 = 0

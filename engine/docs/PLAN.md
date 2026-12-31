@@ -42,7 +42,7 @@ A flush splits rows by hour of `ts`, one segment per hour, so TTL can drop whole
 
 ## 3. Segment file
 
-Immutable, columnar, rows sorted by (`ts`, `seq`). A segment is a list of row groups of 8192 rows. Row groups in one segment have ascending, non-overlapping `ts` ranges.
+Immutable, columnar. A segment is a list of row groups (section 8, items 6 and 7). Row groups in one segment have ascending, non-overlapping `ts` ranges.
 
 Each row group stores one compressed chunk per column, each with a checksum:
 
@@ -103,17 +103,22 @@ Sources: Neon's review, and the scout notes in `docs/notes/`.
 3. **Memtable = a list of immutable `RowBuf` batches** behind shared handles. Nothing a reader holds is ever reallocated. Small batches may be merged into one `RowBuf` before they are added.
 4. **Generations.** `wal/<G as 16 hex digits>.wal`. The next WAL file is created and the directory synced before the old one is deleted, so the highest `G` is always on disk. A flush writes every signal's segments for `G`, syncs, renames, syncs the directory, then deletes `wal/G.wal`. Only the highest `G` may have a torn tail. At startup each WAL file is replayed into a frozen memtable and flushed; ingest goes to a fresh `G`.
 5. **Segments stay readable while deleted.** A segment object holds its open file. Retention removes it from the list and unlinks the file. A running query keeps its handle.
-6. **Row groups of 16384 rows** (constant `RG_ROWS`, tuned later). Readers must not assume any row order inside a row group. Row groups of one segment have non-overlapping `ts` ranges in ascending order.
-7. **Chunk encodings**: `Const` (all rows equal, including all empty: zero data bytes), raw, dictionary. A chunk is stored uncompressed when zstd does not shrink it. `trace_id` uses a dictionary per row group. `dur` is raw i64.
-8. **Body template marker is byte 0xFF.** Bodies are valid UTF-8, so 0xFF cannot occur. A token is a maximal run of token bytes (`olly.core.is_token_byte`). A token with an ASCII digit is a variable. A row group with too many templates falls back to raw strings.
-9. **Substring search on templates** (exact):
+6. **Row groups of 16384 rows** (constant `RG_ROWS`). Row groups of one segment have non-overlapping `ts` ranges in ascending order. Inside a row group the rows are cut into runs: one run per (service, name, `num1`), at most 255, each in (`ts`, `seq`) order. Readers must not assume any other row order. Tests write files with shuffled runs to check that.
+   - The place of a row in (`ts`, `seq`) order is its rank. `ts`, `seq`, `trace_id`, `span_id` and `parent_id` are stored in rank order, all other columns in row order. One column holds the run of every rank, which is enough to go from one order to the other.
+   - A column that follows from the runs is stored as one value per run, in the footer. A filter on such columns picks whole runs. Counts, sums and quantiles by them work on runs. A newest-first query walks the ranks from the end.
+   - The footer also counts the rows of every run in every minute. Counts per minute, or per any multiple of it, need no other read.
+7. **Chunk encodings** (`seg/cols.blood`, `seg/slots.blood`, `seg/times.blood`): a chunk is cut into parts that are compressed one by one (`seg/parts.blood`). Large parts hold 2048 values, so a fetch expands only the parts with its rows. A part is stored raw when zstd does not shrink it. The checksum covers the whole chunk. `ts` is stored as whole seconds and the nanoseconds after them. A dictionary stores the rows of every entry.
+8. **Body template marker is byte 0xFF.** Bodies are valid UTF-8, so 0xFF cannot occur. A token is a maximal run of token bytes (`olly.core.is_token_byte`). A variable is always a whole token, with or without a digit. The first pass makes a variable of every token with an ASCII digit. The second pass (`seg/merge.blood`) joins templates that differ in words only, and makes a variable that never changes part of the template. A row group with too many templates falls back to raw strings.
+9. **Search on templates** (exact, `query/text.blood`):
    - Needle found inside a template's static text: every row of that template matches.
-   - Needle has no separator byte: besides static hits, a row matches only if one of its variables contains the needle. Search the variables blob of the row group once; skip the group on no hit.
-   - Needle has a separator byte: align the needle's runs with the template's runs. Separator runs must match exactly (first and last may be a suffix and a prefix). A needle token must equal a static token, or sit on a variable slot (interior tokens only if they contain a digit). Templates that cannot align are skipped. Rows of the remaining templates are rebuilt and searched.
+   - Needle is one run of token bytes: besides static hits, a row matches only if one of its variables contains the needle (or equals it, for `Token`). Each stream of variables that can hold the needle is decoded once, and streams that cannot are skipped from their `kind`.
+   - Needle has a separator byte: read the needle along with the template. Separators must match exactly. A needle token must equal a static token or sit on a variable. The first and the last token may be a part of one. Rows of the templates where this fits are rebuilt and searched.
    - Case-insensitive: the same on ASCII-lowercased bytes. Regex: rebuild and match, except templates with no variables, which are decided once.
+   - The text index (`seg/textindex.blood`, one blob per segment, cached up to 512 MB per signal) holds the templates of the segment, the rows of each template per row group, and two Bloom filters per row group over the variables. It drops row groups before any column is read, and answers a count that static text decides without reading a row group. A filter only proves that nothing matches.
 10. **Trace bloom filter**: per row group, hashed straight from the id bytes (two u64 halves, double hashing). All blooms of a segment live in one blob, loaded on first use.
 11. **Split by hour only when a flush spans more than one hour.**
 12. **Fault injection**: use `std.sim.SimDisk` / `std.sys.SimFs` (power loss, torn writes, ENOSPC, EIO) for in-process crash tests. No custom `Fs` wrapper.
 13. **Quantiles**: exact up to 4096 values per group, then a DDSketch-style log histogram (1% relative error). Sums are f64.
 14. **Cut**: OTLP/gRPC, the metrics signal and profiles.
-15. **Later tuning, not in the first build**: sort inside a row group by (service, template, ts); aggregate straight from dictionary ids; page large blobs.
+15. **Counts by time bucket** use a plain table of (group, bucket) when the query has at most 65,536 buckets (`query/grid.blood`). Results of many groups are written as JSON in pieces at the same time.
+16. **Distinct counts** work on numbers when a column is stored as a prefix and numbers. The hash of a string that ends in a decimal number is made of the text before it and the number, so both ways agree.

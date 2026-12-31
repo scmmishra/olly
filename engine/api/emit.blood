@@ -17,14 +17,42 @@ pub fn rows_to_json(signal: olly.core.Signal, res: olly.core.RowsResult, mut out
     out.push_byte('}')
 }
 
-/// Writes the result of an aggregation query.
-pub fn groups_to_json(res: olly.core.GroupsResult, mut out: std.bytes.Bytes) {
+/// Groups that one task writes. Fewer are written by the caller alone.
+priv const JSON_GROUPS: u64 = 2048
+
+/// Writes the result of an aggregation query. A long one is written in pieces at the same time, and freed the
+/// same way: a result of many groups is as many small allocations.
+pub fn groups_to_json(move res: olly.core.GroupsResult, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } {
     out.push_str("{\"groups\":[")
-    for i in 0..res.groups.len() {
-        if i > 0 { out.push_byte(',') }
-        put_group(res.groups[i], mut out)
+    let n = res.groups.len()
+    if n <= JSON_GROUPS {
+        put_groups(res.groups, mut out)
+    } else {
+        let starts: Vec<u64> = Vec.from_fn((n + JSON_GROUPS - 1) / JSON_GROUPS) { i => i * JSON_GROUPS }
+        let pieces = std.tasks.par_map_dynamic(starts, 1) { from =>
+            let piece = std.bytes.Bytes.new()
+            put_groups(res.groups[from..std.num.min(from + JSON_GROUPS, n)], mut piece)
+            piece
+        }
+        let size: u64 = 0
+        for p in pieces { size += p.len() + 1 }
+        out.reserve(size)
+        for i in 0..pieces.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_bytes(pieces[i])
+        }
+        std.tasks.par_for_chunks_mut(mut res.groups, JSON_GROUPS) { _, some =>
+            for g in mut some { g = olly.core.Group { key: [], vals: [] } }
+        }
     }
     out.push_str("]}")
+}
+
+priv fn put_groups(groups: [olly.core.Group], mut out: std.bytes.Bytes) {
+    for i in 0..groups.len() {
+        if i > 0 { out.push_byte(',') }
+        put_group(groups[i], mut out)
+    }
 }
 
 pub fn error_json(code: str, msg: str, mut out: std.bytes.Bytes) {

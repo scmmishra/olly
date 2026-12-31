@@ -306,3 +306,38 @@ test "values at the ends of i64 do not trap" {
         assert got.groups.len() == 4 && olly.oracle.same_groups(q, 36, got, run_groups(q, pats, m.mem, m.segs, Ctl {})?)
     }
 }
+
+test "numbers added together give the same state as one by one" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let a = Quants {}
+    let b = Quants {}
+    a.set_groups(1)
+    b.set_groups(1)
+    let one = NO_NUM
+    let all = NO_NUM
+    for _ in 0..30 {
+        let wide = r.below(63)
+        let vals: Vec<i64> = Vec.from_fn(1 + r.below(700)) { i =>
+            match r.below(40) {
+                0 => 0
+                1 => -(r.next() >> (1 + wide)).to_i64()
+                2 => [std.i64.MIN, std.i64.MAX, 1, -1][i % 4]
+                _ => (r.next() >> (1 + wide)).to_i64()
+            }
+        }
+        for v in vals {
+            a.add(0, v.to_f64())
+            add_num(mut one, v.to_f64())
+        }
+        b.add_all(0, vals)
+        merge_num(mut all, num_of(vals))
+    }
+    assert one.n == all.n && one.lo == all.lo && one.hi == all.hi
+    // Added in another order, so the last digits may differ. The largest value bounds the error.
+    assert (one.sum - all.sum).abs() <= 1e-9 * one.n.to_f64() * std.num.max(one.hi, -one.lo)
+    provide { std.tasks.PoolTasks } {
+        a.sort_values()
+        b.sort_values()
+    }
+    for q in [0.0f64, 0.01, 0.25, 0.5, 0.9, 0.99, 1.0] { assert a.quantile(0, q) == b.quantile(0, q) }
+}

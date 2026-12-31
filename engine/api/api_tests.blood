@@ -393,11 +393,24 @@ test "groups and errors are written as documented" {
         olly.core.Group { key: [], vals: [] }
     ] }
     let out = std.bytes.Bytes.new()
-    groups_to_json(res, mut out)
+    provide { std.tasks.PoolTasks } { groups_to_json(move res, mut out) }
     assert out.to_str()? == "{\"groups\":[{\"key\":[\"api\",1767139140000000000,null],\"values\":[12,3.5,null,null]},{\"key\":[],\"values\":[]}]}"
     out.clear()
     error_json("bad_query", "no \"x\"\n", mut out)
     assert out.to_str()? == "{\"error\":{\"code\":\"bad_query\",\"message\":\"no \\\"x\\\"\\n\"}}"
+}
+
+test "many groups are written as one list" {
+    for n in [JSON_GROUPS, JSON_GROUPS + 1, JSON_GROUPS * 3, JSON_GROUPS * 3 + 5] {
+        let groups: Vec<olly.core.Group> = Vec.from_fn(n) { i => olly.core.Group { key: [.Some(olly.core.Value.Int(i.to_i64()))], vals: [.Some(1.5)] } }
+        let want = std.bytes.Bytes.new()
+        want.push_str("{\"groups\":[")
+        put_groups(groups, mut want)
+        want.push_str("]}")
+        let out = std.bytes.Bytes.new()
+        provide { std.tasks.PoolTasks } { groups_to_json(olly.core.GroupsResult { groups }, mut out) }
+        assert out.view_of().eq(want)
+    }
 }
 
 test "patterns match raw bytes anywhere in the value" {

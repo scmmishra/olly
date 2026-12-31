@@ -6,6 +6,7 @@ priv fn read_outcome(path: str, want: Vec<olly.core.Record>) -> Option<bool> nee
     defer Segment.close(move s)
     let got: Vec<olly.core.Record> = try { read_all(s)? } catch { _ => return .None }
     let ix = s.load_trace_index() catch { _ => return .None }
+    let _ = s.load_text_index() catch { _ => return .None }
     .Some(same_all(got, want) && index_finds_all(s, ix, want, 50))
 }
 
@@ -94,14 +95,21 @@ priv fn mutate(mut d: Vec<u8>, mut t: std.Tape) {
 
 /// Replaces the footer of a segment file and gives it valid checksums.
 priv fn with_footer(file: Vec<u8>, footer: Vec<u8>) -> Vec<u8> {
-    let off = std.bytes.load_u64_le(file, file.len() - TRAILER_LEN)
-    let out = file[0..off].to_vec()
-    out.push_bytes(footer)
+    with_footer_at(file[0..std.bytes.load_u64_le(file, file.len() - TRAILER_LEN)].to_vec(), footer)
+}
+
+/// Appends a footer and a trailer to the chunks of a file.
+priv fn with_footer_at(chunks: Vec<u8>, footer: Vec<u8>) -> Vec<u8> {
+    let out = chunks.clone()
+    let off = out.len()
+    let stored: Vec<u8> = []
+    pack(mut packer_new(), footer, [], mut stored)
+    out.push_bytes(stored)
     let t: Vec<u8> = []
     t.push_u64_le(off)
+    t.push_u32_le(stored.len().to_u32())
     t.push_u32_le(footer.len().to_u32())
-    t.push_u32_le(footer.len().to_u32())
-    t.push_u64_le(std.hash.xxh64(footer, 0))
+    t.push_u64_le(std.hash.xxh64(stored, 0))
     t.push_u32_le(VERSION)
     t.push_u32_le(MAGIC)
     t.push_u64_le(std.hash.xxh64(t, 0))
@@ -137,9 +145,17 @@ priv fn decode_any(enc: Enc, d: [u8], rows: u64, np: u64) -> u64 fails { SegErro
             sum += c.vals.len()
         }
         .Delta => {
-            let v: Vec<u64> = []
-            decode_deltas(d, rows, mut v) { x => x }?
+            let z = lazy_new()
+            lazy_bytes(mut z, d)
+            pick_deltas(mut z, rows, Vec.from_fn(rows) { i => i.to_u32() }) { _, x => sum = sum.wrapping_add(x) }?
+        }
+        .Time => {
+            let v: Vec<i64> = []
+            decode_times(d, rows, mut v)?
             sum += v.len()
+        }
+        .Minutes => {
+            let _ = try decode_minutes(d, rows, 1, mut Minutes {})
         }
         .Float => {
             let c = FloatCol {}
@@ -170,6 +186,9 @@ priv fn decode_any(enc: Enc, d: [u8], rows: u64, np: u64) -> u64 fails { SegErro
             let c = StrCol.new()
             decode_dict(d, rows, np, mut c)?
             for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
+            let z = lazy_new()
+            lazy_bytes(mut z, d)
+            let _ = try dict_counts(mut z, rows, mut StrList.new(), mut [])
         }
         .DerivedBytes => {
             let at: u64 = 0
@@ -193,10 +212,16 @@ priv fn decode_any(enc: Enc, d: [u8], rows: u64, np: u64) -> u64 fails { SegErro
             map_ids(from, map, np, mut c)?
             for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
         }
-        .Plain | .Prefixed | .Numbered | .Split => {
+        .Plain | .Prefixed | .Numbered | .Ipv4 | .Split => {
             let c = StrCol.new()
             decode_flat(enc, d, rows, np, mut c)?
             for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
+        }
+        .Order => {
+            let row_of: Vec<u32> = []
+            let _ = rows_by_rank(d, [1, 2, 3], mut row_of)
+            let _ = rows_by_rank(d, [rows.to_u32()], mut row_of)
+            sum += row_of.len()
         }
         .Templates => {
             let l = StrList.new()

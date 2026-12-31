@@ -1,0 +1,168 @@
+namespace olly.seg
+
+// Merging templates (merge.blood) and the text index (textindex.blood).
+
+/// Templates and the text index of a one-segment file with these bodies, in row groups of `rg_rows`.
+priv fn write_bodies(bodies: Vec<str>, rg_rows: u64) -> Segment needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let recs: Vec<olly.core.Record> = Vec.from_fn(bodies.len()) { i => olly.core.Record { ts: i.to_i64(), body: bodies[i].clone() } }
+    let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
+    let _ = write_segment_with("/m.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows })?
+    let s = Segment.open("/m.seg")?
+    errdefer Segment.close(move s)
+    let got = read_all(s)?
+    if !same_all(got, expected(bufs, std.i64.MIN, std.i64.MAX)) { fail bad("the bodies changed") }
+    s
+}
+
+priv fn templates_of(bodies: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let s = write_bodies(bodies, RG_ROWS)?
+    defer Segment.close(move s)
+    let l = StrList.new()
+    s.read_templates(0, mut Scratch.new(), mut l)?
+    Vec.from_fn(l.len()) { e => l.entry(e).to_vec() }
+}
+
+priv const FRUIT: [str; 8] = ["apple", "pear", "plum", "fig", "kiwi", "lime", "date", "Äpfel"]
+
+test "words that vary become variables and words that repeat split the template" {
+    provide { std.sys.MemFs } {
+        // Eight words in one place.
+        assert templates_of(Vec.from_fn(400) { i => "ate a ${FRUIT[std.hash.mix64(i) % 8]} today" })? == [b"ate a \xFF today".to_vec()]
+        // Two words with many rows each.
+        assert templates_of(Vec.from_fn(400) { i => "job ${if i % 2 == 0 { "done" } else { "lost" }} at ${i}" })? == [b"job done at \xFF".to_vec(), b"job lost at \xFF".to_vec()]
+        // Two words with few rows each.
+        assert templates_of(Vec.from_fn(10) { i => "job ${if i % 2 == 0 { "done" } else { "lost" }} at ${i}" })? == [b"job \xFF at \xFF".to_vec()]
+        // A word in one row and a token with a digit in another.
+        assert templates_of(Vec.from_fn(400) { i => "id ${if i % 2 == 0 { "none" } else { "x$i" }}." })? == [b"id \xFF.".to_vec()]
+        // A different number of tokens or another separator never joins.
+        assert templates_of(["a b", "c d", "a-b", "a b "])? == [b"a b ".to_vec(), b"a-b".to_vec(), b"\xFF \xFF".to_vec()]
+        // A number that is the same in every row is static text, but only in a template with some rows.
+        assert templates_of(Vec.from_fn(16) { i => "v2 of $i" })? == [b"v2 of \xFF".to_vec()]
+        assert templates_of(Vec.from_fn(15) { i => "v2 of $i" })? == [b"\xFF of \xFF".to_vec()]
+    }
+}
+
+test "bodies with nothing in common stay bounded" {
+    provide { std.sys.MemFs } {
+        // Random words from a large set, so that no place repeats, and random words from two, so that every place splits.
+        let words: Vec<str> = Vec.from_fn(4000) { i => std.text.join(Vec.from_fn(1 + i % 9) { k => letters(std.hash.mix64(i * 9 + k)) }, " ") }
+        assert templates_of(words)?.len() == 9
+        let coins: Vec<str> = Vec.from_fn(4000) { i => std.text.join(Vec.from_fn(40) { k => if (std.hash.mix64(i) >> k) & 1 == 0 { "yes" } else { "no" } }, " ") }
+        assert templates_of(coins)?.len() <= 4000 / SPLIT_ROWS
+    }
+}
+
+/// Sixteen letters that spell `x`.
+priv fn letters(x: u64) -> str { std.text.from_utf8_lossy(Vec.from_fn(16) { k => 'a' + ((x >> (k * 4)) & 15).to_u8() }) }
+
+/// Lowercased variables of row `i`.
+priv fn row_vars(b: BodyCol, i: u64) -> Vec<Vec<u8>> {
+    Vec.from_fn((b.first_var[i + 1] - b.first_var[i]).to_u64()) { k => [olly.core.ascii_lower(c) for c in b.vars.entry(b.first_var[i].to_u64() + k)] }
+}
+
+priv fn draw_body(mut t: std.Tape) -> str {
+    match t.pick(5) {
+        0 => "user${t.pick(3000)} ate ${FRUIT[t.pick(8)]}"
+        1 => "ID ${std.enc.hex_str(le8(std.hash.mix64(t.pick(900))))}"
+        2 => "Ünï_${t.utf8(3)} v${t.pick(3)} x"
+        3 => "took ${t.pick(100_000)}ms"
+        _ => t.utf8(12)
+    }
+}
+
+test "the text index never denies a variable that is there" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let bodies: Vec<str> = Vec.from_fn(1 + t.pick(400)) { _ => draw_body(mut t) }
+        let s = write_bodies(bodies, 1 + t.pick(200))?
+        defer Segment.close(move s)
+        let index = s.load_text_index()?
+        let sc = Scratch.new()
+        let b = BodyCol.new()
+        for rg in 0..s.group_count() {
+            if !s.body_is_template(rg) {
+                assert index.uses_of(rg) is .None
+                continue
+            }
+            s.read_body(rg, mut sc, mut b)?
+            let .Some(uses) = index.uses_of(rg) else { fail bad("not indexed") }
+            assert uses.len() == b.templates.len()
+            for e in 0..uses.len() {
+                let rows: u32 = 0
+                for id in b.ids { if id.to_u64() == e { rows += 1 } }
+                assert uses[e].rows == rows && index.templates.entry(uses[e].template.to_u64()).eq(b.templates.entry(e))
+            }
+            for i in 0..b.ids.len() {
+                for v in row_vars(b, i) {
+                    assert index.may_equal(rg, v)
+                    // The filter ignores case.
+                    let upper = [if c >= 'a' && c <= 'z' { c - 32 } else { c } for c in v]
+                    assert index.may_equal(rg, upper) && index.may_contain(rg, upper)
+                    let from = t.pick(v.len())
+                    assert index.may_contain(rg, v[from..from + 1 + t.pick(v.len() - from)])
+                }
+            }
+        }
+    }
+}
+
+test "the text index rules out what is not there" {
+    provide { std.sys.MemFs } {
+        // Row group 0: ids of 16 digits. 1: short numbers. 2: words. 3: no variables. 4: no bodies.
+        let bodies: Vec<str> = Vec.from_fn(500) { i =>
+            match i / 100 {
+                0 => "id ${std.enc.hex_str(le8(std.hash.mix64(i)))}"
+                1 => "n ${i * 7}"
+                2 => "ate ${FRUIT[i % 8]}"
+                3 => "nothing"
+                _ => ""
+            }
+        }
+        let s = write_bodies(bodies, 100)?
+        defer Segment.close(move s)
+        let x = s.load_text_index()?
+        let id = std.enc.hex_str(le8(std.hash.mix64(7)))
+        assert x.may_equal(0, id) && x.may_contain(0, id)
+        // A part of an id is not a whole token, but may be inside one.
+        assert !x.may_equal(0, id[1..]) && x.may_contain(0, id[1..])
+        // As long as the longest id it has to be one, and longer than that it is in none.
+        assert !x.may_contain(0, "0123456789abcdef") && !x.may_contain(0, "0123456789abcdef0")
+        assert x.may_contain(0, "0123456789abcde")
+        // Letters past f are in no id and in no number.
+        assert !x.may_contain(0, "xy") && !x.may_contain(1, "user") && !x.may_contain(1, "12345")
+        // Short numbers are not in the filter.
+        assert x.may_equal(1, "9999") && !x.may_equal(1, "99999") && !x.may_equal(3, "9")
+        assert x.may_contain(2, "ppl") && x.may_contain(2, "APPLE") && !x.may_contain(2, "tion")
+        // Fewer than three letters say nothing.
+        assert x.may_contain(2, "zz")
+        for part in ["a", "abc", "nothing"] { assert !x.may_contain(3, part) && !x.may_equal(3, part) }
+        assert x.uses_of(4) is .None && x.uses_of(9) is .None
+        assert x.uses_of(3) is .Some(u) && u.len() == 1 && u[0].rows == 100
+    }
+}
+
+test "lowercase words of eight bytes" (seed: u64, mut t: std.Tape) {
+    for _ in 0..50 {
+        let x: Vec<u8> = Vec.from_fn(8) { _ => t.pick(256).to_u8() }
+        let y: Vec<u8> = [olly.core.ascii_lower(c) for c in x]
+        assert lower_word(std.bytes.load_u64_le(x, 0)) == std.bytes.load_u64_le(y, 0)
+    }
+}
+
+test "a damaged text index never traps" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let s = write_bodies(Vec.from_fn(300) { i => "user${std.hash.mix64(i) % 90} ate ${FRUIT[i % 8]}" }, 100)?
+        defer Segment.close(move s)
+        let rows: Vec<u64> = [100, 100, 100]
+        let raw = encode_text_index(s.load_text_index()?, mut [])
+        assert decode_text_index(raw, rows)?.uses_of(2) is .Some(_)
+        for _ in 0..60 {
+            let d = raw.clone()
+            mutate(mut d, mut t)
+            let index = decode_text_index(d, rows) catch { SegError { .. } => continue }
+            for rg in 0..3 {
+                let _ = index.may_equal(rg, "user7")
+                let _ = index.may_contain(rg, "ser")
+            }
+        }
+    }
+}

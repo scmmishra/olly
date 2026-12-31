@@ -209,7 +209,8 @@ test "random: result JSON is valid for any generated data" (seed: u64) {
         let q = gen_query(sub_seed(seed, i), records, signal_of(seed))
         if q.aggs.len() == 0 { continue }
         out.clear()
-        olly.api.groups_to_json(run_groups(records, q, ALL_TIME)?, mut out)
+        let groups = run_groups(records, q, ALL_TIME)?
+        provide { std.tasks.PoolTasks } { olly.api.groups_to_json(groups, mut out) }
         let g = std.json.Pull.new(out)
         g.skip_value()?
         assert g.next_doc()?.is_none()

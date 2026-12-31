@@ -1,0 +1,115 @@
+namespace olly.seg
+
+/// Rows with a few services, names and numbers, and timestamps that often repeat.
+priv fn run_recs(n: u64, mut t: std.Tape) -> Vec<olly.core.Record> {
+    let services = 1 + t.pick(5)
+    let odd = t.pick(3) == 0
+    let ts: i64 = t.int_span(-1_000_000, 1_000_000)
+    let step = [1i64, 3, 1_000_000, 700_000_000][t.pick(4)]
+    Vec.from_fn(n) { i =>
+        ts += t.int_span(0, 3) * step
+        let k = t.pick(services)
+        let r = olly.core.Record { ts, num1: (t.pick(2) * 4).to_u8(), num2: k.to_u8(), service: if k == 3 { "" } else { "s$k" }, name: "n${t.pick(2)}" }
+        // By service, by service except for one row, and by nothing.
+        if k != 1 { r.attrs.push(str_attr("scope", "scope $k")) }
+        r.attrs.push(str_attr("almost", if odd && i == 0 { "other" } else { "a$k" }))
+        r.attrs.push(str_attr("free", "f${t.pick(3)}"))
+        r
+    }
+}
+
+test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let n = 1 + t.pick([30u64, 6000][t.pick(2)])
+        let bufs: Vec<olly.core.RowBuf> = [buf_of(run_recs(n, mut t), 3)]
+        let shuffle = t.pick(3) * t.pick(300)
+        let _ = write_segment_with("/r.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { shuffle })?
+        let want = expected(bufs, std.i64.MIN, std.i64.MAX)
+        let s = Segment.open("/r.seg")?
+        defer Segment.close(move s)
+        assert same_all(read_all(s)?, want)
+        let sc = Scratch.new()
+        let row_of = rank_rows(s, 0)?
+        let run_of: Vec<u64> = []
+        for r in 0..s.meta.groups[0].runs.len() { for _ in 0..s.meta.groups[0].runs[r] { run_of.push(r) } }
+        assert run_of.len() == n
+        // Columns by run.
+        let runs = StrCol.new()
+        let whole = StrCol.new()
+        for col in [C_SERVICE, C_NAME, C_ATTRS, C_ATTRS + 1, C_ATTRS + 2] {
+            s.read_str(0, col, mut sc, mut whole)?
+            if col >= C_ATTRS && s.chunk(0, col) is .Some(c) {
+                let some: Vec<bool> = Vec.filled(s.meta.groups[0].runs.len(), false)
+                for i in 0..n { if whole.get(i).is_some() { some[run_of[i]] = true } }
+                for r in 0..some.len() { assert c.in_run(r) == some[r] }
+            }
+            let list = StrList.new()
+            let counts: Vec<u32> = []
+            if s.read_dict_counts(0, col, mut sc, mut list, mut counts)? {
+                for e in 0..list.len() + 1 {
+                    let k: u32 = 0
+                    for i in 0..n { if (if whole.get(i) is .Some(x) { e < list.len() && x.eq(list.entry(e)) } else { e == list.len() }) { k += 1 } }
+                    assert counts[e] == k
+                }
+            }
+            if !s.read_run_str(0, col, mut sc, mut runs)? { continue }
+            for i in 0..n {
+                let a = whole.get(i)
+                let b = runs.get(run_of[i])
+                assert a.is_some() == b.is_some()
+                if a is .Some(x) && b is .Some(y) { assert x.eq(y) }
+            }
+        }
+        if shuffle == 0 { assert s.read_run_str(0, C_SERVICE, mut sc, mut runs)? && s.read_run_str(0, C_NAME, mut sc, mut runs)? }
+        let bytes: Vec<u8> = []
+        let all: Vec<u8> = []
+        for col in [C_NUM1, C_NUM2] {
+            s.read_u8(0, col, mut sc, mut all)?
+            if s.read_run_u8(0, col, mut sc, mut bytes)? { for i in 0..n { assert all[i] == bytes[run_of[i]] } }
+        }
+        s.read_rank_runs(0, mut sc, mut bytes)?
+        for i in 0..bytes.len() { assert bytes[i].to_u64() == run_of[row_of[i].to_u64()] }
+        assert bytes.len() == (if s.meta.groups[0].runs.len() == 1 { 0 } else { n })
+        // Bounds of times.
+        let at: Vec<i64> = [std.i64.MIN, std.i64.MAX]
+        for _ in 0..8 { at.push(want[t.pick(n)].ts + t.int_span(-1, 1)) }
+        at.sort()
+        let bounds: Vec<u64> = []
+        s.rank_bounds(0, at, mut sc, mut bounds)?
+        for k in 0..at.len() {
+            let below: u64 = 0
+            for r in want { if r.ts < at[k] { below += 1 } }
+            assert bounds[k] == below
+        }
+        // Walks from both ends, in steps.
+        for desc in [true, false] {
+            let from = t.pick(n + 1)
+            let to = from + t.pick(n - from + 1)
+            let good: Vec<u64> = Vec.from_fn(words_for(n)) { _ => t.uint_span(0, std.u64.MAX) }
+            let some: Vec<u64> = Vec.from_fn(4) { _ => t.uint_span(0, std.u64.MAX) }
+            let by_run = t.bool()
+            let w = s.walk_ranks(0, desc, from, to)?
+            let ranks: Vec<u32> = []
+            let rows: Vec<u32> = []
+            loop {
+                let before = ranks.len()
+                w.take(s, 0, if by_run { some.view_of() } else { some[..0] }, if by_run { good[..0] } else { good.view_of() }, 1 + t.pick(900), mut sc, mut ranks, mut rows)?
+                if ranks.len() == before { break }
+            }
+            let k: u64 = 0
+            for i in from..to {
+                let rank = if desc { to - 1 - (i - from) } else { i }
+                let r = row_of[rank].to_u64()
+                if !(if by_run { bit(some, run_of[r]) } else { bit(good, r) }) { continue }
+                assert ranks[k].to_u64() == rank && rows[k].to_u64() == r
+                k += 1
+            }
+            assert k == ranks.len()
+            if desc { ranks.reverse() }
+            let ts: Vec<i64> = []
+            let seq: Vec<u64> = []
+            s.read_times(0, ranks, mut sc, mut ts, mut seq)?
+            for i in 0..ranks.len() { assert ts[i] == want[ranks[i].to_u64()].ts && seq[i] == want[ranks[i].to_u64()].seq }
+        }
+    }
+}

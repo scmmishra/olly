@@ -1,0 +1,248 @@
+namespace olly.seg
+
+// The `ts` column. Seconds and the rest are apart, so a reader that only asks about whole seconds expands a few
+// hundred bytes, and the head of a chunk tells where in it a time lies.
+//
+// Time chunk, in rank order, so `ts` ascends: head length: u32, head, ints(rows) of nanoseconds.
+//   head: scale: u8, first second: i64, k: u32, ints(k) of the gaps between the seconds that occur (the first
+//         gap is 0), ints(k) of the rows in each.
+//   scale is a power of ten (0, 3, 6 or 9) that divides the nanoseconds after the second of every row. They are
+//   stored divided by it. The first row of a second and every row FRAME_ROWS * i hold all of them, the others
+//   the step from the row before.
+//
+// Minutes chunk: first minute: i64, m: u32, ints(m * runs) of the rows of every run in every minute, minute by
+// minute. It answers counts over time from the footer. A row group that spans many minutes has none.
+
+priv const SECOND: i64 = 1_000_000_000
+priv const MINUTE: i64 = 60_000_000_000
+/// Most counts of a Minutes chunk.
+priv const MAX_MINUTES: u64 = 2048
+
+priv struct TimeHead {
+    factor: u64
+    seconds: Vec<i64>
+    /// First rank of every second, plus one end entry.
+    first: Vec<u64>
+}
+
+priv fn time_head_new() -> TimeHead { TimeHead { factor: 1, seconds: [], first: [] } }
+
+/// `x / w` rounded down. `w` is positive.
+@inline
+priv fn floor_div(x: i64, w: i64) -> i64 { if x % w < 0 { x / w - 1 } else { x / w } }
+
+/// The factor with this exponent.
+priv fn time_factor(e: u8) -> u64 {
+    match e {
+        0 => 1
+        3 => 1000
+        6 => 1_000_000
+        _ => 1_000_000_000
+    }
+}
+
+/// Writes the head for ascending times and leaves the stored nanoseconds in `rest`.
+@overflow(wrap)
+priv fn put_times(mut out: Vec<u8>, ts: [i64], mut rest: Vec<u64>, mut cuts: Vec<Cut>) {
+    let scale: u8 = 9
+    let gaps: Vec<u64> = []
+    let counts: Vec<u64> = []
+    let second = floor_div(ts[0], SECOND)
+    let first = second
+    rest.clear()
+    for t in ts {
+        let s = floor_div(t, SECOND)
+        if counts.len() == 0 || s != second {
+            gaps.push((s - second).to_u64())
+            counts.push(0)
+            second = s
+        }
+        counts[counts.len() - 1] += 1
+        let ns = (t - s * SECOND).to_u64()
+        while ns % time_factor(scale) != 0 { scale -= 3 }
+        rest.push(ns)
+    }
+    let factor = time_factor(scale)
+    let end = ts.len()
+    let left: u64 = 0
+    for k in 0..counts.len() {
+        // From the last row of the second to its first, because a step needs the full value before it.
+        end = ts.len() - left
+        left += counts[counts.len() - 1 - k]
+        let from = ts.len() - left
+        for i in 0..end - from {
+            let r = end - 1 - i
+            rest[r] = if r == from || r % FRAME_ROWS == 0 { rest[r] / factor } else { (rest[r] - rest[r - 1]) / factor }
+        }
+    }
+    let head: Vec<u8> = [scale]
+    head.push_u64_le(first.to_u64())
+    head.push_u32_le(gaps.len().to_u32())
+    put_ints(mut head, gaps, mut [])
+    put_ints(mut head, counts, mut [])
+    out.push_u32_le(head.len().to_u32())
+    out.push_bytes(head)
+    cuts.push(Cut { at: out.len(), unit: 0 })
+}
+
+@overflow(wrap)
+priv fn read_time_head(d: [u8], rows: u64, mut h: TimeHead) fails { SegError } {
+    let at: u64 = 0
+    let scale = take_u8(d, mut at)?
+    if scale % 3 != 0 || scale > 9 { fail bad("bad time scale") }
+    h.factor = time_factor(scale)
+    let second = take_u64(d, mut at)?.to_i64()
+    let k = take_u32(d, mut at)?
+    if k == 0 || k > rows { fail bad("impossible number of seconds") }
+    get_ints(d, mut at, k, 0, mut h.seconds)?
+    get_ints(d, mut at, k, 0, mut h.first)?
+    done(d, at)?
+    let total: u64 = 0
+    for i in 0..k {
+        second += h.seconds[i]
+        h.seconds[i] = second
+        let n = h.first[i]
+        if n > rows - total { fail bad("seconds do not match the rows") }
+        h.first[i] = total
+        total += n
+    }
+    if total != rows { fail bad("seconds do not match the rows") }
+    h.first.push(total)
+}
+
+/// Decodes a Time chunk.
+@overflow(wrap)
+priv fn decode_times(d: [u8], rows: u64, mut out: Vec<i64>) fails { SegError } {
+    let at: u64 = 0
+    let n = take_u32(d, mut at)?
+    let h = time_head_new()
+    read_time_head(take(d, mut at, n)?, rows, mut h)?
+    get_ints(d, mut at, rows, 0, mut out)?
+    done(d, at)?
+    let f = h.factor.to_i64()
+    for k in 0..h.seconds.len() {
+        let base = h.seconds[k] * SECOND
+        let ns: i64 = 0
+        for r in h.first[k]..h.first[k + 1] {
+            ns = if r == h.first[k] || r % FRAME_ROWS == 0 { out[r] * f } else { ns + out[r] * f }
+            out[r] = base + ns
+        }
+    }
+}
+
+/// Opens a Time chunk at raw offset 0: fills `h` and returns the nanoseconds.
+priv fn lazy_times(mut z: Lazy, rows: u64, mut h: TimeHead) -> IntsPick fails { SegError } {
+    let at: u64 = 0
+    let n = lazy_u32(mut z, mut at)?
+    read_time_head(lazy_get(mut z, at, n)?, rows, mut h)?
+    at += n
+    pick_ints(mut z, mut at, rows)?
+}
+
+/// Hands the time of every rank in `picks`, which ascend, to `put` with its place in `picks`.
+@overflow(wrap)
+priv fn pick_times(mut z: Lazy, rows: u64, picks: [u32], put: (u64, i64) -> ()) fails { SegError } {
+    let h = time_head_new()
+    let p = lazy_times(mut z, rows, mut h)?
+    let vals: Vec<u64> = []
+    // Values of the ranks from `at` on, the next one to add, and the sum so far.
+    let at: u64 = 0
+    let next: u64 = 0
+    let ns: u64 = 0
+    let sec: u64 = 0
+    for k in 0..picks.len() {
+        let r = picks[k].to_u64()
+        while h.first[sec + 1] <= r { sec += 1 }
+        let start = std.num.max(h.first[sec], r / FRAME_ROWS * FRAME_ROWS)
+        if start >= at + vals.len() || vals.len() == 0 {
+            at = start
+            int_run(mut z, mut p, at, std.num.min(r / FRAME_ROWS * FRAME_ROWS + FRAME_ROWS, rows) - at, mut vals)?
+        }
+        if next < start { next = start }
+        while next <= r {
+            ns = if next == start { vals[next - at] } else { ns + vals[next - at] }
+            next += 1
+        }
+        put(k, h.seconds[sec] * SECOND + (ns * h.factor).to_i64())
+    }
+}
+
+/// For every time in `at`, which ascend: the first rank that is not below it, or `rows`.
+@overflow(wrap)
+priv fn time_bounds(mut z: Lazy, rows: u64, at: [i64], mut out: Vec<u64>) fails { SegError } {
+    let h = time_head_new()
+    let p = lazy_times(mut z, rows, mut h)?
+    let vals: Vec<u64> = []
+    out.clear()
+    let sec: u64 = 0
+    for t in at {
+        let s = floor_div(t, SECOND)
+        while sec < h.seconds.len() && h.seconds[sec] < s { sec += 1 }
+        if sec == h.seconds.len() {
+            out.push(rows)
+            continue
+        }
+        let r = h.first[sec]
+        let below = (t - s * SECOND).to_u64()
+        if h.seconds[sec] == s && below > 0 {
+            // Only the rows of this second need a look.
+            int_run(mut z, mut p, r, h.first[sec + 1] - r, mut vals)?
+            let ns: u64 = 0
+            let i: u64 = 0
+            while i < vals.len() {
+                ns = if i == 0 || (r + i) % FRAME_ROWS == 0 { vals[i] } else { ns + vals[i] }
+                if ns * h.factor >= below { break }
+                i += 1
+            }
+            r += i
+        }
+        out.push(r)
+    }
+}
+
+// ---- counts per minute ----
+
+/// Writes the Minutes chunk of ascending times. `run_of` has the run of every rank. False when it would be large.
+priv fn put_minutes(mut out: Vec<u8>, ts: [i64], run_of: [u32], runs: u64) -> bool {
+    let first = floor_div(ts[0], MINUTE)
+    let last = floor_div(ts[ts.len() - 1], MINUTE)
+    if (last - first).to_u64() >= MAX_MINUTES / runs { return false }
+    let n = (last - first).to_u64() + 1
+    let counts: Vec<u64> = Vec.filled(n * runs, 0u64)
+    for i in 0..ts.len() { counts[(floor_div(ts[i], MINUTE) - first).to_u64() * runs + run_of[i].to_u64()] += 1 }
+    out.push_u64_le(first.to_u64())
+    out.push_u32_le(n.to_u32())
+    put_ints(mut out, counts, mut [])
+    true
+}
+
+/// Rows of every run in every minute.
+pub struct Minutes {
+    /// Start of the first minute.
+    pub first: i64 = 0
+    pub count: u64 = 0
+    /// Run `r` in minute `m` at `m * runs + r`.
+    pub rows: Vec<u32> = []
+}
+
+/// Fills `out` from the footer. False when the row group has no counts per minute.
+pub fn Segment.read_minutes(s: Segment, rg: u64, mut sc: Scratch, mut out: Minutes) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    let .Some(c) = s.chunk(rg, C_MINUTES) else { return false }
+    if c.enc != Enc.Minutes { fail damaged(s, rg, C_MINUTES, "wrong encoding") }
+    decode_minutes(load(s, c, mut sc)?, rows, s.meta.groups[rg].runs.len(), mut out)?
+    true
+}
+
+@overflow(wrap)
+priv fn decode_minutes(d: [u8], rows: u64, runs: u64, mut out: Minutes) fails { SegError } {
+    let at: u64 = 0
+    out.first = take_u64(d, mut at)?.to_i64() * MINUTE
+    out.count = take_u32(d, mut at)?
+    if out.count == 0 || out.count * runs > MAX_MINUTES { fail bad("impossible number of minutes") }
+    get_u32s(d, mut at, out.count * runs, rows, mut out.rows)?
+    done(d, at)?
+    let sum: u64 = 0
+    for n in out.rows { sum += n.to_u64() }
+    if sum != rows { fail bad("minutes do not match the rows") }
+}

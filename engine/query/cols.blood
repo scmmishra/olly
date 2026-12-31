@@ -44,19 +44,29 @@ priv struct Scan {
     n_ids: u64 = 0
     trace: olly.seg.TraceCol
     have_trace: bool = false
-    seq: Vec<u64> = []
-    have_seq: bool = false
     /// Used for template-encoded bodies only.
     body: olly.seg.BodyCol
     have_templates: bool = false
     have_ids: bool = false
     have_vars: bool = false
+    /// Values per run of the last column that was read that way.
+    run_str: olly.seg.StrCol
+    /// Run of every rank. Empty when the row group has one run.
+    order: Vec<u8> = []
+    minutes: olly.seg.Minutes
+    numbers: olly.seg.NumberCol
+    /// Values of a dictionary column and their numbers of rows.
+    dict: olly.seg.StrList
+    dict_counts: Vec<u32> = []
+    /// The class of every template of the row group for the only search of a body in the query, and `NO_ROW` for
+    /// a missing body. The text index gives it. Empty when it is not known.
+    cls: Vec<u8> = []
 }
 
 priv fn new_scan() -> Scan {
     let body = olly.seg.BodyCol.new()
     body.is_template = true
-    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body }
+    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body, run_str: olly.seg.StrCol.new(), minutes: olly.seg.Minutes {}, numbers: olly.seg.NumberCol {}, dict: olly.seg.StrList.new() }
 }
 
 /// Forgets the columns of the last row group and keeps the buffers.
@@ -67,7 +77,6 @@ priv fn next_group(mut s: Scan) {
     s.n_strs = 0
     s.n_ids = 0
     s.have_trace = false
-    s.have_seq = false
     s.have_templates = false
     s.have_ids = false
     s.have_vars = false
@@ -75,7 +84,7 @@ priv fn next_group(mut s: Scan) {
 
 /// Rough size of the decoded columns, spare buffers included.
 priv fn scan_bytes(s: Scan) -> u64 {
-    let n = s.bytes.len() + s.seq.len() * 8 + s.trace.dict.len() + s.trace.ids.len() * 4
+    let n = s.bytes.len() + s.order.len() + s.trace.dict.len() + s.trace.ids.len() * 4
     n += list_bytes(s.body.templates) + list_bytes(s.body.vars) + (s.body.ids.len() + s.body.first_var.len()) * 4
     for c in s.ints { n += (c.data.vals.len() + c.data.present.len()) * 8 }
     for c in s.floats { n += (c.data.vals.len() + c.data.present.len()) * 8 }
@@ -198,13 +207,20 @@ priv fn need_trace(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.
     s.have_trace = true
 }
 
-priv fn need_seq(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
-    if s.have_seq { return }
-    seg.read_seq(rg, mut s.sc, mut s.seq) catch {
+/// Fills `s.dict` and `s.dict_counts`. False when the column is not stored as a dictionary.
+priv fn read_dict_counts(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    seg.read_dict_counts(rg, col, mut s.sc, mut s.dict, mut s.dict_counts) catch {
         std.sys.IoError { path, kind } => fail io_error(path, kind)
         olly.seg.SegError { msg } => fail damaged(msg)
     }
-    s.have_seq = true
+}
+
+/// Fills `s.numbers`. False when the column is not stored as a prefix and numbers.
+priv fn read_numbers(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    seg.read_numbers(rg, col, mut s.sc, mut s.numbers) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
 }
 
 // ---- template-encoded bodies, read part by part ----
@@ -220,15 +236,20 @@ priv fn need_templates(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.
 
 /// After this every id is at most the template count.
 priv fn need_template_ids(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
-    if s.have_ids { return }
     need_templates(mut s, seg, rg)?
+    need_ids_below(mut s, seg, rg, s.body.templates.len() + 1)?
+}
+
+/// Reads the template ids and fails when one is not below `end`.
+priv fn need_ids_below(mut s: Scan, seg: olly.seg.Segment, rg: u64, end: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if s.have_ids { return }
     seg.read_template_ids(rg, mut s.sc, mut s.body.ids) catch {
         std.sys.IoError { path, kind } => fail io_error(path, kind)
         olly.seg.SegError { msg } => fail damaged(msg)
     }
     let hi: u32 = 0
     for x in s.body.ids { hi = if x > hi { x } else { hi } }
-    if hi.to_u64() > s.body.templates.len() { fail damaged("${seg.path}: row group $rg: template id out of range") }
+    if hi.to_u64() >= end { fail damaged("${seg.path}: row group $rg: template id out of range") }
     s.have_ids = true
 }
 
@@ -245,17 +266,6 @@ priv fn need_vars(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.F
 priv fn read_vars(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
     seg.read_body_vars_of(rg, s.body.templates, s.body.ids, mut s.sc, mut s.body.vars)?
     olly.seg.first_vars(s.body.templates, s.body.ids, s.body.vars.len(), mut s.body.first_var)?
-}
-
-/// False when no variable of the row group holds the needle. Much cheaper than `need_vars`: it needs
-/// neither the templates nor the rows.
-priv fn vars_may_hold(mut s: Scan, seg: olly.seg.Segment, rg: u64, n: Needle) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
-    if n.text.len() == 0 { return true }
-    seg.read_var_text(rg, n.text, mut s.sc, mut s.bytes) catch {
-        std.sys.IoError { path, kind } => fail io_error(path, kind)
-        olly.seg.SegError { msg } => fail damaged(msg)
-    }
-    in_any_var(s.bytes, n)
 }
 
 // ---- which columns hold a field ----

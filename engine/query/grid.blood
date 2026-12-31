@@ -1,0 +1,187 @@
+namespace olly.query
+
+// Counts by one time bucket and other fields, the query behind every chart over time. A plain table with a
+// column per bucket takes the place of a hash table: adding to it, merging two of them and reading it in key
+// order are plain loops.
+//
+// A worker still uses its hash table for rows it can only look at one by one, and moves those groups to its
+// grid when it is done.
+
+/// What every worker of the query knows about the grid.
+@derive(Copy)
+priv struct GridPlan {
+    width: i64
+    /// Start of the first bucket, and how many there are.
+    first: i64
+    buckets: u64
+    /// The bucket is the first entry of the group key. Else it is the last.
+    leads: bool
+}
+
+/// Most buckets of a grid, and most cells of one worker.
+priv const MAX_GRID_BUCKETS: u64 = 65_536
+priv const MAX_GRID_CELLS: u64 = 4_194_304
+
+/// Counts per key and bucket: cell `key * buckets + b`. The keys hold the entries other than the bucket.
+priv struct Grid {
+    keys: KeyTable
+    cells: Vec<u64> = []
+}
+
+/// The grid of a query, when it only counts rows and its buckets are few. `units` say which times occur.
+priv fn grid_plan(q: olly.core.Query, plan: AggPlan, units: [Unit], t: Span) -> Option<GridPlan> {
+    if units.len() == 0 || q.group_by.len() == 0 || plan.wants.any({ x => x.kind != S_ROWS }) { return .None }
+    let last = q.group_by.len() - 1
+    let found: Option<(u64, i64)> = .None
+    for k in 0..q.group_by.len() {
+        if q.group_by[k] is .Bucket(w) {
+            if found.is_some() { return .None }
+            found = .Some((k, w))
+        }
+    }
+    let .Some((at, width)) = found else { return .None }
+    if at != 0 && at != last { return .None }
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for u in units {
+        lo = std.num.min(lo, std.num.max(u.min_ts, t.lo))
+        hi = std.num.max(hi, std.num.min(u.max_ts, t.hi))
+    }
+    let first = bucket_of(lo, width)
+    // Times near the ends of i64 stay with the hash table.
+    if first > lo || lo > hi || (hi.to_f64() - first.to_f64()) / width.to_f64() >= (MAX_GRID_BUCKETS - 1).to_f64() { return .None }
+    .Some(GridPlan { width, first, buckets: hi.wrapping_sub(first).to_u64() / width.to_u64() + 1, leads: at == 0 })
+}
+
+/// Column of the bucket that starts at `start`, which must be one of the grid. The distance of two times may
+/// not fit in an i64, but it fits in a u64.
+@inline
+@overflow(wrap)
+priv fn column_of(p: GridPlan, start: i64) -> u64 { (start - p.first).to_u64() / p.width.to_u64() }
+
+/// Start of the bucket in column `b`.
+@inline
+@overflow(wrap)
+priv fn start_of(p: GridPlan, b: u64) -> i64 { p.first + b.to_i64() * p.width }
+
+/// Row of `key` in the grid, or `.None` when the grid may not grow any more.
+priv fn grid_key(p: GridPlan, mut g: Grid, key: [u8]) -> Option<u64> {
+    let k = g.keys.add(key)
+    let need = (k + 1) * p.buckets
+    if need > g.cells.len() {
+        if need > MAX_GRID_CELLS { return .None }
+        g.cells.reserve(need - g.cells.len())
+        while g.cells.len() < need { g.cells.push(0) }
+    }
+    .Some(k)
+}
+
+/// The key of a grid row and a bucket start as one group key.
+priv fn whole_key(p: GridPlan, rest: [u8], start: i64, mut out: Vec<u8>) {
+    out.clear()
+    if p.leads { put_int(mut out, start) }
+    out.push_bytes(rest)
+    if !p.leads { put_int(mut out, start) }
+}
+
+/// Bytes of an encoded integer entry.
+priv const INT_ENTRY: u64 = 9
+
+/// Moves the groups of the hash table of `t` to its grid. When the grid is full, the rest stays.
+priv fn table_to_grid(p: GridPlan, plan: AggPlan, mut t: Partial) {
+    if t.keys.len() == 0 { return }
+    let left = new_partial(plan)
+    std.mem.swap(mut left.keys, mut t.keys)
+    std.mem.swap(mut left.states, mut t.states)
+    for i in 0..left.keys.len() {
+        let key = left.keys.key(i)
+        let n = left.states[0].counts[i]
+        let at = if p.leads { 0 } else { key.len() - INT_ENTRY }
+        let start = std.bytes.load_i64_le(key, at + 1)
+        let rest = if p.leads { key[INT_ENTRY..] } else { key[..at] }
+        if grid_key(p, mut t.grid, rest) is .Some(k) {
+            t.grid.cells[k * p.buckets + column_of(p, start)] += n
+        } else {
+            let g = t.keys.add(key)
+            fit_states(plan, mut t)
+            t.states[0].counts[g] += n
+        }
+    }
+}
+
+/// Adds the cells of `from` to `into`. False when they do not all fit, and then the keys that did not fit are
+/// left in `from`.
+@overflow(wrap)
+priv fn merge_grid(p: GridPlan, mut into: Grid, mut from: Grid) -> bool {
+    let left: Grid = Grid { keys: key_table(from.keys.seed) }
+    let ok = true
+    for k in 0..from.cells.len() / p.buckets {
+        let src = k * p.buckets
+        if grid_key(p, mut into, from.keys.key(k)) is .Some(to) {
+            let dst = to * p.buckets
+            for b in 0..p.buckets { into.cells[dst + b] += from.cells[src + b] }
+        } else {
+            ok = false
+            let _ = left.keys.add(from.keys.key(k))
+            for b in 0..p.buckets { left.cells.push(from.cells[src + b]) }
+        }
+    }
+    from = left
+    ok
+}
+
+/// Moves the cells of a grid to the hash table of `t`.
+priv fn grid_to_table(p: GridPlan, plan: AggPlan, g: Grid, mut t: Partial) {
+    let key: Vec<u8> = []
+    for c in 0..g.cells.len() {
+        if g.cells[c] == 0 { continue }
+        whole_key(p, g.keys.key(c / p.buckets), start_of(p, c % p.buckets), mut key)
+        let to = t.keys.add(key)
+        fit_states(plan, mut t)
+        for s in mut t.states { s.counts[to] += g.cells[c] }
+    }
+}
+
+priv fn grid_groups(g: Grid) -> u64 {
+    let n: u64 = 0
+    for x in g.cells { if x != 0 { n += 1 } }
+    n
+}
+
+/// The groups of a grid in key order.
+priv fn grid_result(q: olly.core.Query, p: GridPlan, g: Grid) -> olly.core.GroupsResult needs { std.tasks.Tasks } {
+    let ids: Vec<u32> = Vec.from_fn(g.cells.len() / p.buckets) { i => i.to_u32() }
+    sort_ids(g.keys, mut ids)
+    // One task per key, or per range of buckets when they lead.
+    let tasks = if p.leads { p.buckets / GRID_RANGE + 1 } else { ids.len() }
+    let parts = std.tasks.par_map_dynamic(Vec.from_fn(tasks) { i => i }, 1) { i =>
+        let out: Vec<olly.core.Group> = []
+        if p.leads {
+            for b in i * GRID_RANGE..std.num.min((i + 1) * GRID_RANGE, p.buckets) {
+                for k in ids { push_cell(q, p, g, k.to_u64(), b, mut out) }
+            }
+        } else {
+            for b in 0..p.buckets { push_cell(q, p, g, ids[i].to_u64(), b, mut out) }
+        }
+        out
+    }
+    let groups: Vec<olly.core.Group> = []
+    for part in move parts { groups.append_move(move part) }
+    olly.core.GroupsResult { groups }
+}
+
+/// Buckets of one task when the bucket leads the key.
+priv const GRID_RANGE: u64 = 256
+
+priv fn push_cell(q: olly.core.Query, p: GridPlan, g: Grid, k: u64, b: u64, mut out: Vec<olly.core.Group>) {
+    let n = g.cells[k * p.buckets + b]
+    if n == 0 { return }
+    let start = olly.core.Value.Int(start_of(p, b))
+    let key = Vec.with_capacity<Option<olly.core.Value>>(q.group_by.len())
+    if p.leads { key.push(.Some(start.clone())) }
+    let d = g.keys.key(k)
+    let at: u64 = 0
+    while at < d.len() { key.push(take_entry(d, mut at)) }
+    if !p.leads { key.push(.Some(start)) }
+    out.push(olly.core.Group { key, vals: Vec.filled(q.aggs.len(), Option<f64>.Some(n.to_f64())) })
+}

@@ -20,6 +20,30 @@ priv fn set_all(mut w: Vec<u64>, rows: u64) {
     if rows % 64 != 0 { w[rows / 64] = (1u64 << (rows % 64)) - 1 }
 }
 
+/// Sets the bits `from..to`.
+@overflow(wrap)
+priv fn set_range(mut w: Vec<u64>, from: u64, to: u64) {
+    let i = from
+    while i < to {
+        let k = i / 64
+        let n = std.num.min(to - i, 64 - i % 64)
+        w[k] |= (if n == 64 { std.u64.MAX } else { (1u64 << n) - 1 }) << (i % 64)
+        i += n
+    }
+}
+
+/// True when one of the bits `from..to` is set.
+@overflow(wrap)
+priv fn any_in_range(w: [u64], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let n = std.num.min(to - i, 64 - i % 64)
+        if (w[i / 64] >> (i % 64)) & (if n == 64 { std.u64.MAX } else { (1u64 << n) - 1 }) != 0 { return true }
+        i += n
+    }
+    false
+}
+
 @inline
 priv fn set_one(mut w: Vec<u64>, i: u64) { w[i / 64] |= 1u64 << (i % 64) }
 
@@ -77,4 +101,11 @@ priv fn list_bits(w: [u64], mut out: Vec<u32>) {
             x &= x - 1
         }
     }
+}
+
+/// Sets `out` to the rows whose class is `want`. Row `i` has class `cls[ids[i]]`, and every id is in range.
+@inline(never)
+@overflow(wrap)
+priv fn class_bits(ids: [u32], cls: [u8], want: u8, mut out: Vec<u64>) {
+    bits_where(ids.len(), mut out) { i => cls[ids[i].to_u64()] == want }
 }

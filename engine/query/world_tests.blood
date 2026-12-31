@@ -25,7 +25,9 @@ priv fn batch_of(recs: [olly.core.Record]) -> olly.core.RowBuf {
 
 priv fn write_seg(dir: std.r#test.TempDir, name: str, signal: olly.core.Signal, bufs: [olly.core.RowBuf], rg_rows: u64) -> std.sync.Shared<olly.seg.SegFile> needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
     let path = dir.join(name)?
-    let _ = olly.seg.write_segment_with(path, signal, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions { rg_rows })?
+    // Readers may not count on any order of the rows, so some files have them shuffled.
+    let shuffle = if name.len() % 2 == 0 && bufs.len() > 0 { bufs[0].len() % 200 } else { 0 }
+    let _ = olly.seg.write_segment_with(path, signal, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions { rg_rows, shuffle })?
     std.sync.Shared.new(olly.seg.SegFile.new(olly.seg.Segment.open(path)?))
 }
 

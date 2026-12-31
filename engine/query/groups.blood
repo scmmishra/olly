@@ -30,18 +30,31 @@ pub fn run_groups_stats(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.s
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let scanned: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let pool: std.sync.Mutex<Option<Partial>> = std.sync.Mutex.new(Option<Partial>.None)
-    let job = GroupJob { q, f, pats, mem, segs, units, t, g, plan }
+    let grid = grid_plan(q, plan, units, t)
+    let job = GroupJob { q, f, pats, mem, segs, units, t, g, plan, grid }
     let ended = std.tasks.par_map_dynamic(worker_ids(units.len()), 1) { _ => try group_worker(job, pool, next, scanned) }
     let merged = std.sync.Mutex.into_inner(move pool)
     for r in move ended { r? }
     check_limits(g)?
     let all = merged ?? new_partial(plan)
+    let stats = ScanStats { opened, planned: units.len(), scanned: scanned.load(.Relaxed) }
+    if grid is .Some(p) && all.keys.len() == 0 {
+        let n = grid_groups(all.grid)
+        if n > MAX_GROUPS { fail olly.core.QueryError.MemoryExceeded }
+        track(g, 0, all.grid.keys.data.len() * p.buckets + n * GROUP_BYTES)
+        check_memory(g)?
+        return (grid_result(q, p, all.grid), stats)
+    }
+    if grid is .Some(p) {
+        let cells = std.mem.replace(mut all.grid, Grid { keys: key_table(plan.seed) })
+        grid_to_table(p, plan, cells, mut all)
+        if all.keys.len() > MAX_GROUPS { fail olly.core.QueryError.MemoryExceeded }
+    }
     // Without `group_by` there is one group, even when no row matches.
     if q.group_by.len() == 0 { let _ = all.keys.add([]) }
     fit_states(plan, mut all)
     track(g, 0, result_bytes(q, all))
     check_memory(g)?
-    let stats = ScanStats { opened, planned: units.len(), scanned: scanned.load(.Relaxed) }
     (finish(q, plan, move all), stats)
 }
 
@@ -70,7 +83,11 @@ priv struct GroupJob {
     t: Span
     g: view Guard
     plan: view AggPlan
+    grid: Option<GridPlan>
 }
+
+/// Rough size of one group of a grid in the result.
+priv const GROUP_BYTES: u64 = 128
 
 /// Buffers of one worker, next to the columns in `s`.
 priv struct GroupScan {
@@ -89,7 +106,13 @@ priv struct GroupScan {
     numbers: Numbering
     texts: KeyTable
     key: Vec<u8> = []
+    /// See `run_keys`.
+    run_keys: Vec<Vec<u8>> = []
+    /// Row of every run in the grid. Empty until it is needed for this row group.
+    grid_rows: Vec<u64> = []
     hashes: Vec<u64> = []
+    /// Set while whole runs are added. Then `rows` and `slots` are empty.
+    stretches: Vec<Stretch> = []
 }
 
 priv fn group_worker(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: std.sync.Atomic<u64>, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
@@ -117,6 +140,10 @@ priv fn scan_groups(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: st
         held = now
         report(j.g, mut t)?
         if groups_held(j.g) > MAX_GROUPS { combine(j, pool, std.mem.replace(mut t, new_partial(j.plan)))? }
+    }
+    if j.grid is .Some(p) {
+        table_to_grid(p, j.plan, mut t)
+        report(j.g, mut t)?
     }
     t
 }
@@ -175,6 +202,7 @@ priv fn combine(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, move t: Part
 priv fn merge_two(j: GroupJob, move into: Partial, move from: Partial) -> Partial fails { olly.core.QueryError } {
     if from.keys.len() > into.keys.len() { std.mem.swap(mut into, mut from) }
     merge_partial(j.plan, mut into, from)
+    if j.grid is .Some(p) && !merge_grid(p, mut into.grid, mut from.grid) { grid_to_table(p, j.plan, from.grid, mut into) }
     report(j.g, mut into)?
     forget(j.g, from)
     into
@@ -268,10 +296,15 @@ priv fn add_entry(kind: u8, e: [u8], g: u64, seed: u64, mut s: State) {
 
 priv fn add_group(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, mut t: Partial) needs { std.sys.Fs } fails { olly.core.QueryError } {
     next_group(mut w.s)
-    select_rows(j.f, j.q, j.pats, seg, u, j.t, mut w.s, mut w.sel)?
-    let n = count_bits(w.sel)
+    let only_rows = j.q.group_by.len() == 0 && !j.plan.wants.any({ x => x.kind != S_ROWS })
+    if u.known == UNKNOWN && add_runs(j, u, seg, mut w, mut t)? { return }
+    let n = u.known.to_u64()
+    if u.known == UNKNOWN || !only_rows || !covers(j.t, u.min_ts, u.max_ts) {
+        select_rows(j.f, j.q, j.pats, seg, u, j.t, mut w.s, mut w.sel)?
+        n = count_bits(w.sel)
+    }
     if n == 0 { return }
-    if j.q.group_by.len() == 0 && !j.plan.wants.any({ x => x.kind != S_ROWS }) {
+    if only_rows {
         let g = t.keys.add([])
         fit_states(j.plan, mut t)
         for s in 0..j.plan.wants.len() { t.states[s].counts[g] += n }
@@ -285,33 +318,24 @@ priv fn add_group(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan,
     for s in 0..j.plan.wants.len() { add_column(j, j.plan.wants[s], u, seg, mut w, mut t.states[s])? }
 }
 
-/// Counts all rows of a row group by one field when a dictionary holds its values: one pass over the ids.
+/// Counts all rows of a row group by one field when a dictionary holds its values: the counts are stored with it.
 /// False when the query or the column is of another form, and then nothing was added.
 priv fn count_dictionary(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, mut t: Partial) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
     if j.q.group_by.len() != 1 || j.plan.wants.any({ x => x.kind != S_ROWS }) { return false }
     let .Field(f) = j.q.group_by[0] else { return false }
     let rg = u.at.to_u64()
     let parts = parts_of(seg, rg, j.q, f)
-    if parts.len() != 1 || parts[0].kind != olly.core.T_STR { return false }
-    let at = need_str(mut w.s, seg, rg, parts[0].col)?
-    if !w.s.strs[at].data.is_dict { return false }
-    let none = w.s.strs[at].data.list.len()
-    fill_u32(mut w.table, none + 1, 0)
-    count_ids(w.s.strs[at].data.ids, mut w.table)
+    if parts.len() != 1 || parts[0].kind != olly.core.T_STR || !read_dict_counts(mut w.s, seg, rg, parts[0].col)? { return false }
+    let none = w.s.dict.len()
     for e in 0..none + 1 {
-        if w.table[e] == 0 { continue }
+        if w.s.dict_counts[e] == 0 { continue }
         w.key.clear()
-        if e == none { w.key.push(E_NONE) } else { put_str(mut w.key, w.s.strs[at].data.list.entry(e)) }
+        if e == none { w.key.push(E_NONE) } else { put_str(mut w.key, w.s.dict.entry(e)) }
         let g = add_group_key(j.g, mut t, w.key)?
         fit_states(j.plan, mut t)
-        for s in 0..j.plan.wants.len() { t.states[s].counts[g] += w.table[e].to_u64() }
+        for s in 0..j.plan.wants.len() { t.states[s].counts[g] += w.s.dict_counts[e].to_u64() }
     }
     true
-}
-
-@overflow(wrap)
-priv fn count_ids(ids: [u32], mut counts: Vec<u32>) {
-    for e in ids { counts[e.to_u64()] += 1 }
 }
 
 /// Up to this many joined numbers a plain table maps them to groups.
@@ -577,6 +601,7 @@ priv fn put_value(p: Part, rg: u64, seg: olly.seg.Segment, r: u64, mut s: Scan, 
 /// Adds the selected rows of one field to a state.
 priv fn add_column(j: GroupJob, want: Want, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, mut st: State) needs { std.sys.Fs } fails { olly.core.QueryError } {
     if want.kind == S_ROWS {
+        for x in w.stretches { st.counts[x.g.to_u64()] += x.to - x.from }
         count_slots(w.slots, mut st.counts)
         return
     }
@@ -584,15 +609,15 @@ priv fn add_column(j: GroupJob, want: Want, u: Unit, seg: olly.seg.Segment, mut 
     for p in parts_of(seg, rg, j.q, want.field) {
         if want.kind == S_PRESENT {
             present_bits(mut w.s, seg, rg, p, mut w.tmp)?
-            count_present(w.rows, w.slots, w.tmp, mut st.counts)
+            count_present(w.stretches, w.rows, w.slots, w.tmp, mut st.counts)
         } else if want.kind == S_DISTINCT {
             add_distinct(p, rg, seg, j.plan.seed, mut w, mut st.set)?
         } else if p.kind == olly.core.T_INT {
             let at = need_int(mut w.s, seg, rg, p.col)?
-            if want.kind == S_NUMBERS { add_ints(w.s.ints[at].data, w.rows, w.slots, mut st.nums) } else { keep_ints(w.s.ints[at].data, w.rows, w.slots, mut st.quants) }
+            if want.kind == S_NUMBERS { add_ints(w.s.ints[at].data, w.stretches, w.rows, w.slots, mut st.nums) } else { keep_ints(w.s.ints[at].data, w.stretches, w.rows, w.slots, mut st.quants) }
         } else if p.kind == olly.core.T_FLOAT {
             let at = need_float(mut w.s, seg, rg, p.col)?
-            if want.kind == S_NUMBERS { add_floats(w.s.floats[at].data, w.rows, w.slots, mut st.nums) } else { keep_floats(w.s.floats[at].data, w.rows, w.slots, mut st.quants) }
+            if want.kind == S_NUMBERS { add_floats(w.s.floats[at].data, w.stretches, w.rows, w.slots, mut st.nums) } else { keep_floats(w.s.floats[at].data, w.stretches, w.rows, w.slots, mut st.quants) }
         }
     }
 }
@@ -602,68 +627,100 @@ priv fn count_slots(slots: [u32], mut counts: Vec<u64>) {
     for g in slots { counts[g.to_u64()] += 1 }
 }
 
+/// Calls `body(row, group)` for every selected row: those of the stretches, or `rows` with their `slots`.
+@inline(always)
 @overflow(wrap)
-priv fn count_present(rows: [u32], slots: [u32], present: [u64], mut counts: Vec<u64>) {
-    for i in 0..rows.len() { counts[slots[i].to_u64()] += (present[(rows[i] >> 6).to_u64()] >> (rows[i] & 63)) & 1 }
-}
-
-priv fn add_ints(c: olly.seg.IntCol, rows: [u32], slots: [u32], mut nums: Vec<Num>) {
-    for i in 0..rows.len() {
-        let r = rows[i].to_u64()
-        if olly.seg.bit(c.present, r) { add_num(mut nums[slots[i].to_u64()], c.vals[r].to_f64()) }
+priv fn each_row(stretches: [Stretch], rows: [u32], slots: [u32], body: (u64, u64) -> ()) {
+    let whole = stretches.len() > 0
+    for k in 0..(if whole { stretches.len() } else { rows.len() }) {
+        let from = if whole { stretches[k].from } else { rows[k].to_u64() }
+        let to = if whole { stretches[k].to } else { from + 1 }
+        let g = (if whole { stretches[k].g } else { slots[k] }).to_u64()
+        for r in from..to { body(r, g) }
     }
 }
 
-priv fn add_floats(c: olly.seg.FloatCol, rows: [u32], slots: [u32], mut nums: Vec<Num>) {
-    for i in 0..rows.len() {
-        let r = rows[i].to_u64()
-        if olly.seg.bit(c.present, r) && !c.vals[r].is_nan() { add_num(mut nums[slots[i].to_u64()], c.vals[r]) }
-    }
+@overflow(wrap)
+priv fn count_present(stretches: [Stretch], rows: [u32], slots: [u32], present: [u64], mut counts: Vec<u64>) {
+    each_row(stretches, rows, slots) { r, g => counts[g] += (present[r >> 6] >> (r & 63)) & 1 }
 }
 
-priv fn keep_ints(c: olly.seg.IntCol, rows: [u32], slots: [u32], mut quants: Quants) {
-    for i in 0..rows.len() {
-        let r = rows[i].to_u64()
-        if olly.seg.bit(c.present, r) { quants.add(slots[i].to_u64(), c.vals[r].to_f64()) }
+@overflow(wrap)
+priv fn add_ints(c: olly.seg.IntCol, stretches: [Stretch], rows: [u32], slots: [u32], mut nums: Vec<Num>) {
+    if stretches.len() > 0 && c.n_present == c.vals.len() {
+        for x in stretches { merge_num(mut nums[x.g.to_u64()], num_of(c.vals[x.from..x.to])) }
+        return
     }
+    each_row(stretches, rows, slots) { r, g => if olly.seg.bit(c.present, r) { add_num(mut nums[g], c.vals[r].to_f64()) } }
 }
 
-priv fn keep_floats(c: olly.seg.FloatCol, rows: [u32], slots: [u32], mut quants: Quants) {
-    for i in 0..rows.len() {
-        let r = rows[i].to_u64()
-        if olly.seg.bit(c.present, r) && !c.vals[r].is_nan() { quants.add(slots[i].to_u64(), c.vals[r]) }
-    }
+@overflow(wrap)
+priv fn add_floats(c: olly.seg.FloatCol, stretches: [Stretch], rows: [u32], slots: [u32], mut nums: Vec<Num>) {
+    each_row(stretches, rows, slots) { r, g => if olly.seg.bit(c.present, r) && !c.vals[r].is_nan() { add_num(mut nums[g], c.vals[r]) } }
 }
 
+@overflow(wrap)
+priv fn keep_ints(c: olly.seg.IntCol, stretches: [Stretch], rows: [u32], slots: [u32], mut quants: Quants) {
+    if stretches.len() > 0 && c.n_present == c.vals.len() {
+        for x in stretches { quants.add_all(x.g.to_u64(), c.vals[x.from..x.to]) }
+        return
+    }
+    each_row(stretches, rows, slots) { r, g => if olly.seg.bit(c.present, r) { quants.add(g, c.vals[r].to_f64()) } }
+}
+
+@overflow(wrap)
+priv fn keep_floats(c: olly.seg.FloatCol, stretches: [Stretch], rows: [u32], slots: [u32], mut quants: Quants) {
+    each_row(stretches, rows, slots) { r, g => if olly.seg.bit(c.present, r) && !c.vals[r].is_nan() { quants.add(g, c.vals[r]) } }
+}
+
+@overflow(wrap)
 priv fn add_distinct(p: Part, rg: u64, seg: olly.seg.Segment, seed: u64, mut w: GroupScan, mut set: Distinct) needs { std.sys.Fs } fails { olly.core.QueryError } {
     if p.kind == olly.core.T_INT {
         let at = need_int(mut w.s, seg, rg, p.col)?
-        for i in 0..w.rows.len() {
-            let r = w.rows[i].to_u64()
-            if olly.seg.bit(w.s.ints[at].data.present, r) { set.add(w.slots[i], hash_word(E_INT, w.s.ints[at].data.vals[r].to_u64(), seed)) }
-        }
+        let c = w.s.ints.get_view(at)
+        let .Some(c) = c else { return }
+        each_row(w.stretches, w.rows, w.slots) { r, g => if olly.seg.bit(c.data.present, r) { set.add(g.to_u32(), hash_word(E_INT, c.data.vals[r].to_u64(), seed)) } }
         return
     }
     if p.kind == olly.core.T_STR {
-        let at = need_str(mut w.s, seg, rg, p.col)?
-        if w.s.strs[at].data.is_dict {
-            let n = w.s.strs[at].data.list.len()
-            w.hashes.clear()
-            for e in 0..n { w.hashes.push(hash_str(w.s.strs[at].data.list.entry(e), seed)) }
-            for i in 0..w.rows.len() {
-                let e = w.s.strs[at].data.ids[w.rows[i].to_u64()].to_u64()
-                if e < n { set.add(w.slots[i], w.hashes[e]) }
+        if read_numbers(mut w.s, seg, rg, p.col)? {
+            let c = w.s.numbers
+            let prefix = std.hash.wyhash(c.prefix, seed)
+            if w.stretches.len() > 0 {
+                // The values of a stretch lie side by side.
+                for x in w.stretches {
+                    w.hashes.clear()
+                    for v in c.vals[c.rank(x.from)..c.rank(x.to)] { w.hashes.push(hash_number(prefix, v)) }
+                    set.add_all(x.g, w.hashes)
+                }
+                return
+            }
+            each_row(w.stretches, w.rows, w.slots) { r, g =>
+                if olly.seg.bit(c.present, r) { set.add(g.to_u32(), hash_number(prefix, c.vals[c.rank(r)])) }
             }
             return
         }
-        for i in 0..w.rows.len() {
-            if w.s.strs[at].data.get(w.rows[i].to_u64()) is .Some(x) { set.add(w.slots[i], hash_str(x, seed)) }
+        let at = need_str(mut w.s, seg, rg, p.col)?
+        let c = w.s.strs.get_view(at)
+        let .Some(c) = c else { return }
+        if c.data.is_dict {
+            let n = c.data.list.len()
+            let hashes: Vec<u64> = Vec.from_fn(n) { e => hash_str(c.data.list.entry(e), seed) }
+            each_row(w.stretches, w.rows, w.slots) { r, g =>
+                let e = c.data.ids[r].to_u64()
+                if e < n { set.add(g.to_u32(), hashes[e]) }
+            }
+            return
         }
+        each_row(w.stretches, w.rows, w.slots) { r, g => if c.data.get(r) is .Some(x) { set.add(g.to_u32(), hash_str(x, seed)) } }
         return
     }
-    for i in 0..w.rows.len() {
+    // The other kinds are rare here, so each row is encoded.
+    let rows: Vec<(u32, u32)> = []
+    each_row(w.stretches, w.rows, w.slots) { r, g => rows.push((r.to_u32(), g.to_u32())) }
+    for (r, g) in rows {
         w.key.clear()
-        put_value(p, rg, seg, w.rows[i].to_u64(), mut w.s, mut w.key)?
-        if w.key.len() > 0 { set.add(w.slots[i], hash_entry(w.key, seed)) }
+        put_value(p, rg, seg, r.to_u64(), mut w.s, mut w.key)?
+        if w.key.len() > 0 { set.add(g, hash_entry(w.key, seed)) }
     }
 }

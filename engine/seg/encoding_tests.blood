@@ -12,7 +12,7 @@ priv fn ts_trip(ts: [i64]) -> (Vec<i64>, u8) needs { std.sys.Fs } fails { std.sy
     let got: Vec<i64> = []
     s.read_ts(0, mut sc, mut got)?
     let .Some(c) = s.chunk(0, C_TS) else { fail bad("no ts chunk") }
-    let head = load(s, c, mut sc)?[0]
+    let head = load(s, c, mut sc)?[4]
     (got, head)
 }
 
@@ -34,9 +34,12 @@ test "timestamps round-trip with gaps, scales and extremes" {
     provide { std.sys.MemFs } {
         let base: i64 = 1_760_000_000_000_000_000
         assert ts_ok([5], 0)?
-        assert ts_ok([0], 6)?
+        assert ts_ok([0], 9)?
         assert ts_ok([-7000], 3)?
         assert ts_ok([std.i64.MIN], 0)?
+        // Whole seconds, and more than one frame inside a second.
+        assert ts_ok(Vec.from_fn(3000) { i => (i / 7).to_i64() * 1_000_000_000 - 200_000_000_000 }, 9)?
+        assert ts_ok(Vec.from_fn(9000) { i => base + (i * 200_000).to_i64() }, 3)?
         assert ts_ok([std.i64.MIN, -1, 0, 1, std.i64.MAX - 1], 0)?
         assert ts_ok([9, 9, 9, 9], 0)?
         assert ts_ok(Vec.from_fn(3000) { i => base + (i * 1000).to_i64() }, 3)?
@@ -72,12 +75,12 @@ test "int arrays round-trip as planes at every width" {
         for n in [0u64, 1, 2, 77] {
             let xs: Vec<u64> = Vec.from_fn(n) { i => if i == 0 { mask } else { std.hash.mix64(i) & mask } }
             let b: Vec<u8> = []
-            let cuts: Vec<u64> = []
+            let cuts: Vec<Cut> = []
             put_planes(mut b, xs, 0, w, mut cuts)
             let at: u64 = 0
             let ys: Vec<u64> = [1]
             get_ints(b, mut at, n, 0, mut ys)?
-            assert ys == xs && at == b.len() && cuts.len() == w - 1
+            assert ys == xs && at == b.len() && cuts.len() == w
         }
     }
     assert bytes_of(0) == 1 && bytes_of(255) == 1 && bytes_of(256) == 2 && bytes_of(1u64 << 56) == 8
@@ -215,9 +218,10 @@ test "of two chunks for one column the smaller one stays, at the same place" {
         e.raw = if first_wins { large.clone() } else { small.clone() }
         emit(mut e, 20, Enc.Plain, 1, 0, 0)
         keep_smaller(mut e)
-        assert e.buf == [4, 4, 1, 2, 3] && e.group.cols == [3, 20] && e.group.chunks.len() == 2
+        // Each chunk is a table of one part of equal lengths, then its bytes.
+        assert e.buf == [1, 4, 2, 4, 4, 1, 6, 3, 1, 2, 3] && e.group.cols == [3, 20] && e.group.chunks.len() == 2
         let c = e.group.chunks.get_view(1)
-        assert c is .Some(x) && x.off == 5002 && x.stored_len == 3 && x.sum == std.hash.xxh64(small, 0)
+        assert c is .Some(x) && x.off == 5005 && x.stored_len == 6 && x.raw_len == 3
         assert c is .Some(x) && x.enc == (if first_wins { Enc.Dict } else { Enc.Plain })
     }
 }
@@ -226,20 +230,15 @@ test "decimal lengths and digits are right at every power of ten" {
     let xs: Vec<u64> = [0, std.u64.MAX]
     for p in POWERS { xs.append_move([p - 1, p, p + 1]) }
     let b: Vec<u8> = []
-    put_ints(mut b, xs)
+    put_ints(mut b, xs, mut [])
     let at: u64 = 0
     let out = StrList.new()
     get_numbered(b, mut at, xs.len(), b"n", mut out)?
     for i in 0..xs.len() { assert out.entry(i).eq("n${xs[i]}") }
 }
 
-test "random span ids skip zstd, repeated or regular ones do not" {
-    let seen: Vec<u64> = []
+test "random span ids are stored as they are, repeated ones shrink" {
     let ids: Vec<u64> = Vec.from_fn(1000) { i => std.hash.mix64(i) }
-    assert random_ids(ids, mut seen)
-    assert !random_ids(ids[0..10], mut seen)
-    assert !random_ids(Vec.from_fn(1000) { i => std.hash.mix64(i / 4) }, mut seen)
-    assert !random_ids(Vec.from_fn(1000) { i => i }, mut seen)
     provide { std.sys.MemFs } {
         let recs: Vec<olly.core.Record> = Vec.from_fn(1000) { i => olly.core.Record { ts: i.to_i64(), span_id: le8(ids[i]), parent_id: le8(i / 9) } }
         assert check_round([buf_of(recs, 0)], 0, 1000, 300)?
@@ -247,8 +246,8 @@ test "random span ids skip zstd, repeated or regular ones do not" {
         defer Segment.close(move s)
         let span = s.chunk(0, C_SPAN)
         let parent = s.chunk(0, C_PARENT)
-        assert span is .Some(c) && !c.zstd && c.stored_len == 2400
-        assert parent is .Some(c) && c.zstd
+        assert span is .Some(c) && c.raw_len == 2400 && c.stored_len < 2410
+        assert parent is .Some(c) && c.stored_len < 1000
     }
 }
 
@@ -376,15 +375,18 @@ test "damaged chunks of the value-dependent encodings never trap" (seed: u64, mu
             olly.core.Record { ts: (i * i).to_i64() * 1000, span_id: le8(std.hash.mix64(i)), name: "n${i * i % 5}", num1: (i * i % 5).to_u8(), attrs: [
                 olly.core.Attr { key: "kind", val: olly.core.Value.Str("kind of ${i * i % 5}") }
                 olly.core.Attr { key: "ip", val: olly.core.Value.Str(ip_text(i)) }
+                olly.core.Attr { key: "url", val: olly.core.Value.Str("/item/${std.hash.mix64(i) % 5000}/of/${i % 90}") }
                 olly.core.Attr { key: "dec", val: olly.core.Value.Float(if i % 50 == 3 { 0.0 / 0.0 } else { i.to_f64() / 8.0 }) }
                 olly.core.Attr { key: "raw", val: olly.core.Value.Float(i.to_f64() / 7.0) }
                 olly.core.Attr { key: "num", val: olly.core.Value.Str("u-${i * 1001}") }
+                olly.core.Attr { key: "pod", val: olly.core.Value.Str("pod-${std.hash.mix64(i) % 9}") }
+                olly.core.Attr { key: "node", val: olly.core.Value.Str("node-${std.hash.mix64(i) % 9 % 4}") }
                 olly.core.Attr { key: "pre", val: olly.core.Value.Str("u-${i}z") }
             ] }
         }
         write_one(recs)?
         let met = damage_chunks("/e.seg", mut t)?
-        for enc in [Enc.Delta, Enc.Decimal, Enc.Float, Enc.Numbered, Enc.Prefixed, Enc.Fixed8, Enc.Split, Enc.Dict, Enc.Derived, Enc.DerivedBytes] {
+        for enc in [Enc.Delta, Enc.Time, Enc.Decimal, Enc.Float, Enc.Numbered, Enc.Prefixed, Enc.Fixed8, Enc.Ipv4, Enc.Split, Enc.Dict, Enc.Derived, Enc.DerivedBytes] {
             assert met.contains(enc)
         }
     }
@@ -400,7 +402,7 @@ priv fn ip_text(i: u64) -> str {
 
 priv fn buckets_trip(xs: Vec<u64>) -> bool fails { SegError } {
     let b: Vec<u8> = []
-    let cuts: Vec<u64> = []
+    let cuts: Vec<Cut> = []
     let lo = min_max(xs).0
     put_buckets(mut b, xs, lo, mut cuts)
     let at: u64 = 0
@@ -430,7 +432,7 @@ test "random buckets round-trip and survive damage" (seed: u64, mut t: std.Tape)
     let xs: Vec<u64> = Vec.from_fn(t.pick(200)) { _ => t.uint_span(0, std.u64.MAX) >> t.pick(64) }
     assert buckets_trip(xs)?
     let b: Vec<u8> = []
-    let cuts: Vec<u64> = []
+    let cuts: Vec<Cut> = []
     put_buckets(mut b, xs, 0, mut cuts)
     for _ in 0..20 {
         let d = b.clone()
@@ -459,7 +461,7 @@ test "long-tailed integers use buckets and are smaller for it" {
     provide { std.sys.MemFs } {
         let recs: Vec<olly.core.Record> = Vec.from_fn(5000) { i =>
             let x = std.hash.mix64(i)
-            olly.core.Record { ts: i.to_i64(), dur: ((x >> 8) % (50u64 << (x % 14))).to_i64() }
+            olly.core.Record { ts: i.to_i64(), dur: ((x >> 8) % (50u64 << (x % 30))).to_i64() }
         }
         write_one(recs)?
         let s = Segment.open("/e.seg")?
@@ -512,10 +514,10 @@ priv fn vars_bytes(templates: StrList, ids: [u32], vars: StrList) -> Vec<u8> {
     let order: Vec<u32> = []
     stream_order(p, ids, mut order)
     let out: Vec<u8> = []
-    let cuts: Vec<u64> = []
+    let cuts: Vec<Cut> = []
     let nums: Vec<u64> = []
-    put_vars(mut out, vars, p, order, mut nums, mut interner_new(), mut cuts)
-    for c in cuts { assert c <= out.len() }
+    put_vars(mut out, vars, p, ids, order, mut nums, mut interner_new(), mut cuts)
+    for i in 0..cuts.len() { assert cuts[i].at <= out.len() && (i == 0 || cuts[i - 1].at <= cuts[i].at) }
     out
 }
 
@@ -523,131 +525,128 @@ test "variables of every form come back in row order" {
     let (templates, ids, vars) = slot_strs(3200)
     let b = vars_bytes(templates, ids, vars)
     let got = StrList.new()
-    decode_vars(b, templates, ids, mut plan_new(), mut StrList.new(), mut got)?
+    decode_vars(b, templates.len(), ids, mut slots_new(), mut StrList.new(), mut got)?
     assert got.data == vars.data && got.offs == vars.offs
 }
 
-priv fn holds(d: [u8], needle: [u8], ci: bool) -> bool { olly.core.find_sub(d, needle, ci) < d.len() }
+/// Rows that `search_vars` finds for a needle in templates with `open` set.
+priv fn rows_with(b: Vec<u8>, ids: [u32], open: [bool], needle: [u8], ci: bool) -> Vec<u64> fails { SegError } {
+    let stored: Vec<u8> = []
+    pack(mut packer_new(), b, [], mut stored)
+    let z = lazy_new()
+    z.stored = std.bytes.Bytes.from_vec(move stored)
+    lazy_start(mut z, 0, z.stored.len(), b.len())?
+    let out: Vec<u64> = Vec.filled(words_for(ids.len()), 0u64)
+    search_vars(mut z, ids, open, needle, mut slots_new(), { list, mut hits =>
+        fill_all(mut hits, words_for(list.len()), 0u64)
+        for i in 0..list.len() { if olly.core.find_sub(list.entry(i), needle, ci) < list.entry(i).len() { set_bit(mut hits, i) } }
+    }, mut out)?
+    out
+}
 
-test "the text of the variables holds every needle that a variable holds" (seed: u64, mut t: std.Tape) {
+test "a search of the variables finds the rows that hold the needle" (seed: u64, mut t: std.Tape) {
     let (templates, ids, vars) = slot_strs(1600)
     let b = vars_bytes(templates, ids, vars)
-    for _ in 0..60 {
+    let first: Vec<u32> = []
+    first_vars(templates, ids, vars.len(), mut first)?
+    let open: Vec<bool> = Vec.filled(templates.len(), true)
+    for k in 0..40 {
         let v = vars.entry(t.pick(vars.len()))
         let from = t.pick(v.len())
         let needle = v[from..from + 1 + t.pick(v.len() - from)].to_vec()
+        // Letters in front of a number, and in no number.
+        if k % 8 == 1 { needle = std.bytes.of_str(["E", "E1", "one", "n"][t.pick(4)]) }
+        if k % 8 == 0 { needle = std.bytes.of_str("tion") }
         let ci = t.bool()
-        if ci { for i in 0..needle.len() { if needle[i] >= 'a' && needle[i] <= 'z' { needle[i] -= 32 } } }
-        let text = StrList.new()
-        decode_text(b, needle, mut text)?
-        // `find_sub` wants a needle in small letters, the reader takes any.
+        // `find_sub` wants a needle in small letters.
         if ci { for i in 0..needle.len() { needle[i] = olly.core.ascii_lower(needle[i]) } }
-        assert holds(text.data, needle, ci)
-    }
-    // Needles that no variable holds. Neither numbers nor ids are written out for letters past f.
-    let text = StrList.new()
-    decode_text(b, "tion", mut text)?
-    assert !holds(text.data, "tion", true) && text.data.len() < vars.data.len() / 4 * 3
-}
-
-test "variable text is read without templates and only for row groups that have some" {
-    provide { std.sys.MemFs } {
-        let recs: Vec<olly.core.Record> = Vec.from_fn(1000) { i => olly.core.Record { ts: i.to_i64(), body: if i < 500 { slot_body(i) } else { "no variables" } } }
-        let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
-        let _ = write_segment_with("/v.seg", olly.core.Signal.Logs, 1, bufs, 0, 1000, WriteOptions { rg_rows: 500 })?
-        let s = Segment.open("/v.seg")?
-        defer Segment.close(move s)
-        let sc = Scratch.new()
-        let text: Vec<u8> = [1, 2, 3]
-        let id = std.enc.hex_str(le8(std.hash.mix64(1)))
-        s.read_var_text(0, id, mut sc, mut text)?
-        assert holds(text, id, false)
-        s.read_var_text(1, id, mut sc, mut text)?
-        assert text.len() == 0
-        let none: Option<()> = try s.read_var_text(2, id, mut sc, mut text)
-        assert none is .None
-        // The scratch space still serves the call that keeps row order.
-        assert same_all(read_all(s)?, expected(bufs, 0, 1000))
+        let got = rows_with(b, ids, open, needle, ci)?
+        for i in 0..ids.len() {
+            let want = false
+            for x in first[i]..first[i + 1] { want = want || olly.core.find_sub(vars.entry(x.to_u64()), needle, ci) < vars.entry(x.to_u64()).len() }
+            assert bit(got, i) == want
+        }
     }
 }
 
 /// Encodes one stream, checks that it comes back, and returns its form.
-priv fn form_of(xs: Vec<str>) -> u8 fails { SegError } {
+priv fn form_for(xs: Vec<str>) -> u8 fails { SegError } {
     let vars = StrList.new()
     for x in xs { list_push(mut vars, x) }
     let order: Vec<u32> = Vec.from_fn(xs.len()) { i => i.to_u32() }
     let b: Vec<u8> = []
     let nums: Vec<u64> = []
-    let cuts: Vec<u64> = []
-    put_stream(mut b, vars, order, mut nums, mut interner_new(), mut cuts)
+    let cuts: Vec<Cut> = []
+    let kind = put_stream(mut b, vars, order, mut nums, mut interner_new(), mut cuts)
     let at: u64 = 0
     let got = StrList.new()
-    get_stream(b, mut at, xs.len(), mut got)?
+    get_stream(b, mut at, xs.len(), kind, mut got)?
     assert at == b.len() && got.data == vars.data && got.offs == vars.offs
-    b[0]
+    // What the kind says about a search holds for every part of every value.
+    for x in xs {
+        let from = x.floor_char_boundary(x.len() / 3)
+        assert may_hold(kind, x.len(), letters_in(x)) && may_hold(kind, x.len() - from, letters_in(x[from..]))
+    }
+    form_of(kind)
 }
 
 test "each stream form is chosen and round-trips" {
     let n: u64 = 300
-    assert form_of(Vec.from_fn(n) { i => "${std.hash.mix64(i) % 70_000}" })? == FORM_DECIMAL
-    assert form_of(["0"])? == FORM_DECIMAL
-    assert form_of(["9999999999999999999", "0"])? == FORM_DECIMAL
-    assert form_of(Vec.from_fn(n) { i => std.enc.hex_str(le8(std.hash.mix64(i))) })? == FORM_HEX
+    assert form_for(Vec.from_fn(n) { i => "${std.hash.mix64(i) % 70_000}" })? == FORM_DECIMAL
+    assert form_for(["0"])? == FORM_DECIMAL
+    assert form_for(["9999999999999999999", "0"])? == FORM_DECIMAL
+    assert form_for(Vec.from_fn(n) { i => std.enc.hex_str(le8(std.hash.mix64(i))) })? == FORM_HEX
     // Eight digits are taken as an id, and capital letters are not hex here.
-    assert form_of(["12345678", "00000001"])? == FORM_HEX
-    assert form_of(["1A", "2B"])? == FORM_FIXED
-    assert form_of(Vec.from_fn(n) { i => "v${i % 7}${"x".repeat(i % 3)}" })? == FORM_WORDS
-    assert form_of(Vec.from_fn(n) { i => "${1000 + i}Z" })? == FORM_FIXED
-    assert form_of(Vec.from_fn(n) { i => "${i}ms" })? == FORM_TEXT
+    assert form_for(["12345678", "00000001"])? == FORM_HEX
+    assert form_for(["1A", "2B"])? == FORM_FIXED
+    assert form_for(Vec.from_fn(n) { i => "v${i % 7}${"x".repeat(i % 3)}" })? == FORM_WORDS
+    assert form_for(Vec.from_fn(n) { i => "${1000 + i}Z" })? == FORM_FIXED
+    assert form_for(Vec.from_fn(n) { i => "user${i * i}" })? == FORM_PREFIXED
+    // A leading zero, or a value that is only the prefix.
+    assert form_for(Vec.from_fn(n) { i => "user0${i * i}" })? == FORM_TEXT
+    assert form_for(Vec.from_fn(n) { i => if i == 7 { "user" } else { "user${i * i}" } })? == FORM_TEXT
+    assert form_for(Vec.from_fn(n) { i => "${i}ms" })? == FORM_TEXT
     // Few distinct values that are too long to be words.
-    assert form_of(Vec.from_fn(n) { i => "w${"x".repeat(MAX_WORD)}${i % 2}" })? == FORM_TEXT
-    assert form_of(["18446744073709551616", "1"])? == FORM_TEXT
+    assert form_for(Vec.from_fn(n) { i => "w${"x".repeat(MAX_WORD)}${i % 2}" })? == FORM_TEXT
+    assert form_for(["18446744073709551616", "1"])? == FORM_TEXT
 }
 
 test "damaged variables never trap" (seed: u64, mut t: std.Tape) {
     let (templates, ids, vars) = slot_strs(1600)
     let b = vars_bytes(templates, ids, vars)
-    let p = plan_new()
+    let p = slots_new()
     let by_stream = StrList.new()
     let out = StrList.new()
     for _ in 0..30 {
         let d = b.clone()
         mutate(mut d, mut t)
-        let _ = try decode_vars(d, templates, ids, mut p, mut by_stream, mut out)
-        // Good variables under other templates, or ids that the templates do not have.
-        let other = StrList { data: templates.data.clone(), offs: templates.offs.clone() }
-        mutate_same_len(mut other.data, mut t)
-        let _ = try decode_vars(b, other, ids, mut p, mut by_stream, mut out)
+        let _ = try decode_vars(d, templates.len(), ids, mut p, mut by_stream, mut out)
+        // Ids that the templates do not have, or that take other variables.
         let wrong = ids.clone()
         wrong[t.pick(wrong.len())] = t.pick(templates.len() + 3).to_u32()
-        let _ = try decode_vars(b, templates, wrong, mut p, mut by_stream, mut out)
-        let text = StrList.new()
-        let _ = try decode_text(d, if t.bool() { "12" } else { "ab" }, mut text)
+        let _ = try decode_vars(b, templates.len(), wrong, mut p, mut by_stream, mut out)
+        let _ = try rows_with(d, ids, Vec.filled(templates.len(), true), if t.bool() { "12" } else { "ab" }, true)
         // The scratch space is still good after a failure.
-        decode_vars(b, templates, ids, mut p, mut by_stream, mut out)?
+        decode_vars(b, templates.len(), ids, mut p, mut by_stream, mut out)?
         assert out.offs == vars.offs && out.data == vars.data
     }
-}
-
-priv fn mutate_same_len(mut d: Vec<u8>, mut t: std.Tape) {
-    for _ in 0..1 + t.pick(4) { d[t.pick(d.len())] = if t.bool() { VAR_MARK } else { t.pick(256).to_u8() } }
 }
 
 test "a small chunk can not claim a large result" {
     // Three words of 65 bytes: one too many.
     let long = StrList.new()
     for _ in 0..3 { list_push(mut long, "x".repeat(MAX_WORD + 1)) }
-    let b: Vec<u8> = [FORM_WORDS, 3]
+    let b: Vec<u8> = [3]
     let tmp: Vec<u64> = []
-    put_list(mut b, long, mut tmp)
+    put_list(mut b, long, mut tmp, mut [])
     b.append_move([0, 1, 2])
     let at: u64 = 0
     let out = StrList.new()
-    assert (try get_stream(b, mut at, 3, mut out)) is .Err(_)
+    assert (try get_stream(b, mut at, 3, kind_of(FORM_WORDS, 65, 0), mut out)) is .Err(_)
     at = 0
-    assert (try get_stream([FORM_FIXED, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0], mut at, 1, mut out)) is .Err(_)
+    assert (try get_stream([0, 0, 0, 0, 0, 0, 0, 0, 0], mut at, 1, kind_of(FORM_FIXED, 9, 0), mut out)) is .Err(_)
     at = 0
-    assert (try get_stream([FORM_WORDS, 0, 0], mut at, 1, mut out)) is .Err(_)
+    assert (try get_stream([0, 0, 0], mut at, 1, kind_of(FORM_WORDS, 1, 0), mut out)) is .Err(_)
 }
 
 // ---- columns that follow from another one ----
@@ -694,9 +693,11 @@ test "columns that follow from another one round-trip" {
         defer Segment.close(move w)
         let moved = StrCol.new()
         w.read_str(0, w.attr_col(b"zone", olly.core.T_STR) ?? 0, mut sc, mut moved)?
+        let from = rank_rows(s, 0)?
+        let to = rank_rows(w, 0)?
         for i in 0..1000 {
-            let a = zone.get(i + 7)
-            let b = moved.get(i)
+            let a = zone.get(from[i + 7].to_u64())
+            let b = moved.get(to[i].to_u64())
             assert a.is_some() == b.is_some()
             if a is .Some(x) && b is .Some(y) { assert x.eq(y) }
         }
@@ -773,13 +774,13 @@ test "damaged parent ids never trap" (seed: u64, mut t: std.Tape) {
 
 test "parts join when they look alike and stay apart when they do not" {
     let raw: Vec<u8> = Vec.from_fn(3000) { i => if i < 2000 { std.hash.mix64(i).to_u8() } else { (i % 3).to_u8() } }
-    let cuts: Vec<u64> = [1000, 2000]
+    let cuts: Vec<Cut> = [Cut { at: 1000, unit: 0 }, Cut { at: 2000, unit: 7 }]
     join_parts(raw, mut cuts)
-    assert cuts == [2000]
-    let ends: Vec<u64> = [0, 3000]
+    assert cuts == [Cut { at: 2000, unit: 7 }]
+    let ends: Vec<Cut> = [Cut { at: 0, unit: 0 }, Cut { at: 3000, unit: 0 }]
     join_parts(raw, mut ends)
     assert ends.len() == 0
-    let none: Vec<u64> = []
+    let none: Vec<Cut> = []
     join_parts([], mut none)
     assert none.len() == 0
 }

@@ -1,0 +1,337 @@
+namespace olly.seg
+
+// Text index: what the bodies of each row group can hold. One blob per segment, for the row groups whose body
+// is stored as templates. It holds the templates of the whole segment, the rows of each template in every row
+// group, and two filters over the variables of every row group:
+//
+//   tokens     a Bloom filter over the variables, which are whole tokens, but not over short plain hex ones
+//   trigrams   a Bloom filter over every three bytes in a row of the variables that are not plain hex
+//
+// "Plain hex" means that all bytes are digits or letters a to f. Numbers and ids are plain hex. Their trigrams
+// would fill the filter, so only the length of the longest one is kept. Of the short ones, such as the middle
+// parts of a UUID, a row group holds most that exist, so a filter over them could not tell much. All filters hold ASCII-lowercased
+// bytes. Bytes from 0x80 on are left as they are.
+//
+// A filter can only prove that no variable of a row group matches. It never proves a match.
+//
+// Raw bytes, stored in parts (parts.blood): n: u32, list(n) of templates, g: u32, then per row group: indexed: u8,
+//   uses: u32, longest: u32, token words: u32, trigram words: u32; then per use template: u32, rows: u32; then
+//   the filters as u64 words, tokens before trigrams for each row group.
+
+priv const TOKEN_BITS: u64 = 8
+priv const TOKEN_PROBES: u64 = 5
+/// Plain hex variables up to this length are not in the token filter.
+priv const SHORT_HEX: u64 = 4
+/// Words of the trigram filter before it is folded. A power of two.
+priv const TRIGRAM_WORDS: u64 = 256
+
+@derive(Copy)
+priv struct TextGroup {
+    /// False when the body is not stored as templates.
+    indexed: bool
+    /// Its part of `uses`.
+    from: u64
+    to: u64
+    /// Length of the longest plain hex variable, 0 without one.
+    longest: u64
+    tokens_at: u64
+    tokens: u64
+    trigrams_at: u64
+    trigrams: u64
+}
+
+/// Rows of one template in one row group.
+@derive(Copy)
+pub struct TemplateUse {
+    pub template: u32
+    pub rows: u32
+}
+
+pub struct TextIndex {
+    /// Different templates of the segment.
+    pub templates: StrList
+    priv groups: Vec<TextGroup>
+    priv uses: Vec<TemplateUse>
+    priv words: Vec<u64>
+}
+
+priv fn text_index_new() -> TextIndex { TextIndex { templates: StrList.new(), groups: [], uses: [], words: [] } }
+
+pub fn TextIndex.group_count(t: TextIndex) -> u64 { t.groups.len() }
+
+/// Bytes it takes in memory.
+pub fn TextIndex.bytes(t: TextIndex) -> u64 {
+    t.templates.data.len() + t.templates.offs.len() * 4 + t.groups.len() * 64 + t.uses.len() * 8 + t.words.len() * 8
+}
+
+/// Bytes of the templates, of the lists of their rows, of the token filters and of the trigram filters.
+pub fn TextIndex.sizes(t: TextIndex) -> [u64; 4] {
+    let out: [u64; 4] = [t.templates.data.len(), t.uses.len() * 8, 0, 0]
+    for g in t.groups {
+        out[2] += g.tokens * 8
+        out[3] += g.trigrams * 8
+    }
+    out
+}
+
+/// Bits set in the token filters and in the trigram filters, in percent.
+pub fn TextIndex.fill(t: TextIndex) -> [f64; 2] {
+    let ones: [u64; 2] = [0; 2]
+    let all: [u64; 2] = [0; 2]
+    for g in t.groups {
+        for (k, from, n) in [(0u64, g.tokens_at, g.tokens), (1u64, g.trigrams_at, g.trigrams)] {
+            for w in t.words[from..from + n] { ones[k] += w.popcount() }
+            all[k] += n * 64
+        }
+    }
+    [ones[0].to_f64() * 100.0 / std.num.max(all[0], 1).to_f64(), ones[1].to_f64() * 100.0 / std.num.max(all[1], 1).to_f64()]
+}
+
+/// The templates of row group `rg`, or `.None` when its body is not stored as templates.
+pub fn TextIndex.uses_of(t: TextIndex, rg: u64) -> Option<[TemplateUse]> from { t } {
+    if rg >= t.groups.len() || !t.groups[rg].indexed { return .None }
+    .Some(t.uses[t.groups[rg].from..t.groups[rg].to])
+}
+
+/// False when no variable of row group `rg` equals `token`, ignoring ASCII case.
+pub fn TextIndex.may_equal(t: TextIndex, rg: u64, token: [u8]) -> bool {
+    let g = t.groups[rg]
+    if token.len() <= SHORT_HEX && is_hex(token) { return g.longest > 0 }
+    if g.tokens == 0 { return false }
+    let h = lower_hash(token)
+    for i in 0..TOKEN_PROBES { if !bit(t.words, g.tokens_at * 64 + token_bit(h, i, g.tokens * 64)) { return false } }
+    true
+}
+
+/// False when no variable of row group `rg` contains `part`, ignoring ASCII case. `part` is not empty.
+pub fn TextIndex.may_contain(t: TextIndex, rg: u64, part: [u8]) -> bool {
+    let g = t.groups[rg]
+    // A part as long as the longest plain hex variable must be all of it.
+    if is_hex(part) && part.len() <= g.longest && (part.len() < g.longest || t.may_equal(rg, part)) { return true }
+    if g.trigrams == 0 { return false }
+    if part.len() < 3 { return true }
+    for i in 0..part.len() - 2 {
+        let h = trigram_hash(part, i)
+        if !bit(t.words, g.trigrams_at * 64 + h % (g.trigrams * 64)) { return false }
+        if !bit(t.words, g.trigrams_at * 64 + (h >> 32) % (g.trigrams * 64)) { return false }
+    }
+    true
+}
+
+/// True when all bytes are hex digits, in either case.
+priv fn is_hex(s: [u8]) -> bool {
+    for c in s { if !HEX_CLASS[c.to_u64()] { return false } }
+    true
+}
+
+priv const HEX_CLASS: [bool; 256] = hex_class()
+
+priv fn hex_class() -> [bool; 256] {
+    let t: [bool; 256] = [false; 256]
+    for i in 0u64..10 { t[48 + i] = true }
+    for i in 0u64..6 {
+        t[65 + i] = true
+        t[97 + i] = true
+    }
+    t
+}
+
+@inline
+@overflow(wrap)
+priv fn trigram_hash(s: [u8], i: u64) -> u64 {
+    let a = olly.core.ascii_lower(s[i]).to_u64()
+    let b = olly.core.ascii_lower(s[i + 1]).to_u64()
+    std.hash.mix64(a | (b << 8) | (olly.core.ascii_lower(s[i + 2]).to_u64() << 16))
+}
+
+@inline
+@overflow(wrap)
+priv fn token_bit(h: u64, i: u64, bits: u64) -> u64 { ((h & 0xFFFF_FFFF) + i * ((h >> 32) | 1)) % bits }
+
+/// Eight bytes with their ASCII capitals made small.
+@inline
+@overflow(wrap)
+priv fn lower_word(x: u64) -> u64 {
+    let low = x & 0x7F7F_7F7F_7F7F_7F7F
+    let from_a = low + 0x3F3F_3F3F_3F3F_3F3F
+    let past_z = low + 0x2525_2525_2525_2525
+    x | (((from_a & ~past_z & ~x) & 0x8080_8080_8080_8080) >> 2)
+}
+
+/// Hash of the lowercased bytes. It is part of the file format.
+@overflow(wrap)
+priv fn lower_hash(s: [u8]) -> u64 {
+    let h = s.len() * 0x9E37_79B9_7F4A_7C15
+    let at: u64 = 0
+    while at + 8 <= s.len() {
+        h = std.hash.mix64(h ^ lower_word(std.bytes.load_u64_le(s, at)))
+        at += 8
+    }
+    if at < s.len() {
+        let w: u64 = 0
+        for k in at..s.len() { w |= s[k].to_u64() << ((k - at) * 8) }
+        h = std.hash.mix64(h ^ lower_word(w))
+    }
+    h
+}
+
+// ---- writing ----
+
+/// Collects the text index of a segment.
+priv struct TextIndexer {
+    index: TextIndex
+    /// Numbers the templates of the segment.
+    known: Map<Vec<u8>, u32>
+    /// Open addressing table of the different variables of the current row group: index + 1, 0 when free.
+    seen: Vec<u32>
+    hashes: Vec<u64>
+    trigrams: Vec<u64>
+}
+
+priv fn text_indexer_new() -> TextIndexer { TextIndexer { index: text_index_new(), known: Map.new(), seen: [], hashes: [], trigrams: [] } }
+
+/// Adds a row group whose body is not stored as templates.
+priv fn text_index_skip(mut x: TextIndexer) {
+    let end = x.index.uses.len()
+    x.index.groups.push(TextGroup { indexed: false, from: end, to: end, longest: 0, tokens_at: 0, tokens: 0, trigrams_at: 0, trigrams: 0 })
+}
+
+/// Adds a row group. `rows[e]` is the number of rows of template `e`.
+priv fn text_index_add(mut x: TextIndexer, templates: StrList, rows: [u64], vars: StrList) {
+    let g = TextGroup { indexed: true, from: x.index.uses.len(), to: 0, longest: 0, tokens_at: x.index.words.len(), tokens: 0, trigrams_at: 0, trigrams: 0 }
+    for e in 0..templates.len() {
+        let t = templates.entry(e)
+        let k = x.index.templates.len().to_u32()
+        if x.known.index_of_slice_opt(t) is .Some(at) {
+            k = x.known.values_view()[at]
+        } else {
+            x.known.insert(t.to_vec(), k)
+            list_push(mut x.index.templates, t)
+        }
+        x.index.uses.push(TemplateUse { template: k, rows: rows[e].to_u32() })
+    }
+    g.to = x.index.uses.len()
+    g.longest = collect_tokens(mut x, vars)
+    g.tokens = words_for(x.hashes.len() * TOKEN_BITS)
+    set_len(mut x.index.words, g.tokens_at + g.tokens, 0u64)
+    for h in x.hashes {
+        for i in 0..TOKEN_PROBES { set_bit(mut x.index.words, g.tokens_at * 64 + token_bit(h, i, g.tokens * 64)) }
+    }
+    g.trigrams_at = x.index.words.len()
+    fold_filter(mut x.trigrams)
+    x.index.words.append_copy(x.trigrams)
+    g.trigrams = x.trigrams.len()
+    x.index.groups.push(g)
+}
+
+/// Fills `hashes` and `trigrams` from the different variables. Returns the length of the longest plain hex one.
+@overflow(wrap)
+priv fn collect_tokens(mut x: TextIndexer, vars: StrList) -> u64 {
+    let size: u64 = 64
+    while size < vars.len() * 2 { size *= 2 }
+    fill_all(mut x.seen, size, 0u32)
+    fill_all(mut x.trigrams, TRIGRAM_WORDS, 0u64)
+    x.hashes.clear()
+    let longest: u64 = 0
+    for v in 0..vars.len() {
+        let s = vars.entry(v)
+        if s.len() <= SHORT_HEX && is_hex(s) {
+            longest = std.num.max(longest, s.len())
+            continue
+        }
+        let h = lower_hash(s)
+        // The bytes decide, not the hash: a variable that is left out must have been added before.
+        let at = h & (size - 1)
+        while x.seen[at] != 0 && !vars.entry(x.seen[at].to_u64() - 1).eq(s) { at = (at + 1) & (size - 1) }
+        if x.seen[at] != 0 { continue }
+        x.seen[at] = v.to_u32() + 1
+        x.hashes.push(h)
+        if is_hex(s) {
+            longest = std.num.max(longest, s.len())
+            continue
+        }
+        // An empty filter says that all variables are plain hex.
+        if s.len() < 3 { x.trigrams[0] |= 1 }
+        for i in 2..std.num.max(s.len(), 2) {
+            let t = trigram_hash(s, i - 2)
+            set_bit(mut x.trigrams, t % (TRIGRAM_WORDS * 64))
+            set_bit(mut x.trigrams, (t >> 32) % (TRIGRAM_WORDS * 64))
+        }
+    }
+    longest
+}
+
+/// Halves a filter while at most a third of its bits are set after that. An empty one becomes nothing.
+priv fn fold_filter(mut w: Vec<u64>) {
+    if w.all({ x => x == 0 }) {
+        w.clear()
+        return
+    }
+    while w.len() > 1 {
+        let half = w.len() / 2
+        let ones: u64 = 0
+        for i in 0..half { ones += (w[i] | w[half + i]).popcount() }
+        if ones * 3 > half * 64 { return }
+        for i in 0..half { w[i] |= w[half + i] }
+        w.truncate(half)
+    }
+}
+
+/// Raw bytes of the index. The parts that compress and the filters, which do not, get cuts.
+priv fn encode_text_index(t: TextIndex, mut cuts: Vec<Cut>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let tmp: Vec<u64> = []
+    out.push_u32_le(t.templates.len().to_u32())
+    put_list(mut out, t.templates, mut tmp, mut cuts)
+    cuts.push(Cut { at: out.len(), unit: 0 })
+    out.push_u32_le(t.groups.len().to_u32())
+    for g in t.groups {
+        out.push_byte(if g.indexed { 1 } else { 0 })
+        for x in [g.to - g.from, g.longest, g.tokens, g.trigrams] { out.push_u32_le(x.to_u32()) }
+    }
+    for u in t.uses {
+        out.push_u32_le(u.template)
+        out.push_u32_le(u.rows)
+    }
+    cuts.push(Cut { at: out.len(), unit: 0 })
+    put_words(mut out, t.words)
+    out
+}
+
+/// Reads the index of a segment whose row groups have these numbers of rows.
+priv fn decode_text_index(d: [u8], rows: Vec<u64>) -> TextIndex fails { SegError } {
+    let t = text_index_new()
+    let at: u64 = 0
+    let n = take_u32(d, mut at)?
+    if n > d.len() { fail bad("more templates than bytes") }
+    get_list(d, mut at, n, mut t.templates)?
+    if take_u32(d, mut at)? != rows.len() { fail bad("text index does not match the row groups") }
+    let uses: u64 = 0
+    let words: u64 = 0
+    for _ in rows {
+        let indexed = take_u8(d, mut at)? != 0
+        let from = uses
+        uses += take_u32(d, mut at)?
+        let longest = take_u32(d, mut at)?
+        let tokens = take_u32(d, mut at)?
+        let trigrams = take_u32(d, mut at)?
+        t.groups.push(TextGroup { indexed, from, to: uses, longest, tokens_at: words, tokens, trigrams_at: words + tokens, trigrams })
+        words += tokens + trigrams
+    }
+    let p = take(d, mut at, uses * 8)?
+    for i in 0..uses {
+        let u = TemplateUse { template: std.bytes.load_u32_le(p, i * 8), rows: std.bytes.load_u32_le(p, i * 8 + 4) }
+        if u.template.to_u64() >= n { fail bad("template id out of range") }
+        t.uses.push(u)
+    }
+    for i in 0..rows.len() {
+        let sum: u64 = 0
+        for k in t.groups[i].from..t.groups[i].to { sum += t.uses[k].rows.to_u64() }
+        if sum > rows[i] { fail bad("more template uses than rows") }
+    }
+    let w = take(d, mut at, words * 8)?
+    done(d, at)?
+    set_len(mut t.words, words, 0u64)
+    for i in 0..words { t.words[i] = std.bytes.load_u64_le(w, i * 8) }
+    t
+}

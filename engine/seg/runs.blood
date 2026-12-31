@@ -1,0 +1,190 @@
+namespace olly.seg
+
+// Reading a row group by its runs and by rank (see format.blood), without expanding columns to rows.
+
+/// Reads a string column that has one value per run: `out.ids` gets one entry per run and not per row. Returns
+/// false when the column is not stored that way. A column without a value in the row group is.
+pub fn Segment.read_run_str(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out: StrCol) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    let runs = s.meta.groups[rg].runs.len()
+    let .Some(c) = s.chunk(rg, col) else {
+        empty_str(runs, mut out)
+        return true
+    }
+    if c.enc == Enc.Const {
+        const_str(c.value, runs, mut out)
+        return true
+    }
+    if c.enc != Enc.Derived || !by_run(c) { return false }
+    let map: Vec<u32> = []
+    let _ = decode_derived(load(s, c, mut sc)?, rows, mut out.list, mut map)?
+    if map.len() != runs + 1 { fail damaged(s, rg, col, "does not match the runs") }
+    out.ids.clear()
+    out.ids.append_copy(map)
+    out.ids.truncate(runs)
+    out.is_dict = true
+    out.present.clear()
+    out.n_present = c.present.to_u64()
+    true
+}
+
+/// `read_run_str` for `C_NUM1` and `C_NUM2`.
+pub fn Segment.read_run_u8(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let _ = rows_of(s, rg)?
+    let runs = s.meta.groups[rg].runs.len()
+    let .Some(c) = s.chunk(rg, col) else { fail damaged(s, rg, col, "chunk is missing") }
+    if c.enc == Enc.Const && c.value.len() == 1 {
+        fill_all(mut out, runs, c.value[0])
+        return true
+    }
+    if c.enc != Enc.DerivedBytes || !by_run(c) { return false }
+    let d = load(s, c, mut sc)?
+    // A value per run, and one for rows without a run, which nobody uses.
+    if d.len() != 4 + runs + 1 { fail damaged(s, rg, col, "does not match the runs") }
+    out.clear()
+    out.push_bytes(d[4..4 + runs])
+    true
+}
+
+/// True for a derived chunk that follows from the runs. Those are in the footer unless they are large.
+priv fn by_run(c: Chunk) -> bool { c.value.len() >= 4 && std.bytes.load_u32_le(c.value, 0) == C_ORDER }
+
+/// The run of every rank. Empty when there is only one run.
+pub fn Segment.read_rank_runs(s: Segment, rg: u64, mut sc: Scratch, mut out: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    let runs = s.meta.groups[rg].runs.len()
+    out.clear()
+    if runs == 1 { return }
+    let .Some(c) = s.chunk(rg, C_ORDER) else { fail damaged(s, rg, C_ORDER, "chunk is missing") }
+    if c.enc != Enc.Order { fail damaged(s, rg, C_ORDER, "wrong encoding") }
+    out.push_bytes(load(s, c, mut sc)?)
+    let hi: u8 = 0
+    for r in out { hi = if r > hi { r } else { hi } }
+    if out.len() != rows || hi.to_u64() >= runs { fail damaged(s, rg, C_ORDER, "does not match the runs") }
+}
+
+/// For every time in `at`, which ascend: the first rank whose `ts` is not below it, or the number of rows.
+pub fn Segment.rank_bounds(s: Segment, rg: u64, at: [i64], mut sc: Scratch, mut out: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    let .Some(c) = s.chunk(rg, C_TS) else { fail damaged(s, rg, C_TS, "chunk is missing") }
+    if c.enc != Enc.Time { fail damaged(s, rg, C_TS, "wrong encoding") }
+    open_chunk(s, c, mut sc)?
+    time_bounds(mut sc.z, rows, at, mut out)?
+}
+
+/// `ts` and `seq` of the rows with these ranks, which ascend.
+pub fn Segment.read_times(s: Segment, rg: u64, ranks: [u32], mut sc: Scratch, mut ts: Vec<i64>, mut seq: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    for r in ranks { if r >= rows { fail bad("row index out of range") } }
+    let .Some(a) = s.chunk(rg, C_TS) else { fail damaged(s, rg, C_TS, "chunk is missing") }
+    let .Some(b) = s.chunk(rg, C_SEQ) else { fail damaged(s, rg, C_SEQ, "chunk is missing") }
+    if a.enc != Enc.Time || b.enc != Enc.Delta { fail damaged(s, rg, C_TS, "wrong encoding") }
+    set_len(mut ts, ranks.len(), 0i64)
+    set_len(mut seq, ranks.len(), 0u64)
+    open_chunk(s, a, mut sc)?
+    pick_times(mut sc.z, rows, ranks) { k, x => ts[k] = x }?
+    open_chunk(s, b, mut sc)?
+    pick_deltas(mut sc.z, rows, ranks) { k, x => seq[k] = x }?
+}
+
+// ---- from the newest or the oldest row on ----
+
+/// A walk over the ranks of a row group from one end, which also finds the row of the ranks it returns.
+pub struct RankWalk {
+    priv desc: bool
+    /// The ranks not yet passed, and the ones to return.
+    priv left: (u64, u64)
+    priv range: (u64, u64)
+    /// Next row of each run that counts. With `desc` the row after it.
+    priv next: Vec<u32>
+    /// 1 for every run that counts. Empty before the first `take`.
+    priv hot: Vec<u8>
+    /// Run of the ranks `part_at..part_at + part.len()`.
+    priv part: Vec<u8>
+    priv part_at: u64
+}
+
+/// Starts a walk over ranks `from..to`. With `desc` it starts at the highest.
+pub fn Segment.walk_ranks(s: Segment, rg: u64, desc: bool, from: u64, to: u64) -> RankWalk fails { SegError } {
+    let rows = rows_of(s, rg)?
+    if to > rows || from > to { fail bad("row index out of range") }
+    let w = RankWalk { desc, left: (0, rows), range: (from, to), next: [], hot: [], part: [], part_at: 0 }
+    let total: u32 = 0
+    for n in s.meta.groups[rg].runs {
+        w.next.push(if desc { total + n } else { total })
+        total += n
+    }
+    w
+}
+
+/// Loads the frame of C_ORDER with `rank`.
+priv fn load_ranks(s: Segment, rg: u64, rank: u64, mut w: RankWalk, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    w.part_at = rank / FRAME_ROWS * FRAME_ROWS
+    let len = std.num.min(FRAME_ROWS, rows - w.part_at)
+    w.part.clear()
+    if w.next.len() == 1 {
+        w.part.resize_u8(len, 0)
+        return
+    }
+    let .Some(c) = s.chunk(rg, C_ORDER) else { fail damaged(s, rg, C_ORDER, "chunk is missing") }
+    if c.enc != Enc.Order { fail damaged(s, rg, C_ORDER, "wrong encoding") }
+    open_chunk(s, c, mut sc)?
+    w.part.push_bytes(lazy_get(mut sc.z, w.part_at, len)?)
+}
+
+/// Goes on until it has found `most` ranks that count, or passed all of them. A rank counts when the bit of its
+/// run is set in `runs` and the bit of its row in `rows`. An empty bitmap stands for all. Every call of one walk
+/// needs the same bitmaps. Appends the ranks and their rows.
+@overflow(wrap)
+pub fn RankWalk.take(mut w: RankWalk, s: Segment, rg: u64, runs: [u64], rows: [u64], most: u64, mut sc: Scratch, mut ranks: Vec<u32>, mut out: Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    if w.hot.len() == 0 { find_hot(s, rg, runs, rows, mut w) }
+    let (lo, hi) = w.range
+    let n: u64 = 0
+    while n < most && w.left.0 < w.left.1 && (if w.desc { w.left.1 > lo } else { w.left.0 < hi }) {
+        let rank = if w.desc { w.left.1 - 1 } else { w.left.0 }
+        if rank < w.part_at || rank >= w.part_at + w.part.len() { load_ranks(s, rg, rank, mut w, mut sc)? }
+        let end = if w.desc { std.num.max(w.part_at, lo) } else { std.num.min(w.part_at + w.part.len(), hi) }
+        let hot = w.hot.view_of()
+        let at = rank
+        let step: u64 = if w.desc { std.u64.MAX } else { 1 }
+        let last = if w.desc { end - 1 } else { end }
+        while at != last && n < most {
+            let run = w.part[at - w.part_at].to_u64()
+            // Runs that do not count need no row numbers.
+            if hot[run] != 0 {
+                let row = if w.desc { w.next[run] - 1 } else { w.next[run] }
+                w.next[run] = if w.desc { row } else { row + 1 }
+                if at >= lo && at < hi && (rows.len() == 0 || (row.to_u64() / 64 < rows.len() && bit(rows, row.to_u64()))) {
+                    ranks.push(at.to_u32())
+                    out.push(row)
+                    n += 1
+                }
+            }
+            at += step
+        }
+        if w.desc { w.left.1 = at + 1 } else { w.left.0 = at }
+    }
+}
+
+/// Marks the runs that can have a rank that counts.
+priv fn find_hot(s: Segment, rg: u64, runs: [u64], rows: [u64], mut w: RankWalk) {
+    w.hot = Vec.filled(256, 0u8)
+    let at: u64 = 0
+    for r in 0..std.num.min(w.next.len(), 256) {
+        let n = s.meta.groups[rg].runs[r].to_u64()
+        let some = rows.len() == 0
+        let k = at
+        while !some && k < at + n {
+            // Whole words first, since most are empty.
+            if k % 64 == 0 && rows[k / 64] == 0 {
+                k += 64
+                continue
+            }
+            some = bit(rows, k)
+            k += 1
+        }
+        if some && (runs.len() == 0 || bit(runs, r)) { w.hot[r] = 1 }
+        at += n
+    }
+}

@@ -1,7 +1,9 @@
 namespace olly.seg
 
-// Body templates. A token is a maximal run of `olly.core.is_token_byte` bytes. A token with an ASCII
-// digit is a variable. The template is the body with each variable replaced by the byte VAR_MARK.
+// Body templates. A token is a maximal run of `olly.core.is_token_byte` bytes. A variable is always a whole
+// token: one with an ASCII digit whose value differs between rows, or a word where many words occur
+// (merge.blood). The template is the body with each variable replaced by the byte VAR_MARK. Readers may
+// assume nothing about a variable except that it is a whole token.
 // UTF-8 text never holds VAR_MARK. A row group with a body that does is stored as plain strings.
 
 /// Stands for one variable inside a template.

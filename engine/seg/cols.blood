@@ -53,6 +53,24 @@ pub struct BoolCol {
     pub n_present: u64 = 0
 }
 
+/// String column whose values are a common prefix, which does not end in a digit, and a number.
+pub struct NumberCol {
+    pub prefix: Vec<u8> = []
+    /// One per row that has a value, in row order.
+    pub vals: Vec<u64> = []
+    pub present: Vec<u64> = []
+    /// Rows with a value before each word of `present`.
+    pub before: Vec<u32> = []
+}
+
+/// Index in `vals` of the value of row `i`, or of the first one after it. `i` may be the number of rows.
+@inline
+@overflow(wrap)
+pub fn NumberCol.rank(c: NumberCol, i: u64) -> u64 {
+    if i >> 6 >= c.present.len() { return c.vals.len() }
+    c.before[i >> 6].to_u64() + (c.present[i >> 6] & ((1u64 << (i & 63)) - 1)).popcount()
+}
+
 /// Column of 8-byte ids (`span_id`, `parent_id`). Row `i` is `data[i * 8..i * 8 + 8]`, zeros when missing.
 pub struct IdCol {
     pub data: Vec<u8> = []
@@ -108,9 +126,9 @@ pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
 // Chunk bytes after decompression. `rows` and `np` (rows with a value) come from the footer.
 // [bitmap] is present only when np < rows.
 //   Ints    [bitmap] ints(np), values biased
-//   Delta   head: u8, first: u64, ints(rows - 1) of the steps from one value to the next.
-//           head = power of ten (0, 3 or 6) that `first` and the steps are multiplied by, plus
-//           SIGNED_STEPS when the steps are zigzag coded (without it no step is negative)
+//   Delta   signed: u8, u64 values of rows 0, FRAME_ROWS, 2 * FRAME_ROWS, ..., ints(rows - 1) of the steps
+//           from one value to the next. The steps are zigzag coded when `signed` is 1, else none is negative.
+//   Time, Minutes  see times.blood
 //   Bytes   rows bytes
 //   Float   [bitmap] ints(np) of the f64 bits, with base 0
 //   Decimal [bitmap] scale: u8 (0..=4), n: u32, n * (position: u32, f64 bits: u64), ints(np), biased.
@@ -119,31 +137,40 @@ pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
 //   Bool    [bitmap] bitmap over rows with the values
 //   Fixed8  [bitmap] np * 8 bytes
 //   Trace   n: u32, n * 16 bytes, ints(rows) of entry indexes (n = none)
-//   Dict    n: u32, list(n), ints(rows) of entry indexes (n = none)
+//   Dict    n: u32, list(n), ints(n + 1) of the rows per entry, ints(rows) of entry indexes (n = none)
+//   Order   rows bytes: the run of each row in (ts, seq) order
 //   Derived column: u32, n: u32, list(n), m: u32, ints(m). The other column has a Dict chunk with m - 1
 //           entries in the same row group. A row with entry index i there has entry index ints[i] here.
+//           With C_ORDER as the other column, m - 1 is the number of runs and i is the run of the row.
 //   DerivedBytes  column: u32, then m bytes. Like Derived for a byte column: byte i is the value itself.
 //   Plain   [bitmap] list(np)
 //   Prefixed [bitmap] prefix, list(np). Each value is the prefix followed by its entry.
 //   Numbered [bitmap] prefix, ints(np). Each value is the prefix followed by the integer in decimal.
 //           A prefix is its length (u32, at most MAX_PREFIX) and its bytes.
+//   Ipv4     [bitmap] four planes of np bytes. Each value is the canonical text of an IPv4 address.
 //   Split    [bitmap] n: u32, list(n) of templates, ints(np) of template indexes, vars (see slots.blood)
-//   Parents  [bitmap] n: u32, n * 8 bytes, ints(np) of codes. Code 0: the next of the n listed ids.
+//   Parents  [bitmap] n: u32, n * 8 bytes, ends(np) counting the codes that are 0, ints(np) of codes.
+//           Code 0: the next of the n listed ids.
 //           Else code - 1 = zigzag(row - other), and the id is the span id of row `other`.
 //   Templates            n: u32, list(n)
 //   Vars                 vars (see slots.blood), for C_BODY and C_BODY_IDS of the same row group
 //   TemplateIds          ints(rows) of template indexes (template count = none)
-// list(n) is ints(n) of entry lengths, then the entry bytes.
+// list(n) is ints(n) of entry lengths, ends(n) of the entries, then the entry bytes.
 
 /// Bounds what a small damaged chunk can expand to.
 priv const MAX_PREFIX: u64 = 256
-priv const SIGNED_STEPS: u8 = 0x80
 
-priv fn put_list(mut out: Vec<u8>, l: StrList, mut tmp: Vec<u64>) {
+priv fn put_list(mut out: Vec<u8>, l: StrList, mut tmp: Vec<u64>, mut cuts: Vec<Cut>) {
     tmp.clear()
     for e in 0..l.len() { tmp.push((l.offs[e + 1] - l.offs[e]).to_u64()) }
-    put_ints(mut out, tmp)
+    put_lens(mut out, tmp, mut cuts)
     out.push_bytes(l.data)
+}
+
+/// Writes the part of list(n) before the entry bytes.
+priv fn put_lens(mut out: Vec<u8>, lens: [u64], mut cuts: Vec<Cut>) {
+    put_ints(mut out, lens, mut cuts)
+    put_ends(mut out, lens.len()) { i => lens[i] }
 }
 
 priv fn get_list(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
@@ -160,6 +187,7 @@ priv fn get_list(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegErro
 
 priv fn get_list_inner(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
     get_u32s(d, mut at, n, 0xFFFF_FFFF, mut out.offs)?
+    let _ = take(d, mut at, frames_in(n) * 4)?
     let total: u64 = 0
     for i in 0..n {
         let len = out.offs[i].to_u64()
@@ -342,6 +370,7 @@ priv fn decode_parents(d: [u8], rows: u64, np: u64, spans: IdCol, mut out: IdCol
     get_present(d, mut at, rows, np, mut out.present)?
     let n = take_u32(d, mut at)?
     let list = take(d, mut at, n * 8)?
+    let _ = take(d, mut at, frames_in(np) * 4)?
     let codes: Vec<u64> = []
     get_ints(d, mut at, np, 0, mut codes)?
     done(d, at)?
@@ -387,6 +416,7 @@ priv fn decode_dict(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegErr
     let n = take_u32(d, mut at)?
     if n > rows { fail bad("more dictionary entries than rows") }
     get_list(d, mut at, n, mut out.list)?
+    let _ = ints_head(d, mut at, n + 1)?
     get_u32s(d, mut at, rows, n, mut out.ids)?
     done(d, at)?
     out.is_dict = true
@@ -429,12 +459,15 @@ priv fn map_ids(from: StrCol, map: [u32], np: u64, mut out: StrCol) fails { SegE
 @inline
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-/// Decodes the string encodings without a dictionary: Plain, Prefixed, Numbered and Split.
+/// Decodes the string encodings without a dictionary: Plain, Prefixed, Numbered, Ipv4 and Split.
 priv fn decode_flat(enc: Enc, d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegError } {
     let at: u64 = 0
     get_present(d, mut at, rows, np, mut out.present)?
     if enc == Enc.Plain {
         get_list(d, mut at, np, mut out.list)?
+    } else if enc == Enc.Ipv4 {
+        list_clear(mut out.list)
+        get_ipv4(take(d, mut at, np * 4)?, np, mut out.list)
     } else if enc == Enc.Split {
         get_split(d, mut at, np, mut out.list)?
     } else {
@@ -469,6 +502,24 @@ priv fn decode_flat(enc: Enc, d: [u8], rows: u64, np: u64, mut out: StrCol) fail
     out.n_present = np
 }
 
+priv fn decode_numbers(d: [u8], rows: u64, np: u64, mut out: NumberCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    let prefix = take_bytes(d, mut at)?
+    if prefix.len() > MAX_PREFIX { fail bad("prefix is too long") }
+    if prefix.len() > 0 && is_digit(prefix[prefix.len() - 1]) { fail bad("prefix ends in a digit") }
+    out.prefix.clear()
+    out.prefix.push_bytes(prefix)
+    get_ints(d, mut at, np, 0, mut out.vals)?
+    done(d, at)?
+    out.before.clear()
+    let n: u32 = 0
+    for w in out.present {
+        out.before.push(n)
+        n += w.popcount().to_u32()
+    }
+}
+
 priv fn get_prefixed(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: StrList) fails { SegError } {
     let tails = StrList.new()
     get_list(d, mut at, n, mut tails)?
@@ -489,12 +540,15 @@ priv fn get_split(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegErr
     let ids: Vec<u32> = []
     get_u32s(d, mut at, n, count, mut ids)?
     let vars = StrList.new()
-    let plan = plan_new()
-    get_vars(d, mut at, templates, ids, mut plan, mut StrList.new(), mut vars)?
-    if plan.uses[count] != 0 { fail bad("value without a template") }
+    get_vars(d, mut at, count, ids, mut slots_new(), mut StrList.new(), mut vars)?
     // Every mark of a template is replaced, so this is a little too much.
     let total = vars.data.len()
-    for e in 0..count { total += plan.uses[e] * templates.entry(e).len() }
+    for e in ids {
+        if e.to_u64() == count { fail bad("value without a template") }
+        total += templates.entry(e.to_u64()).len()
+    }
+    // The marks in the templates decide how many variables are taken.
+    first_vars(templates, ids, vars.len(), mut [])?
     check_list_size(total)?
     list_clear(mut out)
     out.data.reserve_u8(total)
@@ -535,6 +589,54 @@ priv fn get_numbered(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: StrLis
         out.offs.push(end.to_u32())
     }
     out.data.truncate(end)
+}
+
+/// The bytes of a canonical IPv4 address: four numbers up to 255 without leading zeros.
+@overflow(wrap)
+priv fn ipv4_of(x: [u8]) -> Option<u32> {
+    let ip: u32 = 0
+    let at: u64 = 0
+    for k in 0u32..4 {
+        if k > 0 {
+            if at >= x.len() || x[at] != '.' { return .None }
+            at += 1
+        }
+        let from = at
+        let v: u32 = 0
+        while at < x.len() && at - from < 3 && is_digit(x[at]) {
+            v = v * 10 + (x[at] - '0').to_u32()
+            at += 1
+        }
+        if at == from || v > 255 || (at - from > 1 && x[from] == '0') { return .None }
+        ip |= v << (k * 8)
+    }
+    if at == x.len() { .Some(ip) } else { .None }
+}
+
+/// Appends the text of an address to `out`. Its first number is in the lowest byte of `ip`.
+@overflow(wrap)
+priv fn push_ipv4(mut out: Vec<u8>, ip: u32) {
+    // Four times three digits and a dot. Every store writes four bytes.
+    let at = out.len()
+    out.resize_u8(at + 20, 0)
+    let dst = out.slice_mut(at, at + 20)
+    let end: u64 = 0
+    for k in 0u32..4 {
+        let text = SHORT_NUMBERS[((ip >> (k * 8)) & 255).to_u64()]
+        std.bytes.store_u32_le_slice(mut dst, end, text)
+        end += (text >> 24).to_u64()
+        dst[end] = '.'
+        end += 1
+    }
+    out.truncate(at + end - 1)
+}
+
+priv fn get_ipv4(p: [u8], n: u64, mut out: StrList) {
+    for i in 0..n {
+        let ip = p[i].to_u32() | (p[n + i].to_u32() << 8) | (p[2 * n + i].to_u32() << 16) | (p[3 * n + i].to_u32() << 24)
+        push_ipv4(mut out.data, ip)
+        out.offs.push(out.data.len().to_u32())
+    }
 }
 
 /// Digits of the largest u64.
@@ -611,21 +713,9 @@ priv fn empty_str(rows: u64, mut out: StrCol) {
 @inline
 priv fn zigzag(d: u64) -> u64 { (d << 1) ^ (d.to_i64() >> 63).to_u64() }
 
-/// The largest factor of 1, 1000 and 1,000,000 that divides every value, as a power of ten.
-priv fn time_scale(xs: [i64]) -> u8 {
-    let e: u8 = 6
-    for x in xs {
-        if e == 6 && x % 1_000_000 != 0 { e = 3 }
-        if e == 3 && x % 1000 != 0 { return 0 }
-    }
-    e
-}
-
-priv fn time_factor(e: u8) -> u64 { if e == 6 { 1_000_000 } else if e == 3 { 1000 } else { 1 } }
-
 /// Writes the head of a Delta chunk and leaves the stored steps in `steps`.
 @overflow(wrap)
-priv fn delta_steps(mut out: Vec<u8>, xs: [u64], scale: u8, mut steps: Vec<u64>) {
+priv fn delta_steps(mut out: Vec<u8>, xs: [u64], mut steps: Vec<u64>) {
     let signed = false
     for i in 1..xs.len() { if (xs[i] - xs[i - 1]).to_i64() < 0 { signed = true } }
     steps.clear()
@@ -633,27 +723,10 @@ priv fn delta_steps(mut out: Vec<u8>, xs: [u64], scale: u8, mut steps: Vec<u64>)
         let d = xs[i] - xs[i - 1]
         steps.push(if signed { zigzag(d) } else { d })
     }
-    out.push_byte(scale | (if signed { SIGNED_STEPS } else { 0 }))
-    out.push_u64_le(xs[0])
-}
-
-/// Decodes a Delta chunk of a non-empty column.
-@overflow(wrap)
-priv fn decode_deltas<T: std.Copy + Stored>(d: [u8], rows: u64, mut out: Vec<T>, bits: (T) -> u64) fails { SegError } {
-    if rows == 0 { fail bad("empty row group") }
-    let at: u64 = 0
-    let head = take_u8(d, mut at)?
-    let scale = head & ~SIGNED_STEPS
-    if scale != 0 && scale != 3 && scale != 6 { fail bad("bad time scale") }
-    let factor = time_factor(scale)
-    let acc = take_u64(d, mut at)?
-    get_ints(d, mut at, rows - 1, 0, mut out)?
-    done(d, at)?
-    set_len(mut out, rows, Stored.of<T>(0))
-    let signed = head & SIGNED_STEPS != 0
-    for i in 0..rows {
-        let z = bits(out[i])
-        out[i] = Stored.of<T>(acc * factor)
-        acc += if signed { (z >> 1) ^ (0 - (z & 1)) } else { z }
+    out.push_byte(if signed { 1 } else { 0 })
+    let i: u64 = 0
+    while i < xs.len() {
+        out.push_u64_le(xs[i])
+        i += FRAME_ROWS
     }
 }

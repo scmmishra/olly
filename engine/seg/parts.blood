@@ -1,0 +1,376 @@
+namespace olly.seg
+
+// A chunk in the file is a table of parts, then the parts. Each part is a run of the raw bytes of the
+// chunk that is compressed on its own, so a reader can expand only the parts it needs. The layouts in
+// cols.blood speak about raw bytes and know nothing of parts.
+//
+// Table: n: varint, then per part: raw length * 2 + padded: varint, stored length: varint. A part with equal
+// lengths is stored as it is. Any other is a zstd frame without its header, which follows from the raw length.
+// A padded part has PAD zero bytes in front of its raw bytes inside the frame. The zstd encoder at hand uses
+// entropy coding only in blocks where it finds a repeat, and the zeros are one.
+// The checksum of a chunk is in the footer and covers the table and all parts.
+
+/// A place in the raw bytes where a new part starts. With `unit` above 0 the writer may cut that part
+/// again every `unit` bytes, so that a reader of a few values expands little.
+@derive(Copy, Eq, Show)
+priv struct Cut {
+    at: u64
+    unit: u64
+}
+
+/// Values per frame. The size and the speed of zstd hardly change down to this many.
+priv const FRAME_ROWS: u64 = 2048
+/// Text is cut into frames of this many bytes.
+priv const FRAME_TEXT: u64 = 16_384
+/// A part that takes fewer bytes than this is not cut into frames: all of it is read quickly.
+priv const MIN_FRAMED: u64 = 2048
+priv const PAD: u64 = 32
+/// Shorter parts are not worth a second try with padding.
+priv const MIN_PADDED: u64 = 128
+
+priv fn frame_options(n: u64) -> std.compress.zstd.EncodeOptions {
+    // The chunk checksum covers the frame, so the frame carries none.
+    std.compress.zstd.EncodeOptions { window_log: std.compress.zstd.ONESHOT_WINDOW_LOG, checksum: false, content_size: .Some(n) }
+}
+
+// ---- writing ----
+
+/// Buffers for writing the parts of one chunk.
+priv struct Packer {
+    zs: std.compress.zstd.CompressScratch
+    body: Vec<u8>
+    frame: Vec<u8>
+    head: Vec<u8>
+    padded: Vec<u8>
+    /// Raw length * 2 + padded, and stored length of each part so far.
+    lens: Vec<(u64, u64)>
+}
+
+priv fn packer_new() -> Packer { Packer { zs: std.compress.zstd.CompressScratch.new(), body: [], frame: [], head: [], padded: [], lens: [] } }
+
+/// Appends `raw` to `buf` as a table and parts. `cuts` are ascending.
+priv fn pack(mut p: Packer, raw: [u8], cuts: [Cut], mut buf: Vec<u8>) {
+    p.body.clear()
+    p.lens.clear()
+    let from = Cut { at: 0, unit: 0 }
+    for c in cuts {
+        pack_range(mut p, raw[from.at..c.at], from.unit)
+        from = c
+    }
+    pack_range(mut p, raw[from.at..], from.unit)
+    put_varint(mut buf, p.lens.len())
+    for (a, b) in p.lens {
+        put_varint(mut buf, a)
+        put_varint(mut buf, b)
+    }
+    buf.push_bytes(p.body)
+}
+
+priv fn pack_range(mut p: Packer, raw: [u8], unit: u64) {
+    if raw.len() == 0 { return }
+    if unit == 0 || raw.len() * 2 <= unit * 3 || !worth_frames(raw) {
+        pack_one(mut p, raw)
+        return
+    }
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + unit, raw.len())
+        pack_one(mut p, raw[at..end])
+        at = end
+    }
+}
+
+/// False for bytes that shrink to little, and for random bytes, which are stored raw anyway.
+priv fn worth_frames(raw: [u8]) -> bool {
+    // Every fourth byte gives a good guess.
+    let counts: [u32; 256] = [0; 256]
+    let n = raw.len() / 4
+    for i in 0..n { counts[raw[i * 4].to_u64()] += 1 }
+    let cost = part_cost(counts)
+    cost * 4 >= MIN_FRAMED && cost * 32 < n * 31
+}
+
+priv fn pack_one(mut p: Packer, raw: [u8]) {
+    if pack_frame(mut p, raw, raw.len(), 0) { return }
+    if raw.len() >= MIN_PADDED && shrinks(raw) {
+        let padded = std.mem.take(mut p.padded)
+        padded.clear()
+        padded.resize_u8(PAD, 0)
+        padded.push_bytes(raw)
+        let ok = pack_frame(mut p, padded, raw.len(), 1)
+        p.padded = padded
+        if ok { return }
+    }
+    p.body.push_bytes(raw)
+    // Raw parts side by side are one part.
+    let k = p.lens.len()
+    if k > 0 && p.lens[k - 1].0 == p.lens[k - 1].1 * 2 {
+        p.lens[k - 1] = (p.lens[k - 1].0 + raw.len() * 2, p.lens[k - 1].1 + raw.len())
+    } else {
+        p.lens.push((raw.len() * 2, raw.len()))
+    }
+}
+
+/// Adds `d`, which stands for `len` raw bytes, as a frame. Returns false, with nothing added, when it does not shrink.
+priv fn pack_frame(mut p: Packer, d: [u8], len: u64, padded: u64) -> bool {
+    let opts = frame_options(d.len())
+    p.frame.clear()
+    let _ = std.compress.zstd.compress_options_with_scratch_into(d, opts, mut p.zs, mut p.frame)
+    p.head.clear()
+    std.compress.zstd.write_frame_header(opts, 0, true, mut p.head)
+    let head = p.head.len()
+    if p.frame.len() >= len + head || !p.frame.view_of().starts_with(p.head) { return false }
+    p.lens.push((len * 2 + padded, p.frame.len() - head))
+    p.body.push_bytes(p.frame.view_range(head, p.frame.len()))
+    true
+}
+
+/// True when entropy coding alone saves a few percent.
+priv fn shrinks(raw: [u8]) -> bool {
+    let counts: [u32; 256] = [0; 256]
+    count_bytes(raw, mut counts)
+    part_cost(counts) * 32 < raw.len() * 31
+}
+
+/// Bytes that a part takes besides its entropy: its place in the table and the headers of its blocks.
+priv const PART_BYTES: u64 = 8
+
+/// Drops the cuts between parts whose bytes are so alike that a part of its own costs more than it saves.
+/// It does not see repeated strings, so it is for the many short streams of variables only.
+priv fn join_parts(raw: [u8], mut cuts: Vec<Cut>) {
+    if cuts.len() == 0 { return }
+    let first: [u32; 256] = [0; 256]
+    count_bytes(raw[0..cuts[0].at], mut first)
+    let cost = part_cost(first)
+    let kept: u64 = 0
+    for k in 0..cuts.len() {
+        let from = cuts[k].at
+        let to = if k + 1 < cuts.len() { cuts[k + 1].at } else { raw.len() }
+        let next: [u32; 256] = [0; 256]
+        count_bytes(raw[from..to], mut next)
+        let next_cost = part_cost(next)
+        let both = next
+        for i in 0u64..256 { both[i] += first[i] }
+        let both_cost = part_cost(both)
+        if both_cost <= cost + next_cost + PART_BYTES {
+            first = both
+            cost = both_cost
+            if kept > 0 { cuts[kept - 1].unit = std.num.max(cuts[kept - 1].unit, cuts[k].unit) }
+        } else {
+            cuts[kept] = cuts[k]
+            kept += 1
+            first = next
+            cost = next_cost
+        }
+    }
+    cuts.truncate(kept)
+}
+
+priv fn count_bytes(d: [u8], mut counts: [u32; 256]) {
+    for c in d { counts[c.to_u64()] += 1 }
+}
+
+/// About the size of bytes with these counts after zstd, when nothing repeats: as they are, or with a
+/// Huffman table of half a byte per symbol.
+priv fn part_cost(counts: [u32; 256]) -> u64 {
+    let n: u64 = 0
+    let symbols: u64 = 0
+    let sum = 0.0f64
+    for c in counts {
+        if c == 0 { continue }
+        n += c.to_u64()
+        symbols += 1
+        sum += if c < 1024 { C_LOG_C[c.to_u64()] } else { c.to_f64() * std.f64.log2(c.to_f64()) }
+    }
+    if n == 0 { return 0 }
+    std.num.min(n, ((n.to_f64() * std.f64.log2(n.to_f64()) - sum) / 8.0).to_u64() + symbols / 2)
+}
+
+/// c * log2(c).
+priv const C_LOG_C: [f64; 1024] = c_log_c()
+
+priv fn c_log_c() -> [f64; 1024] {
+    let t: [f64; 1024] = [0.0; 1024]
+    for c in 1u64..1024 { t[c] = c.to_f64() * std.f64.log2(c.to_f64()) }
+    t
+}
+
+priv fn put_varint(mut out: Vec<u8>, x: u64) {
+    let v = x
+    while v >= 128 {
+        out.push_byte((v & 127).to_u8() | 128)
+        v >>= 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+// ---- reading ----
+
+@derive(Copy)
+priv struct Part {
+    raw_at: u64
+    raw_len: u64
+    /// Offset in `Lazy.stored`.
+    at: u64
+    len: u64
+    padded: bool
+    ready: bool
+}
+
+/// One chunk that is expanded part by part.
+priv struct Lazy {
+    stored: std.bytes.Bytes
+    /// Bytes of the file from offset `held_at` on, see `hold_columns`. Empty when nothing is held.
+    held: std.bytes.Bytes
+    held_at: u64
+    parts: Vec<Part>
+    /// Raw bytes. Only those of ready parts are filled in.
+    raw: Vec<u8>
+    raw_len: u64
+    /// Part of the last read. The next one mostly wants the same.
+    last: u64
+    frame: Vec<u8>
+    out: Vec<u8>
+    zs: std.compress.zstd.DecompressScratch
+}
+
+priv fn lazy_new() -> Lazy {
+    Lazy {
+        stored: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), held_at: 0, parts: [], raw: [], raw_len: 0, last: 0, frame: [], out: []
+        zs: std.compress.zstd.DecompressScratch.new()
+    }
+}
+
+/// Starts to read the chunk at `stored[from..to]`, whose checksum was checked.
+priv fn lazy_start(mut z: Lazy, from: u64, to: u64, raw_len: u64) fails { SegError } {
+    z.parts.clear()
+    z.last = 0
+    z.raw_len = 0
+    let d = z.stored.view_range(from, to)
+    let at: u64 = 0
+    let n = take_varint(d, mut at)?
+    if n > d.len() { fail bad("more parts than bytes") }
+    let raw_at: u64 = 0
+    let stored_at: u64 = 0
+    for _ in 0..n {
+        let head = take_varint(d, mut at)?
+        let a = head / 2
+        let b = take_varint(d, mut at)?
+        if a == 0 || b > a || a > raw_len - raw_at || b > d.len() - stored_at { fail bad("impossible part") }
+        z.parts.push(Part { raw_at, raw_len: a, at: stored_at, len: b, padded: head % 2 == 1, ready: false })
+        raw_at += a
+        stored_at += b
+    }
+    if raw_at != raw_len || stored_at != d.len() - at { fail bad("chunk length mismatch") }
+    for i in 0..z.parts.len() { z.parts[i].at += from + at }
+    z.raw_len = raw_len
+}
+
+/// Starts to read raw bytes that are in memory.
+priv fn lazy_bytes(mut z: Lazy, d: [u8]) {
+    z.parts.clear()
+    z.last = 0
+    z.raw.clear()
+    z.raw.push_bytes(d)
+    z.raw_len = d.len()
+    if d.len() > 0 { z.parts.push(Part { raw_at: 0, raw_len: d.len(), at: 0, len: d.len(), padded: false, ready: true }) }
+}
+
+priv fn take_varint(d: [u8], mut at: u64) -> u64 fails { SegError } {
+    let v: u64 = 0
+    for shift in 0u64..5 {
+        let b = take_u8(d, mut at)?.to_u64()
+        v |= (b & 127) << (shift * 7)
+        if b < 128 { return v }
+    }
+    fail bad("bad part length")
+}
+
+/// Expands all parts and returns the raw bytes.
+priv fn lazy_all(mut z: Lazy) -> [u8] from { z } fails { SegError } {
+    if z.parts.all({ p => p.ready }) && z.raw.len() == z.raw_len { return z.raw.view_of() }
+    z.raw.clear()
+    for i in 0..z.parts.len() {
+        let p = z.parts[i]
+        z.parts[i].ready = true
+        let src = z.stored.view_range(p.at, p.at + p.len)
+        if p.len == p.raw_len {
+            z.raw.push_bytes(src)
+        } else if p.padded {
+            z.out.clear()
+            expand(mut z.zs, src, p.raw_len + PAD, mut z.frame, mut z.out)?
+            z.raw.push_bytes(z.out.view_range(PAD, PAD + p.raw_len))
+        } else {
+            expand(mut z.zs, src, p.raw_len, mut z.frame, mut z.raw)?
+        }
+    }
+    z.raw.view_of()
+}
+
+/// Appends the `raw_len` bytes of a compressed part to `out`. `frame` is scratch space.
+priv fn expand(mut zs: std.compress.zstd.DecompressScratch, stored: [u8], raw_len: u64, mut frame: Vec<u8>, mut out: Vec<u8>) fails { SegError } {
+    frame.clear()
+    std.compress.zstd.write_frame_header(frame_options(raw_len), 0, true, mut frame)
+    frame.push_bytes(stored)
+    let r = try std.compress.zstd.decompress_with_scratch_into(frame, raw_len, mut zs, mut out)
+    if !(r == .Ok(raw_len)) { fail bad("chunk does not decompress") }
+}
+
+/// Raw bytes `from..from + len`. Expands the parts that hold them.
+priv fn lazy_get(mut z: Lazy, from: u64, len: u64) -> [u8] from { z } fails { SegError } {
+    if from > z.raw_len || len > z.raw_len - from { fail bad("chunk is too short") }
+    if len > 0 && !in_ready_part(z, from, len) { lazy_need(mut z, from, from + len)? }
+    if z.raw.len() < z.raw_len { z.raw.resize_u8(z.raw_len, 0) }
+    z.raw.view_range(from, from + len)
+}
+
+@inline
+priv fn in_ready_part(z: Lazy, from: u64, len: u64) -> bool {
+    let p = z.parts[z.last]
+    p.ready && from >= p.raw_at && from + len <= p.raw_at + p.raw_len
+}
+
+priv fn lazy_need(mut z: Lazy, from: u64, to: u64) fails { SegError } {
+    if z.raw.len() < z.raw_len { z.raw.resize_u8(z.raw_len, 0) }
+    // The last part that starts at or before `from`.
+    let lo: u64 = 0
+    let hi = z.parts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if z.parts[mid].raw_at <= from { lo = mid } else { hi = mid }
+    }
+    z.last = lo
+    while lo < z.parts.len() && z.parts[lo].raw_at < to {
+        if !z.parts[lo].ready { load_part(mut z, lo)? }
+        lo += 1
+    }
+}
+
+priv fn load_part(mut z: Lazy, i: u64) fails { SegError } {
+    let p = z.parts[i]
+    let src = z.stored.view_range(p.at, p.at + p.len)
+    if p.len == p.raw_len {
+        z.raw.items.copy_from_slice(p.raw_at, src, 0, p.raw_len)
+    } else {
+        z.out.clear()
+        let pad = if p.padded { PAD } else { 0 }
+        expand(mut z.zs, src, pad + p.raw_len, mut z.frame, mut z.out)?
+        z.raw.items.copy_from_slice(p.raw_at, z.out, pad, p.raw_len)
+    }
+    z.parts[i].ready = true
+}
+
+priv fn lazy_u8(mut z: Lazy, mut at: u64) -> u8 fails { SegError } {
+    at += 1
+    lazy_get(mut z, at - 1, 1)?[0]
+}
+
+priv fn lazy_u32(mut z: Lazy, mut at: u64) -> u64 fails { SegError } {
+    at += 4
+    std.bytes.load_u32_le(lazy_get(mut z, at - 4, 4)?, 0).to_u64()
+}
+
+priv fn lazy_u64(mut z: Lazy, mut at: u64) -> u64 fails { SegError } {
+    at += 8
+    std.bytes.load_u64_le(lazy_get(mut z, at - 8, 8)?, 0)
+}

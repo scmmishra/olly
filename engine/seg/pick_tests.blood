@@ -1,0 +1,200 @@
+namespace olly.seg
+
+// Fetching a few rows, from row groups large enough to be cut into frames.
+
+/// Row `i` of a row group in which every encoding occurs. Values depend on `i` alone.
+priv fn wide_rec(i: u64) -> olly.core.Record {
+    let x = std.hash.mix64(i)
+    let r = olly.core.Record { ts: 1_760_000_000_000_000_000 + (i * 1_000_003).to_i64() + (x % 9000).to_i64(), num1: (x % 5).to_u8(), num2: (x % 200).to_u8() }
+    r.dur = ((x >> 8) % (50u64 << (x % 34))).to_i64()
+    r.service = if x % 97 == 0 { "" } else { "svc-${x % 7}" }
+    r.name = "level ${x % 5}"
+    if i % 3 != 0 {
+        r.trace_id = le8(std.hash.mix64(i / 9))
+        r.trace_id.push_bytes(le8(i / 9 + 1))
+        r.span_id = le8(x | 1)
+    }
+    if i % 3 == 2 { r.parent_id = le8(if i % 5 == 0 { x + 1 } else { std.hash.mix64(i - 1) | 1 }) }
+    r.body = if i % 50 == 1 { "note ${"word ".repeat(x % 40)}" } else { slot_body(i) }
+    let put = [("zone", "z${x % 5 % 3}"), ("pod", "pod-${x % 11}"), ("node", "node-${x % 11 % 4}"), ("many", "many ${x % 5000} and more"), ("ip", ip_text(i)), ("path", "/api/v${x % 3}/item/${x % 100_000}/${std.enc.hex_str(le8(x))}")]
+    for (k, v) in put { r.attrs.push(str_attr(k, v)) }
+    if x % 4 != 0 { r.attrs.push(str_attr("user", "usr_${x % 9_000_000}")) }
+    if x % 5 != 0 { r.attrs.push(str_attr("pre", "p-${"q".repeat(x % 9)}${x % 1000}z")) }
+    if x % 2 == 0 { r.attrs.push(str_attr("free", "Ω${"r".repeat(x % 11)}${std.text.show(x % 26)}$x")) }
+    r.attrs.push(olly.core.Attr { key: "big", val: olly.core.Value.Int((x >> (x % 60)).to_i64()) })
+    if x % 3 == 0 { r.attrs.push(olly.core.Attr { key: "small", val: olly.core.Value.Int((x % 400).to_i64() - 200) }) }
+    r.attrs.push(olly.core.Attr { key: "dec", val: olly.core.Value.Float(if x % 900 == 0 { 0.0 / 0.0 } else { (x % 500_000).to_f64() / 1000.0 }) })
+    if x % 7 != 0 { r.attrs.push(olly.core.Attr { key: "raw", val: olly.core.Value.Float((x % 1000).to_f64() / 7.0) }) }
+    if x % 6 != 0 { r.attrs.push(olly.core.Attr { key: "ok", val: olly.core.Value.Bool(x % 12 < 6) }) }
+    r
+}
+
+priv fn write_wide(path: str, n: u64) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let recs: Vec<olly.core.Record> = Vec.from_fn(n) { i => wide_rec(i) }
+    let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 7)]
+    let _ = write_segment(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX)?
+    expected(bufs, std.i64.MIN, std.i64.MAX)
+}
+
+test "picked rows of a large row group equal the rows written" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let n = 1 + t.pick(9000)
+        let want = write_wide("/w.seg", n)?
+        let s = Segment.open("/w.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        let row_of = rank_rows(s, 0)?
+        for _ in 0..12 {
+            // A block of neighbours, or rows from everywhere, in any order.
+            let from = t.pick(n)
+            let near = t.bool()
+            let ranks: Vec<u32> = []
+            for _ in 0..1 + t.pick(120) {
+                let r = (if near { (from + t.pick(130)) % n } else { t.pick(n) }).to_u32()
+                if !ranks.contains(r) { ranks.push(r) }
+            }
+            let rows = [row_of[r.to_u64()] for r in ranks]
+            let got = s.materialize(0, rows, mut sc)?
+            assert got.len() == rows.len()
+            for k in 0..rows.len() { assert same_record(got[k], want[ranks[k].to_u64()]) }
+            // The same in parts, each with some of the columns.
+            let whole: Vec<olly.core.Record> = Vec.from_fn(rows.len()) { _ => olly.core.Record { ts: 0 } }
+            let parts = s.split_columns(0, 1 + t.pick(6))
+            for p in 0..parts.len() {
+                let k: u64 = 0
+                for r in move s.materialize_at(0, rows, ranks, parts[p], mut sc)? {
+                    if p == 0 { whole[k] = r } else { join_columns(mut whole[k], move r) }
+                    k += 1
+                }
+            }
+            for k in 0..rows.len() { assert same_record(whole[k], got[k]) }
+        }
+    }
+}
+
+test "whole columns of a large row group equal the rows written" {
+    provide { std.sys.MemFs } {
+        let want = write_wide("/w.seg", 7000)?
+        let s = Segment.open("/w.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        let met: Vec<Enc> = [c.enc for c in s.meta.groups[0].chunks]
+        for e in [Enc.Delta, Enc.Ints, Enc.Decimal, Enc.Float, Enc.Bool, Enc.Trace, Enc.Fixed8, Enc.Parents, Enc.Dict, Enc.Derived, Enc.DerivedBytes, Enc.Bytes, Enc.Ipv4, Enc.Split, Enc.Numbered, Enc.Templates, Enc.Vars, Enc.Order] {
+            assert met.contains(e)
+        }
+        let ts: Vec<i64> = []
+        s.read_ts(0, mut sc, mut ts)?
+        let dur = IntCol {}
+        s.read_int(0, C_DUR, mut sc, mut dur)?
+        let parent = IdCol {}
+        s.read_id(0, C_PARENT, mut sc, mut parent)?
+        let body = BodyCol.new()
+        s.read_body(0, mut sc, mut body)?
+        let all = StrList.new()
+        body.append_all(mut all)
+        let row_of = rank_rows(s, 0)?
+        for i in 0..want.len() {
+            let r = row_of[i].to_u64()
+            assert ts[r] == want[i].ts && dur.vals[r] == want[i].dur && all.entry(r).eq(want[i].body)
+            assert bit(parent.present, r) == (want[i].parent_id.len() == 8)
+            if bit(parent.present, r) { assert parent.data.view_range(r * 8, r * 8 + 8).eq(want[i].parent_id) }
+        }
+        for a in 0..s.meta.attrs.len() {
+            let ty = s.meta.attrs[a].ty
+            let col = C_ATTRS + a.to_u32()
+            let text = StrCol.new()
+            let nums = FloatCol {}
+            if ty == olly.core.T_STR { s.read_str(0, col, mut sc, mut text)? } else if ty == olly.core.T_FLOAT { s.read_float(0, col, mut sc, mut nums)? } else { continue }
+            for i in 0..want.len() {
+                let r = row_of[i].to_u64()
+                match attr_of(want[i], s.meta.attrs[a]) {
+                    .Some(.Str(x)) => assert (text.get(r) is .Some(y)) && y.eq(x)
+                    .Some(.Float(x)) => assert bit(nums.present, r) && std.f64.to_bits(nums.vals[r]) == std.f64.to_bits(x)
+                    _ => assert if ty == olly.core.T_STR { text.get(r).is_none() } else { !bit(nums.present, r) }
+                }
+            }
+        }
+    }
+}
+
+/// The file with chunk `at` of row group 0 replaced by one with these stored bytes, all checksums valid.
+priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], raw_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    std.sys.Fs.write("/base.seg", file.clone())?
+    let s = Segment.open("/base.seg")?
+    let Segment { meta, fd, .. } = s
+    std.sys.Fs.close_quiet(move fd)
+    // The new bytes go where the footer was.
+    let end = std.bytes.load_u64_le(file, file.len() - TRAILER_LEN)
+    let out = file[0..end].to_vec()
+    out.push_bytes(stored)
+    meta.groups[0].chunks[at].off = end
+    meta.groups[0].chunks[at].stored_len = stored.len().to_u32()
+    meta.groups[0].chunks[at].raw_len = raw_len.to_u32()
+    meta.groups[0].chunks[at].sum = std.hash.xxh64(stored, 0)
+    with_footer_at(out, encode_footer(meta))
+}
+
+test "picking rows from damaged chunks with valid checksums never traps" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let n = [60u64, 4500][t.pick(2)]
+        let _ = write_wide("/w.seg", n)?
+        let file = std.sys.Fs.read("/w.seg")?
+        let s = Segment.open("/w.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        for i in 0..s.meta.groups[0].chunks.len() {
+            let .Some(c) = s.meta.groups[0].chunks.get_view(i) else { continue }
+            if c.enc == Enc.Const { continue }
+            for k in 0..3 {
+                let raw = load(s, c, mut sc)?.to_vec()
+                let stored: Vec<u8> = []
+                if k == 0 {
+                    // Damage to the part table or to a part.
+                    stored = file[c.off..c.off + c.stored_len.to_u64()].to_vec()
+                    mutate(mut stored, mut t)
+                    if stored.len() > 0 && t.bool() { stored[t.pick(std.num.min(stored.len(), 12))] = t.pick(256).to_u8() }
+                } else {
+                    mutate(mut raw, mut t)
+                    if raw.len() > 0 && t.bool() { raw[t.pick(std.num.min(raw.len(), 40))] = t.pick(256).to_u8() }
+                    pack(mut packer_new(), raw, [], mut stored)
+                }
+                std.sys.Fs.write("/x.seg", with_chunk(file, i, stored, raw.len())?)?
+                // A chunk that lost all its bytes is refused with the footer.
+                let x = Segment.open("/x.seg") catch {
+                    e => {
+                        assert stored.len() == 0
+                        continue
+                    }
+                }
+                defer Segment.close(move x)
+                let rows: Vec<u32> = Vec.from_fn(20) { k => (k * 2 + t.pick(2)).to_u32() * (n / 40).to_u32() }
+                let got: Option<Vec<olly.core.Record>> = try x.materialize(0, rows, mut sc)
+                assert got is .None || (got is .Some(g) && g.len() == 20)
+            }
+        }
+    }
+}
+
+test "the parts of a chunk expand to its bytes, all at once or range by range" (seed: u64, mut t: std.Tape) {
+    let raw: Vec<u8> = []
+    let cuts: Vec<Cut> = []
+    for _ in 0..t.pick(6) {
+        if raw.len() > 0 || t.bool() { cuts.push(Cut { at: raw.len(), unit: [0u64, 700, FRAME_ROWS][t.pick(3)] }) }
+        let kind = t.pick(5)
+        for i in 0..t.pick(9000) { raw.push(match kind { 0 => 7, 1 => t.pick(256).to_u8(), 2 => t.pick(9).to_u8(), 3 => t.pick(120).to_u8(), _ => (i % 251).to_u8() }) }
+    }
+    let z = lazy_new()
+    let b: Vec<u8> = [1, 2, 3]
+    pack(mut packer_new(), raw, cuts, mut b)
+    z.stored = std.bytes.Bytes.from_vec(move b)
+    lazy_start(mut z, 3, z.stored.len(), raw.len())?
+    assert lazy_all(mut z)?.eq(raw)
+    lazy_start(mut z, 3, z.stored.len(), raw.len())?
+    for _ in 0..30 {
+        let from = t.pick(raw.len() + 1)
+        let len = t.pick(std.num.min(raw.len() - from, 5000) + 1)
+        assert lazy_get(mut z, from, len)?.eq(raw[from..from + len])
+    }
+    assert try { let _ = lazy_get(mut z, raw.len(), 1)?; false } catch { SegError { .. } => true }
+    assert (try lazy_start(mut z, 3, z.stored.len(), raw.len() + 1)) is .Err(_)
+}

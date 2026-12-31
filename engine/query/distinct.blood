@@ -15,9 +15,54 @@ priv const MAX_REGISTER: u64 = 49
 
 priv const LN_2: f64 = 0.6931471805599453
 
+/// Groups with a set of their own. Rows of one group mostly come together, and then only its set has to be in
+/// the cache. The later groups of a query with many share one table.
+priv const OWN_SETS: u64 = 1024
+
+/// Distinct hashes in an open addressing table.
+priv struct ValueSet {
+    /// 0 is a free slot.
+    slots: Vec<u64> = []
+    n: u64 = 0
+}
+
+/// True when the hash is new.
+@inline
+@overflow(wrap)
+priv fn add_value(mut s: ValueSet, hash: u64) -> bool {
+    // A hash of 0 counts as 1, which is as unlikely as any two hashes being equal.
+    let h = std.num.max(hash, 1)
+    if s.slots.len() < (s.n + 1) * 2 { grow_values(mut s) }
+    let mask = s.slots.len() - 1
+    let at = h & mask
+    loop {
+        let x = s.slots[at]
+        if x == h { return false }
+        if x == 0 { break }
+        at = (at + 1) & mask
+    }
+    s.slots[at] = h
+    s.n += 1
+    true
+}
+
+@overflow(wrap)
+priv fn grow_values(mut s: ValueSet) {
+    let k = slots_for((s.n + 1) * 2)
+    let old = std.mem.replace(mut s.slots, Vec.filled(k, 0u64))
+    for h in old {
+        if h == 0 { continue }
+        let at = h & (k - 1)
+        while s.slots[at] != 0 { at = (at + 1) & (k - 1) }
+        s.slots[at] = h
+    }
+}
+
 /// The distinct values of every group of one field.
 pub struct Distinct {
-    /// Pairs of the exact groups, and `stale` pairs of groups that got a sketch since the last `settle`.
+    /// Exact sets of the groups below OWN_SETS.
+    own: Vec<ValueSet> = []
+    /// Pairs of the other exact groups, and `stale` pairs of groups that got a sketch since the last `settle`.
     pairs: PairSet
     stale: u64 = 0
     /// Distinct values of each exact group.
@@ -31,6 +76,7 @@ priv fn new_distinct() -> Distinct { Distinct { pairs: PairSet {} } }
 
 pub fn Distinct.set_groups(mut s: Distinct, n: u64) {
     while s.counts.len() < n {
+        if s.own.len() < OWN_SETS { s.own.push(ValueSet {}) }
         s.counts.push(0)
         s.sketch_of.push(NO_ENTRY)
     }
@@ -39,20 +85,42 @@ pub fn Distinct.set_groups(mut s: Distinct, n: u64) {
 /// `h` is the hash of a value of `group`.
 @inline
 pub fn Distinct.add(mut s: Distinct, group: u32, h: u64) {
-    let k = s.sketch_of[group.to_u64()]
+    let g = group.to_u64()
+    let k = s.sketch_of[g]
     if k != NO_ENTRY {
         sketch_hash(mut s.sketches[k.to_u64()], h)
-    } else if s.pairs.add(group, h) {
-        s.counts[group.to_u64()] += 1
-        if s.counts[group.to_u64()] > EXACT_DISTINCT { s.to_sketch(group.to_u64()) }
+        return
+    }
+    let new = if g < OWN_SETS { add_value(mut s.own[g], h) } else { s.pairs.add(group, h) }
+    if new {
+        s.counts[g] += 1
+        if s.counts[g] > EXACT_DISTINCT { s.to_sketch(g) }
     }
 }
 
-/// Gives group `g` an empty sketch. Its pairs move there at the next `settle`. That scans the whole table,
-/// so it waits until half of the table is stale.
+/// `add` for many values of one group.
+pub fn Distinct.add_all(mut s: Distinct, group: u32, hashes: [u64]) {
+    let g = group.to_u64()
+    let i: u64 = 0
+    while i < hashes.len() && s.sketch_of[g] == NO_ENTRY {
+        s.add(group, hashes[i])
+        i += 1
+    }
+    if i < hashes.len() { sketch_all(mut s.sketches[s.sketch_of[g].to_u64()], hashes[i..]) }
+}
+
+/// Gives group `g` a sketch. The values of its own set move there. Pairs move at the next `settle`, which scans
+/// their whole table, so it waits until half of the table is stale.
 pub fn Distinct.to_sketch(mut s: Distinct, g: u64) {
     s.sketch_of[g] = s.sketches.len().to_u32()
-    s.sketches.push(Vec.filled(REGISTERS, 0u8))
+    let regs: Vec<u8> = Vec.filled(REGISTERS, 0u8)
+    if g < OWN_SETS {
+        let set = std.mem.replace(mut s.own[g], ValueSet {})
+        for h in set.slots { if h != 0 { sketch_hash(mut regs, h) } }
+        s.sketches.push(regs)
+        return
+    }
+    s.sketches.push(regs)
     s.stale += s.counts[g]
     if s.stale * 2 > s.pairs.n { s.settle() }
 }
@@ -78,6 +146,9 @@ pub fn Distinct.merge(mut s: Distinct, o: Distinct, to: [u64]) {
         if s.sketch_of[to[g]] == NO_ENTRY { s.to_sketch(to[g]) }
         merge_registers(mut s.sketches[s.sketch_of[to[g]].to_u64()], o.sketches[k.to_u64()])
     }
+    for g in 0..o.own.len() {
+        for h in o.own[g].slots { if h != 0 { s.add(to[g].to_u32(), h) } }
+    }
     for i in 0..o.pairs.groups.len() {
         let g = o.pairs.groups[i]
         if g != 0 { s.add(to[(g - 1).to_u64()].to_u32(), o.pairs.hashes[i]) }
@@ -94,7 +165,11 @@ pub fn Distinct.results(mut s: Distinct) -> Vec<u64> {
     }
 }
 
-pub fn Distinct.bytes(s: Distinct) -> u64 { s.pairs.bytes() + s.counts.len() * 12 + s.sketches.len() * REGISTERS }
+pub fn Distinct.bytes(s: Distinct) -> u64 {
+    let n = s.pairs.bytes() + s.counts.len() * 12 + s.sketches.len() * REGISTERS
+    for x in s.own { n += 32 + x.slots.len() * 8 }
+    n
+}
 
 // ---- one sketch ----
 
@@ -104,6 +179,20 @@ priv fn sketch_hash(mut regs: Vec<u8>, h: u64) {
     let at = h >> (64 - SKETCH_BITS)
     let rank = std.num.min((h << SKETCH_BITS).leading_zeros() + 1, MAX_REGISTER).to_u8()
     if rank > regs[at] { regs[at] = rank }
+}
+
+/// `sketch_hash` for many hashes.
+@overflow(wrap)
+priv fn sketch_all(mut regs: Vec<u8>, hashes: [u64]) {
+    if regs.len() != REGISTERS { return }
+    let d = regs.slice_mut(0, REGISTERS)
+    for h in hashes {
+        let at = h >> (64 - SKETCH_BITS)
+        // The bit below the 48 that count stops the search at MAX_REGISTER.
+        let rank = (((h << SKETCH_BITS) | 0x8000).leading_zeros() + 1).to_u8()
+        let old = d[at]
+        d[at] = if rank > old { rank } else { old }
+    }
 }
 
 priv fn merge_registers(mut a: Vec<u8>, b: [u8]) {

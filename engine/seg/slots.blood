@@ -9,19 +9,28 @@ namespace olly.seg
 //
 // A long context with at least MIN_STREAM variables in the row group has a stream of its own. The
 // variables that are left are grouped by their short context in the same way, and the rest share the
-// last stream. Streams are ordered by the first place of their context in the template list, long ones
-// first, and a stream holds its variables in row order. So the templates and the template ids of the
-// rows say where every variable is, and the file holds only: k: u32, ints(k) of the number of variables in
-// each stream that is not empty, then those streams. The numbers follow from the templates too. They are
-// there so that the text can be searched without the templates and the ids, see `get_text`.
+// last stream. A stream holds its variables in row order, and the streams are ordered by their form. Only
+// the writer knows about contexts. The file says which stream every variable place of every template takes
+// its values from:
 //
-// Stream: form: u8, then
-//   FORM_TEXT     ints(n) of lengths, then the bytes
-//   FORM_DECIMAL  ints(n), at least one byte wide. Values are decimal numbers without a leading zero.
-//   FORM_HEX      chars: u8, then chars / 2 planes of n bytes: every first byte, then every second, ...
-//                 Every value has `chars` lowercase hex digits.
-//   FORM_WORDS    k: u8, list(k) of at most MAX_WORD bytes each, then n index bytes
-//   FORM_FIXED    len: u8, then len planes of n bytes: every first byte, then every second, ...
+//   head length: u32, head, streams
+//   head: t: u32 templates, ints(t) of variable places per template, m: u32, ints(m) of the stream of each
+//         place, k: u32, ints(k) of variables per stream, ints(k) of raw bytes per stream, ints(k) of kinds,
+//         f: u32, ints(f * k) of the variables that the texts of frame i take from each stream, for the first
+//         f frames of FRAME_ROWS texts. The last frame is left out, so a short row group has f = 0.
+//
+// The kind of a stream says how its bytes are laid out, and what it can hold, so that a search skips most
+// streams without a look at them: form + longest * 2^8 + letters * 2^16. `longest` is the length of the longest
+// value, at most 255. `letters` has bit 0 to 25 for the letters a to z that may occur, in either case, and
+// bit 26 for any other byte that is not a digit.
+//
+//   FORM_TEXT      list(n)
+//   FORM_DECIMAL   ints(n), at least one byte wide. Values are decimal numbers without a leading zero.
+//   FORM_HEX       longest / 2 planes of n bytes: every first byte, then every second, ...
+//                  Every value has `longest` lowercase hex digits.
+//   FORM_WORDS     k: u8, list(k) of at most MAX_WORD bytes each, then n index bytes
+//   FORM_FIXED     `longest` planes of n bytes: every first byte, then every second, ...
+//   FORM_PREFIXED  len: u8 and the prefix, then as FORM_DECIMAL. Every value is the prefix and a number.
 // Each form takes at least one byte per variable, so a chunk can not claim more variables than bytes.
 
 priv const LONG: u64 = 6
@@ -32,6 +41,10 @@ priv const FORM_DECIMAL: u8 = 1
 priv const FORM_HEX: u8 = 2
 priv const FORM_WORDS: u8 = 3
 priv const FORM_FIXED: u8 = 4
+priv const FORM_PREFIXED: u8 = 5
+
+/// The letters a to f.
+priv const HEX_LETTERS: u64 = 0x3F
 
 /// A stream with at most MAX_WORDS distinct values that repeat MIN_REPEATS times on average is stored as words.
 priv const MAX_WORDS: u64 = 255
@@ -139,7 +152,7 @@ priv fn context_number(mut p: SlotPlan, key: u64) -> u64 {
     p.keys.len() - 1
 }
 
-/// Turns context numbers into stream numbers and lays out the streams.
+/// Turns context numbers into stream numbers and lays out the streams. No stream is empty.
 priv fn number_streams(mut p: SlotPlan) {
     p.start.clear()
     let total: u64 = 0
@@ -157,7 +170,7 @@ priv fn number_streams(mut p: SlotPlan) {
     }
     let last = p.start.len()
     p.start.push(total)
-    p.start.push(total + rest)
+    if rest > 0 { p.start.push(total + rest) }
     for k in 0..p.stream.len() { p.stream[k] = std.num.min(p.keys[p.stream[k].to_u64()], last).to_u32() }
 }
 
@@ -182,67 +195,169 @@ priv fn stream_order(p: SlotPlan, ids: [u32], mut order: Vec<u32>) {
 }
 
 /// Appends the vars layout to `out`. `cuts` gets the places where a new frame should start, see `pack_parts`.
-priv fn put_vars(mut out: Vec<u8>, vars: StrList, p: SlotPlan, order: [u32], mut nums: Vec<u64>, mut words: Interner, mut cuts: Vec<u64>) {
-    nums.clear()
-    for s in 0..p.start.len() - 1 {
-        if p.start[s] < p.start[s + 1] { nums.push(p.start[s + 1] - p.start[s]) }
+priv fn put_vars(mut out: Vec<u8>, vars: StrList, p: SlotPlan, ids: [u32], order: [u32], mut nums: Vec<u64>, mut words: Interner, mut cuts: Vec<Cut>) {
+    // Each stream is made on its own, then they are put in the order of their forms. Like streams then lie side
+    // by side and share a part, and a search reads few parts.
+    let k = p.start.len() - 1
+    let made: Vec<Vec<u8>> = []
+    let made_cuts: Vec<Vec<Cut>> = []
+    let kinds: Vec<u64> = []
+    for s in 0..k {
+        let one: Vec<u8> = []
+        let inner: Vec<Cut> = []
+        kinds.push(put_stream(mut one, vars, order[p.start[s]..p.start[s + 1]], mut nums, mut words, mut inner))
+        made.push(one)
+        made_cuts.push(inner)
     }
-    out.push_u32_le(nums.len().to_u32())
-    put_ints(mut out, nums)
-    for s in 0..p.start.len() - 1 {
-        if p.start[s] < p.start[s + 1] { put_stream(mut out, vars, order[p.start[s]..p.start[s + 1]], mut nums, mut words, mut cuts) }
+    let by_form: Vec<u64> = Vec.from_fn(k) { s => s }
+    by_form.sort_by_key { s => (FORM_ORDER[form_of(kinds[s]).to_u64()].to_u64() << 32) | s }
+    let place: Vec<u64> = Vec.filled(k, 0u64)
+    for i in 0..k { place[by_form[i]] = i }
+    let head: Vec<u8> = []
+    let marks: Vec<u64> = Vec.from_fn(p.first_slot.len() - 1) { e => (p.first_slot[e + 1] - p.first_slot[e]).to_u64() }
+    head.push_u32_le(marks.len().to_u32())
+    put_ints(mut head, marks, mut [])
+    head.push_u32_le(p.stream.len().to_u32())
+    put_ints(mut head, [place[x.to_u64()] for x in p.stream], mut [])
+    head.push_u32_le(k.to_u32())
+    put_ints(mut head, [p.start[s + 1] - p.start[s] for s in by_form], mut [])
+    put_ints(mut head, [made[s].len() for s in by_form], mut [])
+    put_ints(mut head, [kinds[s] for s in by_form], mut [])
+    let frames = (std.num.max(ids.len(), 1) - 1) / FRAME_ROWS
+    head.push_u32_le(frames.to_u32())
+    put_ints(mut head, frame_uses(p, ids, frames, place), mut [])
+    cuts.push(Cut { at: out.len(), unit: 0 })
+    out.push_u32_le(head.len().to_u32())
+    out.push_bytes(head)
+    for s in by_form {
+        for c in made_cuts[s] { cuts.push(Cut { at: out.len() + c.at, unit: c.unit }) }
+        out.push_bytes(made[s])
     }
 }
 
-priv fn put_stream(mut out: Vec<u8>, vars: StrList, order: [u32], mut nums: Vec<u64>, mut words: Interner, mut cuts: Vec<u64>) {
-    cuts.push(out.len())
+/// Variables that the texts of each of the first `frames` frames take from each stream. `place` numbers the streams.
+priv fn frame_uses(p: SlotPlan, ids: [u32], frames: u64, place: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(frames * place.len(), 0u64)
+    let uses: Vec<u64> = Vec.filled(p.first_slot.len(), 0u64)
+    for f in 0..frames {
+        for u in mut uses { u = 0 }
+        for e in ids[f * FRAME_ROWS..(f + 1) * FRAME_ROWS] { uses[e.to_u64()] += 1 }
+        for e in 0..p.first_slot.len() - 1 {
+            if uses[e] == 0 { continue }
+            for k in p.first_slot[e]..p.first_slot[e + 1] { out[f * place.len() + place[p.stream[k.to_u64()].to_u64()]] += uses[e] }
+        }
+    }
+    out
+}
+
+/// Place of each form in the file, by the number of the form.
+priv const FORM_ORDER: [u8; 6] = [5, 0, 1, 4, 2, 3]
+
+@inline
+priv fn form_of(kind: u64) -> u8 { kind.to_u8() }
+
+@inline
+priv fn longest_of(kind: u64) -> u64 { (kind >> 8) & 255 }
+
+priv fn kind_of(form: u8, longest: u64, letters: u64) -> u64 { form.to_u64() | (std.num.min(longest, 255) << 8) | (letters << 16) }
+
+/// True when a stream of this kind may hold a value with a needle of `len` bytes and these letters inside.
+@inline
+priv fn may_hold(kind: u64, len: u64, letters: u64) -> bool {
+    (kind >> 16) & letters == letters && (len <= longest_of(kind) || longest_of(kind) == 255)
+}
+
+/// Appends one stream and returns its kind.
+priv fn put_stream(mut out: Vec<u8>, vars: StrList, order: [u32], mut nums: Vec<u64>, mut words: Interner, mut cuts: Vec<Cut>) -> u64 {
+    cuts.push(Cut { at: out.len(), unit: 0 })
+    let longest: u64 = 0
+    for v in order { longest = std.num.max(longest, vars.entry(v.to_u64()).len()) }
     let chars = hex_chars(vars, order)
     // Short digit runs are smaller as numbers, long ones of one length are more likely ids.
-    if chars < 8 && all_decimal(vars, order, mut nums) {
-        out.push_byte(FORM_DECIMAL)
-        let (lo, hi) = min_max(nums)
-        let w = bytes_of(hi - lo)
-        if w == 1 {
-            put_whole(mut out, nums, lo, 1)
-        } else if buckets_cost(nums, lo) < planes_cost(nums, lo, w) {
-            put_buckets(mut out, nums, lo, mut cuts)
-        } else {
-            put_planes(mut out, nums, lo, w, mut cuts)
-        }
-        return
+    if chars < 8 && all_decimal(vars, order, 0, mut nums) {
+        put_decimals(mut out, nums, mut cuts)
+        return kind_of(FORM_DECIMAL, longest, 0)
     }
     if find_words(vars, order, mut words, mut nums) {
-        out.push_byte(FORM_WORDS)
         out.push_byte(words.list.len().to_u8())
         let lens: Vec<u64> = []
-        put_list(mut out, words.list, mut lens)
-        cuts.push(out.len())
+        put_list(mut out, words.list, mut lens, mut cuts)
+        cuts.push(Cut { at: out.len(), unit: FRAME_ROWS })
         for x in nums { out.push_byte(x.to_u8()) }
-        return
+        return kind_of(FORM_WORDS, longest, letters_in(words.list.data))
     }
     if chars > 0 {
-        out.push_byte(FORM_HEX)
-        out.push_byte(chars.to_u8())
         put_hex(mut out, vars, order, chars / 2, mut cuts)
-        return
+        return kind_of(FORM_HEX, chars, HEX_LETTERS)
     }
+    let stem = shared_stem(vars, order)
+    if stem > 0 && all_decimal(vars, order, stem, mut nums) {
+        let prefix = vars.entry(order[0].to_u64())[..stem]
+        out.push_byte(stem.to_u8())
+        out.push_bytes(prefix)
+        put_decimals(mut out, nums, mut cuts)
+        return kind_of(FORM_PREFIXED, longest, letters_in(prefix))
+    }
+    let letters: u64 = 0
+    for v in order { letters |= letters_in(vars.entry(v.to_u64())) }
     let len = fixed_len(vars, order)
     if len > 0 {
-        out.push_byte(FORM_FIXED)
-        out.push_byte(len.to_u8())
         for k in 0..len {
-            cuts.push(out.len())
+            cuts.push(Cut { at: out.len(), unit: FRAME_ROWS })
             for v in order { out.push_byte(vars.data[vars.offs[v.to_u64()].to_u64() + k]) }
         }
-        return
+        return kind_of(FORM_FIXED, len, letters)
     }
-    out.push_byte(FORM_TEXT)
     nums.clear()
     for v in order { nums.push(vars.entry(v.to_u64()).len()) }
-    put_ints(mut out, nums)
-    cuts.push(out.len())
+    put_lens(mut out, nums, mut cuts)
+    cuts.push(Cut { at: out.len(), unit: FRAME_TEXT })
     for v in order { out.push_bytes(vars.entry(v.to_u64())) }
+    kind_of(FORM_TEXT, longest, letters)
 }
+
+@overflow(wrap)
+priv fn put_decimals(mut out: Vec<u8>, nums: [u64], mut cuts: Vec<Cut>) {
+    let (lo, hi) = min_max(nums)
+    let w = bytes_of(hi - lo)
+    if w == 1 {
+        put_whole(mut out, nums, lo, 1, mut cuts)
+    } else if buckets_cost(nums, lo) < planes_cost(nums, lo, w) {
+        put_buckets(mut out, nums, lo, mut cuts)
+    } else {
+        put_planes(mut out, nums, lo, w, mut cuts)
+    }
+}
+
+/// Length of the prefix that all values share, without the digits at its end. At most MAX_STEM.
+priv fn shared_stem(vars: StrList, order: [u32]) -> u64 {
+    let first = vars.entry(order[0].to_u64())
+    let n = std.num.min(first.len(), MAX_STEM)
+    for v in order {
+        let x = vars.entry(v.to_u64())
+        let k: u64 = 0
+        while k < n && k < x.len() && x[k] == first[k] { k += 1 }
+        n = k
+        if n == 0 { return 0 }
+    }
+    while n > 0 && is_digit(first[n - 1]) { n -= 1 }
+    n
+}
+
+priv const MAX_STEM: u64 = 64
+
+/// The letters of `s` as in the kind of a stream.
+@inline
+priv fn letters_in(s: [u8]) -> u64 {
+    let mask: u64 = 0
+    for c in s {
+        let low = olly.core.ascii_lower(c)
+        if low >= 'a' && low <= 'z' { mask |= 1u64 << (low - 'a').to_u64() } else if !is_digit(c) { mask |= OTHER_LETTER }
+    }
+    mask
+}
+
+priv const OTHER_LETTER: u64 = 0x400_0000
 
 /// The common length of the variables, or 0 when they differ in length or are longer than MAX_FIXED.
 priv fn fixed_len(vars: StrList, order: [u32]) -> u64 {
@@ -284,7 +399,7 @@ priv fn hex_chars(vars: StrList, order: [u32]) -> u64 {
 /// Writes hex values as byte planes. A plane in which some bit never changes, such as the version of a
 /// UUID, gets a frame of its own. The others are most likely random.
 @overflow(wrap)
-priv fn put_hex(mut out: Vec<u8>, vars: StrList, order: [u32], half: u64, mut cuts: Vec<u64>) {
+priv fn put_hex(mut out: Vec<u8>, vars: StrList, order: [u32], half: u64, mut cuts: Vec<Cut>) {
     let n = order.len()
     let base = out.len()
     out.resize_u8(base + n * half, 0)
@@ -302,7 +417,7 @@ priv fn put_hex(mut out: Vec<u8>, vars: StrList, order: [u32], half: u64, mut cu
             dst[i] = b
         }
         let fixed = any != 255 || all != 0
-        if fixed || alone { cuts.push(from) }
+        if fixed || alone { cuts.push(Cut { at: from, unit: FRAME_ROWS }) }
         alone = fixed
     }
 }
@@ -311,11 +426,12 @@ priv fn put_hex(mut out: Vec<u8>, vars: StrList, order: [u32], half: u64, mut cu
 @overflow(wrap)
 priv fn hex_value(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
 
-/// Reads the variables as numbers. False when one is not the decimal text of its number.
-priv fn all_decimal(vars: StrList, order: [u32], mut nums: Vec<u64>) -> bool {
+/// Reads what follows the first `skip` bytes of the variables as numbers. False when a rest is not the decimal
+/// text of its number.
+priv fn all_decimal(vars: StrList, order: [u32], skip: u64, mut nums: Vec<u64>) -> bool {
     nums.clear()
     for v in order {
-        let .Some(x) = decimal_of(vars.entry(v.to_u64())) else { return false }
+        let .Some(x) = decimal_of(vars.entry(v.to_u64())[skip..]) else { return false }
         nums.push(x)
     }
     true
@@ -337,125 +453,244 @@ priv fn decimal_of(x: [u8]) -> Option<u64> {
 
 // ---- reading ----
 
+/// The head of the vars layout.
+priv struct Slots {
+    /// First place of each template, plus one end entry.
+    first: Vec<u32>
+    /// Stream of each place.
+    stream: Vec<u32>
+    /// Variables per stream.
+    count: Vec<u64>
+    /// Raw offset of each stream, plus one end entry.
+    at: Vec<u64>
+    kind: Vec<u64>
+    /// Variables of stream `s` before the texts of frame `f + 1`, at `f * streams + s`.
+    before: Vec<u64>
+}
+
+priv fn slots_new() -> Slots { Slots { first: [], stream: [], count: [], at: [], kind: [], before: [] } }
+
+/// Reads a head of `templates` templates. The streams start at raw offset `from`.
+priv fn read_slots(d: [u8], templates: u64, from: u64, mut s: Slots) fails { SegError } {
+    let at: u64 = 0
+    if take_u32(d, mut at)? != templates { fail bad("variables do not match the templates") }
+    get_u32s(d, mut at, templates, 0xFF_FFFF, mut s.first)?
+    let m = take_u32(d, mut at)?
+    if m > MAX_SLOTS { fail bad("too many variable places") }
+    let total: u64 = 0
+    for e in 0..templates {
+        let n = s.first[e].to_u64()
+        s.first[e] = total.to_u32()
+        total += n
+    }
+    s.first.push(total.to_u32())
+    if total != m { fail bad("variables do not match the templates") }
+    let from_streams = at
+    let _ = ints_head(d, mut at, m)?
+    let k = take_u32(d, mut at)?
+    if k > m { fail bad("more streams than variable places") }
+    at = from_streams
+    get_u32s(d, mut at, m, std.num.max(k, 1) - 1, mut s.stream)?
+    let _ = take_u32(d, mut at)?
+    get_ints(d, mut at, k, 0, mut s.count)?
+    get_ints(d, mut at, k, 0, mut s.at)?
+    get_ints(d, mut at, k, 0, mut s.kind)?
+    let f = take_u32(d, mut at)?
+    if f > MAX_RG_ROWS / FRAME_ROWS || f * k > MAX_SLOTS { fail bad("impossible number of frames") }
+    get_ints(d, mut at, f * k, 0, mut s.before)?
+    done(d, at)?
+    for i in 0..f * k {
+        if s.before[i] > MAX_SLOTS * MAX_RG_ROWS { fail bad("impossible variable count") }
+        if i >= k { s.before[i] += s.before[i - k] }
+    }
+    let end = from
+    for i in 0..k {
+        let n = s.at[i]
+        // Every variable takes at least one byte.
+        if n > MAX_CHUNK_BYTES || s.count[i] > n { fail bad("impossible stream size") }
+        s.at[i] = end
+        end += n
+    }
+    s.at.push(end)
+}
+
+/// Bounds what a small damaged head can expand to.
+priv const MAX_SLOTS: u64 = 0xFF_FFFF
+
 /// Decodes the vars layout from `at` on into `out`, in row order. `by_stream` is scratch space.
 priv fn get_vars(
-    d: [u8], mut at: u64, templates: StrList, ids: [u32], mut p: SlotPlan, mut by_stream: StrList, mut out: StrList,
+    d: [u8], mut at: u64, templates: u64, ids: [u32], mut p: Slots, mut by_stream: StrList, mut out: StrList,
 ) fails { SegError } {
-    for e in ids {
-        if e.to_u64() > templates.len() { fail bad("template id out of range") }
-    }
-    plan_slots(mut p, templates, ids)
-    let counts: Vec<u64> = []
-    get_counts(d, mut at, mut counts)?
+    let n = take_u32(d, mut at)?
+    let head = take(d, mut at, n)?
+    read_slots(head, templates, at, mut p)?
     list_clear(mut by_stream)
-    let k: u64 = 0
-    for s in 0..p.start.len() - 1 {
-        let n = p.start[s + 1] - p.start[s]
-        if n == 0 { continue }
-        if k == counts.len() || counts[k] != n { fail bad("variable count does not match the templates") }
-        get_stream(d, mut at, n, mut by_stream)?
-        k += 1
+    // Index in `by_stream` of the next variable of each stream.
+    let next: Vec<u64> = []
+    for s in 0..p.count.len() {
+        if at != p.at[s] { fail bad("stream length mismatch") }
+        next.push(by_stream.len())
+        get_stream(d, mut at, p.count[s], p.kind[s], mut by_stream)?
     }
-    if k != counts.len() { fail bad("variable count does not match the templates") }
-    to_row_order(p, ids, by_stream, mut out)
+    if at != p.at[p.count.len()] { fail bad("stream length mismatch") }
+    check_uses(p, ids, templates)?
+    to_row_order(p, ids, by_stream, mut next, mut out)
 }
 
-/// Reads the number of variables of each stream.
-priv fn get_counts(d: [u8], mut at: u64, mut counts: Vec<u64>) fails { SegError } {
-    let k = take_u32(d, mut at)?
-    // Every stream takes at least one byte.
-    if k > d.len() - at { fail bad("more streams than bytes") }
-    get_ints(d, mut at, k, 0, mut counts)?
-}
-
-/// Which streams can hold a needle, by the bytes it consists of.
-priv struct Reach {
-    len: u64
-    digits: bool
-    hex: bool
-}
-
-priv fn reach_of(needle: [u8]) -> Reach {
-    let r = Reach { len: needle.len(), digits: true, hex: true }
-    for c in needle {
-        if is_digit(c) { continue }
-        r.digits = false
-        let low = olly.core.ascii_lower(c)
-        r.hex = r.hex && low >= 'a' && low <= 'f'
+/// Fails unless the texts with these templates take exactly the variables that the streams have.
+priv fn check_uses(p: Slots, ids: [u32], templates: u64) fails { SegError } {
+    let uses: Vec<u64> = Vec.filled(templates + 1, 0u64)
+    for e in ids {
+        if e.to_u64() > templates { fail bad("template id out of range") }
+        uses[e.to_u64()] += 1
     }
-    r
+    let left = p.count.clone()
+    for e in 0..templates {
+        for k in p.first[e]..p.first[e + 1] {
+            let s = p.stream[k.to_u64()].to_u64()
+            if uses[e] > left[s] { fail bad("variable count does not match the templates") }
+            left[s] -= uses[e]
+        }
+    }
+    if left.any({ x => x != 0 }) { fail bad("variable count does not match the templates") }
 }
 
-/// Reads vars without the templates and the ids. Appends to `out` the text of every stream that can hold
-/// a needle of this reach, in any letter case, and each different value of a stream of words only once.
-/// The values are in no useful order. VAR_MARK comes before each one, but values of a text stream lie back
-/// to back. So a needle that is in some variable is in `out`, and one in `out` is most likely in a variable.
-priv fn get_text(d: [u8], mut at: u64, r: Reach, mut out: StrList) fails { SegError } {
-    let counts: Vec<u64> = []
-    get_counts(d, mut at, mut counts)?
-    for n in counts { get_stream_text(d, mut at, n, r, mut out)? }
+/// Reads the head of the vars layout at raw offset `from`.
+priv fn lazy_slots(mut z: Lazy, from: u64, templates: u64, mut p: Slots) fails { SegError } {
+    let at = from
+    let n = lazy_u32(mut z, mut at)?
+    read_slots(lazy_get(mut z, at, n)?, templates, at + n, mut p)?
 }
 
-priv fn get_stream_text(d: [u8], mut at: u64, n: u64, r: Reach, mut out: StrList) fails { SegError } {
-    let form = take_u8(d, mut at)?
-    if n > d.len() - at { fail bad("more variables than bytes") }
-    match form {
-        FORM_TEXT => {
-            let lens: Vec<u32> = []
-            get_u32s(d, mut at, n, 0xFFFF_FFFF, mut lens)?
-            let total: u64 = 0
-            for x in lens { total += x.to_u64() }
-            out.data.push_byte(VAR_MARK)
-            out.data.push_bytes(take(d, mut at, total)?)
+/// Marks in `out` the texts that have a variable which `find` marks. `find` gets the variables of one stream, or
+/// the different words of a stream of words, and sets the bits of those that match. `open` has an entry per
+/// template. Only the streams of open templates whose kind can hold `needle` are decoded.
+priv fn search_vars(mut z: Lazy, ids: [u32], open: [bool], needle: [u8], mut p: Slots, find: (StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
+    lazy_slots(mut z, 0, open.len(), mut p)?
+    let count = p.count.len()
+    let wanted: Vec<bool> = Vec.filled(count, false)
+    for e in 0..open.len() {
+        if !open[e] { continue }
+        for k in p.first[e]..p.first[e + 1] { wanted[p.stream[k.to_u64()].to_u64()] = true }
+    }
+    let hits: Vec<Vec<u64>> = Vec.from_fn(count) { _ => [] }
+    let letters = letters_in(needle)
+    let digits = needle.any({ c => is_digit(c) })
+    let some = false
+    for s in 0..count {
+        if !wanted[s] || !may_hold(p.kind[s], needle.len(), letters) { continue }
+        find_in_stream(mut z, p, s, digits, find, mut hits[s])?
+        some = some || hits[s].len() > 0
+    }
+    if !some { return }
+    // The places whose stream has a match, template by template.
+    let slots: Vec<u32> = []
+    let first: Vec<u32> = [0]
+    for e in 0..open.len() {
+        for k in p.first[e]..p.first[e + 1] {
+            if hits[p.stream[k.to_u64()].to_u64()].len() > 0 { slots.push(p.stream[k.to_u64()]) }
         }
-        FORM_DECIMAL => {
-            if r.digits && r.len <= MAX_DIGITS {
-                get_numbered(d, mut at, n, [VAR_MARK], mut out)?
-            } else {
-                let _ = ints_head(d, mut at, n)?
-            }
+        first.push(slots.len().to_u32())
+    }
+    first.push(slots.len().to_u32())
+    mark_texts(p, ids, slots, first, hits, mut out)?
+}
+
+/// Sets the bit of every text that has a variable set in `hits`. Text `i` with template `e` takes a variable from
+/// each stream in `slots[first[e]..first[e + 1]]`.
+@inline(never)
+@overflow(wrap)
+priv fn mark_texts(p: Slots, ids: [u32], slots: [u32], first: [u32], hits: Vec<Vec<u64>>, mut out: Vec<u64>) fails { SegError } {
+    let next: Vec<u64> = Vec.filled(p.count.len(), 0u64)
+    let end = first.len() - 1
+    for i in 0..ids.len() {
+        let e = ids[i].to_u64()
+        if e >= end { fail bad("template id out of range") }
+        let from = first[e]
+        let to = first[e + 1]
+        if from == to { continue }
+        let hit = false
+        for k in from..to {
+            let s = slots[k.to_u64()].to_u64()
+            let v = next[s]
+            next[s] = v + 1
+            if v >= p.count[s] { fail bad("variable count does not match the templates") }
+            hit = hit || bit(hits[s], v)
         }
-        FORM_HEX => {
-            let half = take_hex_head(d, mut at)?
-            let p = take(d, mut at, n * half)?
-            if r.hex && r.len <= half * 2 { get_hex(p, n, half, 1, mut out)? }
-        }
-        FORM_WORDS => {
-            let words = StrList.new()
-            get_word_list(d, mut at, mut words)?
-            let _ = take(d, mut at, n)?
-            for e in 0..words.len() {
-                out.data.push_byte(VAR_MARK)
-                out.data.push_bytes(words.entry(e))
-            }
-        }
-        FORM_FIXED => {
-            let len = take_fixed_head(d, mut at)?
-            let p = take(d, mut at, n * len)?
-            if r.len <= len { get_fixed(p, n, len, 1, mut out)? }
-        }
-        _ => fail bad("unknown variable form")
+        if hit { set_bit(mut out, i) }
     }
 }
 
-/// Reads the head of a hex stream and returns the bytes per value.
-priv fn take_hex_head(d: [u8], mut at: u64) -> u64 fails { SegError } {
-    let half = take_u8(d, mut at)?.to_u64() / 2
-    if half == 0 { fail bad("bad hex width") }
-    half
+/// Fills `out` with the matching variables of stream `s`. Leaves it empty without a match. `digits` says whether
+/// the needle holds a digit.
+priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, digits: bool, find: (StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
+    let n = p.count[s]
+    let form = form_of(p.kind[s])
+    let vals = StrList.new()
+    if form == FORM_PREFIXED {
+        // A needle inside the prefix is in every value, and one without a digit is nowhere else. The mark keeps
+        // the prefix from being taken for a whole value.
+        let at = p.at[s]
+        let len = lazy_u8(mut z, mut at)?.to_u64()
+        list_push(mut vals, lazy_get(mut z, at, len)?)
+        vals.data.push_byte(VAR_MARK)
+        vals.offs[1] += 1
+        find(vals, mut out)
+        let all = out.any({ w => w != 0 })
+        out.clear()
+        if all { fill_ones(mut out, n) }
+        if all || !digits { return }
+        list_clear(mut vals)
+    }
+    if form == FORM_WORDS {
+        find_in_words(mut z, p.at[s], n, find, mut out)?
+        return
+    }
+    let at: u64 = 0
+    get_stream(lazy_get(mut z, p.at[s], p.at[s + 1] - p.at[s])?, mut at, n, p.kind[s], mut vals)?
+    find(vals, mut out)
+    if out.all({ w => w == 0 }) { out.clear() }
 }
 
-priv fn take_fixed_head(d: [u8], mut at: u64) -> u64 fails { SegError } {
-    let len = take_u8(d, mut at)?.to_u64()
-    if len == 0 || len > MAX_FIXED { fail bad("bad fixed length") }
-    len
+/// The part of `find_in_stream` for the stream of words at raw offset `from`.
+priv fn find_in_words(mut z: Lazy, from: u64, n: u64, find: (StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
+    let at = from
+    let k = lazy_u8(mut z, mut at)?.to_u64()
+    let l = pick_list(mut z, at, k)?
+    let words = StrList.new()
+    for e in 0..k {
+        let (to, len) = list_at(mut z, mut l, e)?
+        list_push(mut words, lazy_get(mut z, to, len)?)
+    }
+    let good: Vec<u64> = []
+    find(words, mut good)
+    if good.all({ w => w == 0 }) { return }
+    let d = lazy_get(mut z, list_end(mut z, mut l)?, n)?
+    let some = false
+    fill_all(mut out, words_for(n), 0u64)
+    for i in 0..n {
+        let e = d[i].to_u64()
+        if e >= k { fail bad("word index out of range") }
+        if bit(good, e) {
+            set_bit(mut out, i)
+            some = true
+        }
+    }
+    if !some { out.clear() }
+}
+
+/// Bytes per value of a stream of planes.
+priv fn plane_count(kind: u64) -> u64 fails { SegError } {
+    let n = longest_of(kind)
+    let count = if form_of(kind) == FORM_HEX { n / 2 } else { n }
+    if count == 0 || (form_of(kind) == FORM_FIXED && count > MAX_FIXED) { fail bad("bad value length") }
+    count
 }
 
 /// Appends the `n` values of one stream to `out`.
-priv fn get_stream(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
-    let form = take_u8(d, mut at)?
+priv fn get_stream(d: [u8], mut at: u64, n: u64, kind: u64, mut out: StrList) fails { SegError } {
     if n > d.len() - at { fail bad("more variables than bytes") }
-    match form {
+    match form_of(kind) {
         FORM_TEXT => {
             let part = StrList.new()
             get_list(d, mut at, n, mut part)?
@@ -465,14 +700,19 @@ priv fn get_stream(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegEr
             for i in 1..n + 1 { out.offs.push((base + part.offs[i].to_u64()).to_u32()) }
         }
         FORM_DECIMAL => get_numbered(d, mut at, n, [], mut out)?
+        FORM_PREFIXED => {
+            let len = take_u8(d, mut at)?.to_u64()
+            let prefix = take(d, mut at, len)?
+            get_numbered(d, mut at, n, prefix, mut out)?
+        }
         FORM_HEX => {
-            let half = take_hex_head(d, mut at)?
-            get_hex(take(d, mut at, n * half)?, n, half, 0, mut out)?
+            let half = plane_count(kind)?
+            get_hex(take(d, mut at, n * half)?, n, half, mut out)?
         }
         FORM_WORDS => get_words_form(d, mut at, n, mut out)?
         FORM_FIXED => {
-            let len = take_fixed_head(d, mut at)?
-            get_fixed(take(d, mut at, n * len)?, n, len, 0, mut out)?
+            let len = plane_count(kind)?
+            get_fixed(take(d, mut at, n * len)?, n, len, mut out)?
         }
         _ => fail bad("unknown variable form")
     }
@@ -501,38 +741,37 @@ priv fn get_word_list(d: [u8], mut at: u64, mut words: StrList) fails { SegError
     for e in 0..k { if words.entry(e).len() > MAX_WORD { fail bad("word is too long") } }
 }
 
-/// Appends `n` values from their planes `p`, each after `gap` bytes VAR_MARK. An entry of `out` covers its gap.
+/// Appends `n` values from their planes `p`.
 @overflow(wrap)
-priv fn get_fixed(p: [u8], n: u64, len: u64, gap: u64, mut out: StrList) fails { SegError } {
-    let step = len + gap
-    let base = grow_even(n, step, mut out)?
-    let dst = out.data.slice_mut(base, base + n * step)
+priv fn get_fixed(p: [u8], n: u64, len: u64, mut out: StrList) fails { SegError } {
+    let base = grow_even(n, len, mut out)?
+    let dst = out.data.slice_mut(base, base + n * len)
     for k in 0..len {
         let plane = p[k * n..(k + 1) * n]
-        for i in 0..n { dst[i * step + gap + k] = plane[i] }
+        for i in 0..n { dst[i * len + k] = plane[i] }
     }
 }
 
 /// Like `get_fixed` for values of `half` bytes that become twice as many hex digits.
 @overflow(wrap)
-priv fn get_hex(p: [u8], n: u64, half: u64, gap: u64, mut out: StrList) fails { SegError } {
-    let step = half * 2 + gap
+priv fn get_hex(p: [u8], n: u64, half: u64, mut out: StrList) fails { SegError } {
+    let step = half * 2
     let base = grow_even(n, step, mut out)?
     let dst = out.data.slice_mut(base, base + n * step)
     for k in 0..half {
         let plane = p[k * n..(k + 1) * n]
         for i in 0..n {
-            dst[i * step + gap + k * 2] = hex_digit(plane[i] >> 4)
-            dst[i * step + gap + k * 2 + 1] = hex_digit(plane[i] & 15)
+            dst[i * step + k * 2] = hex_digit(plane[i] >> 4)
+            dst[i * step + k * 2 + 1] = hex_digit(plane[i] & 15)
         }
     }
 }
 
-/// Adds `n` entries of `step` bytes VAR_MARK and returns where their bytes start.
+/// Adds `n` entries of `step` bytes and returns where their bytes start.
 priv fn grow_even(n: u64, step: u64, mut out: StrList) -> u64 fails { SegError } {
     let base = out.data.len()
     check_list_size(base + n * step)?
-    out.data.resize_u8(base + n * step, VAR_MARK)
+    out.data.resize_u8(base + n * step, 0)
     out.offs.reserve(n)
     for i in 1..n + 1 { out.offs.push((base + i * step).to_u32()) }
     base
@@ -542,10 +781,9 @@ priv fn grow_even(n: u64, step: u64, mut out: StrList) -> u64 fails { SegError }
 @overflow(wrap)
 priv fn hex_digit(x: u8) -> u8 { x + (if x < 10 { 48 } else { 87 }) }
 
-/// Undoes `stream_order`: `from` holds the variables of all streams in a row.
+/// Undoes `stream_order`: `from` holds the variables of all streams in a row, `next` where each stream starts.
 @overflow(wrap)
-priv fn to_row_order(p: SlotPlan, ids: [u32], from: StrList, mut out: StrList) {
-    let next = p.start.clone()
+priv fn to_row_order(p: Slots, ids: [u32], from: StrList, mut next: Vec<u64>, mut out: StrList) {
     let total = from.data.len()
     list_clear(mut out)
     out.offs.reserve(from.len())
@@ -557,8 +795,8 @@ priv fn to_row_order(p: SlotPlan, ids: [u32], from: StrList, mut out: StrList) {
     let to: u64 = 0
     for id in ids {
         let e = id.to_u64()
-        if e + 1 >= p.first_slot.len() { continue }
-        for k in p.first_slot[e].to_u64()..p.first_slot[e + 1].to_u64() {
+        if e + 1 >= p.first.len() { continue }
+        for k in p.first[e].to_u64()..p.first[e + 1].to_u64() {
             let s = p.stream[k].to_u64()
             let v = next[s]
             next[s] = v + 1

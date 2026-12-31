@@ -1,0 +1,351 @@
+namespace olly.query
+
+// Working on the runs of a row group (see seg/format.blood) and not on its rows. Service, name and severity
+// have one value per run, so a filter on them picks whole runs, and a run belongs to one group.
+
+/// Sets `out` to the runs whose rows pass `f`. False, with `out` undefined, when that is not the same for all rows
+/// of a run or not known without a look at them.
+priv fn select_runs(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut out: Vec<u64>) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let runs = seg.meta.groups[rg].runs.len()
+    match f {
+        .True => set_all(mut out, runs)
+        .And(parts) => {
+            set_all(mut out, runs)
+            let one: Vec<u64> = []
+            for p in parts {
+                if !select_runs(p, q, pats, seg, rg, mut s, mut one)? { return false }
+                and_bits(mut out, one)
+            }
+        }
+        .Or(parts) => {
+            clear_bits(mut out, runs)
+            let one: Vec<u64> = []
+            for p in parts {
+                if !select_runs(p, q, pats, seg, rg, mut s, mut one)? { return false }
+                or_bits(mut out, one)
+            }
+        }
+        .Not(inner) => {
+            let one: Vec<u64> = []
+            if !select_runs(inner.view(), q, pats, seg, rg, mut s, mut one)? { return false }
+            set_all(mut out, runs)
+            and_not_bits(mut out, one)
+        }
+        _ => {
+            let known = verdict(f, q, pats, seg, rg, mut no_evidence())
+            if known == ALL {
+                set_all(mut out, runs)
+                return true
+            }
+            clear_bits(mut out, runs)
+            if known == NONE { return true }
+            let one: Vec<u64> = []
+            for p in parts_of(seg, rg, q, leaf_field(f)) {
+                if !run_hits(f, pats, seg, rg, p, mut s, mut one)? { return false }
+                or_bits(mut out, one)
+            }
+        }
+    }
+    true
+}
+
+/// `part_hits` for runs. False when column `p` does not have one value per run.
+priv fn run_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, p: Part, mut s: Scan, mut out: Vec<u64>) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let runs = seg.meta.groups[rg].runs.len()
+    if p.kind == olly.core.T_STR {
+        if !read_run_str(mut s, seg, rg, p.col)? { return false }
+        if f is .Exists(_) { str_present(s.run_str, runs, mut out) } else { str_hits(f, pats, s.run_str, runs, [], mut out) }
+        return true
+    }
+    if p.col != olly.seg.C_NUM1 && p.col != olly.seg.C_NUM2 { return false }
+    if !read_run_u8(mut s, seg, rg, p.col)? { return false }
+    let vals: Vec<i64> = [b.to_i64() for b in s.bytes]
+    int_hits(f, vals, mut out)
+    true
+}
+
+/// Fills `s.run_str`. False when the column does not have one value per run.
+priv fn read_run_str(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    seg.read_run_str(rg, col, mut s.sc, mut s.run_str) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+/// Fills `s.bytes`, like `read_run_str`.
+priv fn read_run_u8(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    seg.read_run_u8(rg, col, mut s.sc, mut s.bytes) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+/// Sets `out` to the rows of the runs in `runs`.
+priv fn rows_of_runs(g: olly.seg.RowGroup, runs: [u64], mut out: Vec<u64>) {
+    clear_bits(mut out, g.rows)
+    let at: u64 = 0
+    for r in 0..g.runs.len() {
+        let n = g.runs[r].to_u64()
+        if olly.seg.bit(runs, r) { set_range(mut out, at, at + n) }
+        at += n
+    }
+}
+
+/// The ranks of a row group that lie in the time range: all, or found by a look at `ts`.
+priv fn ranks_in(seg: olly.seg.Segment, rg: u64, t: Span, u: Unit, mut s: Scan) -> (u64, u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if covers(t, u.min_ts, u.max_ts) { return (0, u.n) }
+    let at: Vec<i64> = [t.lo]
+    if t.hi < std.i64.MAX { at.push(t.hi + 1) }
+    let bounds = rank_bounds(mut s, seg, rg, at)?
+    (bounds[0], if bounds.len() > 1 { bounds[1] } else { u.n })
+}
+
+priv fn rank_bounds(mut s: Scan, seg: olly.seg.Segment, rg: u64, at: [i64]) -> Vec<u64> needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let out: Vec<u64> = []
+    seg.rank_bounds(rg, at, mut s.sc, mut out) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+    out
+}
+
+/// Fills `s.order` with the run of every rank, or leaves it empty when there is only one run.
+priv fn need_rank_runs(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    seg.read_rank_runs(rg, mut s.sc, mut s.order) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+/// Clears the rows whose rank is not in `from..to`.
+priv fn keep_ranks(mut s: Scan, seg: olly.seg.Segment, rg: u64, from: u64, to: u64, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    need_rank_runs(mut s, seg, rg)?
+    let rows = seg.meta.groups[rg].rows
+    let good: Vec<u64> = []
+    clear_bits(mut good, rows)
+    // Inside a run the ranks ascend, so the ranks in the range are one stretch of each run.
+    let runs = seg.meta.groups[rg].runs.view_of()
+    let before = count_runs(s.order, runs.len(), 0, from)
+    let inside = count_runs(s.order, runs.len(), from, to)
+    let at: u64 = 0
+    for r in 0..runs.len() {
+        set_range(mut good, at + before[r].to_u64(), at + (before[r] + inside[r]).to_u64())
+        at += runs[r].to_u64()
+    }
+    and_bits(mut sel, good)
+}
+
+/// Rows of each run among the ranks `from..to`. `order` is empty when there is only one run.
+@overflow(wrap)
+priv fn count_runs(order: [u8], runs: u64, from: u64, to: u64) -> Vec<u32> {
+    if order.len() == 0 { return [(to - from).to_u32()] }
+    // Four tables, because equal runs in a row would wait for each other's counts.
+    let n: [u32; 1024] = [0; 1024]
+    let d = order[from..to]
+    let k: u64 = 0
+    while k + 4 <= d.len() {
+        n[d[k].to_u64()] += 1
+        n[256 + d[k + 1].to_u64()] += 1
+        n[512 + d[k + 2].to_u64()] += 1
+        n[768 + d[k + 3].to_u64()] += 1
+        k += 4
+    }
+    while k < d.len() {
+        n[d[k].to_u64()] += 1
+        k += 1
+    }
+    Vec.from_fn(runs) { r => n[r] + n[256 + r] + n[512 + r] + n[768 + r] }
+}
+
+// ---- aggregation ----
+
+/// Rows `from..to` of a row group, all of group `g`.
+@derive(Copy)
+priv struct Stretch {
+    from: u64
+    to: u64
+    g: u32
+}
+
+/// Adds a row group whose selection and groups follow from its runs. False when they do not, and then nothing
+/// was added.
+priv fn add_runs(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, mut t: Partial) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let rg = u.at.to_u64()
+    let bucket: Option<i64> = .None
+    for k in j.q.group_by {
+        if k is .Bucket(width) {
+            if bucket.is_some() { return false }
+            bucket = .Some(width)
+        }
+    }
+    let only_rows = !j.plan.wants.any({ x => x.kind != S_ROWS })
+    let whole = covers(j.t, u.min_ts, u.max_ts)
+    if !only_rows && (bucket.is_some() || !whole) { return false }
+    if bucket is .Some(width) && (u.max_ts.to_f64() - u.min_ts.to_f64()) / width.to_f64() > MAX_EDGES { return false }
+    if !select_runs(j.f, j.q, j.pats, seg, rg, mut w.s, mut w.sel)? { return false }
+    if !any_bit(w.sel) { return true }
+    let runs = seg.meta.groups[rg].runs.len()
+    if !run_keys(j, seg, rg, mut w)? { return false }
+    w.grid_rows.clear()
+    if whole && bucket.is_none() {
+        let at: u64 = 0
+        w.stretches.clear()
+        for r in 0..runs {
+            let n = seg.meta.groups[rg].runs[r].to_u64()
+            if olly.seg.bit(w.sel, r) {
+                let g = run_group(j, r, .None, mut w, mut t)?
+                w.stretches.push(Stretch { from: at, to: at + n, g: g.to_u32() })
+            }
+            at += n
+        }
+        fit_states(j.plan, mut t)
+        w.rows.clear()
+        w.slots.clear()
+        for s in 0..j.plan.wants.len() { add_column(j, j.plan.wants[s], u, seg, mut w, mut t.states[s])? }
+        w.stretches.clear()
+        return true
+    }
+    if whole && bucket is .Some(width) && width % MINUTE == 0 && read_minutes(mut w.s, seg, rg)? {
+        let start = bucket_of(w.s.minutes.first, width)
+        let counts: Vec<u32> = Vec.filled(runs, 0u32)
+        for m in 0..w.s.minutes.count {
+            let now = bucket_of(w.s.minutes.first + m.to_i64() * MINUTE, width)
+            if now != start {
+                add_counts(j, counts, .Some(start), mut w, mut t)?
+                for c in mut counts { c = 0 }
+                start = now
+            }
+            for r in 0..runs { counts[r] += w.s.minutes.rows[m * runs + r] }
+        }
+        add_counts(j, counts, .Some(start), mut w, mut t)?
+        return true
+    }
+    let (from, to) = ranks_in(seg, rg, j.t, u, mut w.s)?
+    // The ranks where a new bucket starts.
+    let starts: Vec<i64> = [0]
+    let edges: Vec<u64> = [from, to]
+    if bucket is .Some(width) {
+        starts = bucket_starts(u.min_ts, u.max_ts, width)
+        edges = [0]
+        edges.append_copy(rank_bounds(mut w.s, seg, rg, starts[1..])?)
+        edges.push(u.n)
+        for e in mut edges { e = std.num.min(std.num.max(e, from), to) }
+    }
+    need_rank_runs(mut w.s, seg, rg)?
+    for b in 0..starts.len() {
+        if edges[b] == edges[b + 1] { continue }
+        let counts = count_runs(w.s.order, runs, edges[b], edges[b + 1])
+        add_counts(j, counts, if bucket.is_some() { .Some(starts[b]) } else { .None }, mut w, mut t)?
+    }
+    true
+}
+
+/// Adds the rows of every selected run to its group in the bucket that starts at `start`.
+priv fn add_counts(j: GroupJob, counts: [u32], start: Option<i64>, mut w: GroupScan, mut t: Partial) fails { olly.core.QueryError } {
+    if j.grid is .Some(p) && start is .Some(at) {
+        // Every run finds its row of the grid once per row group.
+        if w.grid_rows.len() == 0 {
+            for r in 0..counts.len() {
+                run_key(j, r, .None, mut w)
+                w.grid_rows.push(if olly.seg.bit(w.sel, r) { grid_key(p, mut t.grid, w.key) ?? NO_GRID_ROW } else { NO_GRID_ROW })
+            }
+        }
+        let column = column_of(p, at)
+        for r in 0..counts.len() {
+            if counts[r] == 0 || !olly.seg.bit(w.sel, r) { continue }
+            if w.grid_rows[r] == NO_GRID_ROW {
+                add_count(j, r, start, counts[r].to_u64(), mut w, mut t)?
+            } else {
+                t.grid.cells[w.grid_rows[r] * p.buckets + column] += counts[r].to_u64()
+            }
+        }
+        return
+    }
+    for r in 0..counts.len() {
+        if counts[r] > 0 && olly.seg.bit(w.sel, r) { add_count(j, r, start, counts[r].to_u64(), mut w, mut t)? }
+    }
+}
+
+/// The run has no row in the grid, because it is not selected or the grid is full.
+priv const NO_GRID_ROW: u64 = std.u64.MAX
+
+priv fn add_count(j: GroupJob, r: u64, start: Option<i64>, n: u64, mut w: GroupScan, mut t: Partial) fails { olly.core.QueryError } {
+    let g = run_group(j, r, start, mut w, mut t)?
+    fit_states(j.plan, mut t)
+    for s in 0..j.plan.wants.len() { t.states[s].counts[g] += n }
+}
+
+/// Width of the buckets that `olly.seg` counts ahead.
+priv const MINUTE: i64 = 60_000_000_000
+
+/// Fills `s.minutes`. False when the row group has no counts per minute.
+priv fn read_minutes(mut s: Scan, seg: olly.seg.Segment, rg: u64) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    seg.read_minutes(rg, mut s.sc, mut s.minutes) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+/// Most time buckets of one row group that are counted by run.
+priv const MAX_EDGES: f64 = 512.0
+
+/// The start of every bucket between two times.
+priv fn bucket_starts(min_ts: i64, max_ts: i64, width: i64) -> Vec<i64> {
+    let out: Vec<i64> = [bucket_of(min_ts, width)]
+    loop {
+        let next = out[out.len() - 1].checked_add(width) catch { std.Overflow => return out }
+        if next > max_ts { return out }
+        out.push(next)
+    }
+}
+
+/// Prepares the encoded `group_by` values of every run in `w.run_keys`: for field `k` and run `r` at `k * runs + r`.
+/// False when a field does not have one value per run.
+priv fn run_keys(j: GroupJob, seg: olly.seg.Segment, rg: u64, mut w: GroupScan) -> bool needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let runs = seg.meta.groups[rg].runs.len()
+    w.run_keys.clear()
+    for key in j.q.group_by {
+        let .Field(f) = key else {
+            for _ in 0..runs { w.run_keys.push([]) }
+            continue
+        }
+        let from = w.run_keys.len()
+        for _ in 0..runs { w.run_keys.push([E_NONE]) }
+        for p in parts_of(seg, rg, j.q, f) {
+            if p.kind == olly.core.T_STR {
+                if !read_run_str(mut w.s, seg, rg, p.col)? { return false }
+                for r in 0..runs {
+                    if w.s.run_str.get(r) is .Some(x) {
+                        w.run_keys[from + r].clear()
+                        put_str(mut w.run_keys[from + r], x)
+                    }
+                }
+            } else if p.col == olly.seg.C_NUM1 || p.col == olly.seg.C_NUM2 {
+                if !read_run_u8(mut w.s, seg, rg, p.col)? { return false }
+                for r in 0..runs {
+                    w.run_keys[from + r].clear()
+                    put_int(mut w.run_keys[from + r], w.s.bytes[r].to_i64())
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The group of run `r`, and of the bucket that starts at `start`.
+priv fn run_group(j: GroupJob, r: u64, start: Option<i64>, mut w: GroupScan, mut t: Partial) -> u64 fails { olly.core.QueryError } {
+    run_key(j, r, start, mut w)
+    add_group_key(j.g, mut t, w.key)?
+}
+
+/// Fills `w.key` with the group key of run `r`. Without `start` it has no entry for the bucket.
+priv fn run_key(j: GroupJob, r: u64, start: Option<i64>, mut w: GroupScan) {
+    let runs = if j.q.group_by.len() == 0 { 0 } else { w.run_keys.len() / j.q.group_by.len() }
+    w.key.clear()
+    for k in 0..j.q.group_by.len() {
+        w.key.push_bytes(w.run_keys[k * runs + r])
+        if j.q.group_by[k] is .Bucket(_) && start is .Some(at) { put_int(mut w.key, at) }
+    }
+}

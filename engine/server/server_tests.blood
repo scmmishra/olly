@@ -63,7 +63,7 @@ test "each ingest route and format stores the rows, plain and compressed" {
     for (route, format) in cases {
         let plain = encoded(route, format, records())
         for encoding in ["identity", "gzip", "zstd"] {
-            provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+            provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
                 let body = match encoding {
                     "gzip" => std.compress.gzip.compress(plain)
                     "zstd" => std.compress.zstd.compress(plain)
@@ -91,7 +91,7 @@ test "each ingest route and format stores the rows, plain and compressed" {
 }
 
 test "rejected records give a partial success in the request format" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         let proto_res = call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records_with_late())))
         assert proto_res.status == 200
         assert proto_res.content_type() is .Some(ct) && ct == "application/x-protobuf"
@@ -110,7 +110,7 @@ test "rejected records give a partial success in the request format" {
 }
 
 test "a batch without one good row is 200 and does not reach the engine" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         let late = records_with_late()[2..3].to_vec()
         let res = call(upload(.Logs, .Json, encoded(.Logs, .Json, late)))
         assert res.status == 200
@@ -125,7 +125,7 @@ test "engine refusals map to status codes and error bodies" {
         (.Io("bad disk"), 503, "io", 14), (.Closed, 503, "closed", 14),
     ]
     for (e, status, code, grpc) in cases {
-        provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
             Probe.fail_ingest(e)
             let p = call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
             assert p.status == status
@@ -142,7 +142,7 @@ test "engine refusals map to status codes and error bodies" {
 }
 
 test "a batch that can never fit is 413" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         Probe.fail_ingest(.TooLarge("send smaller batches"))
         let p = call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
         assert p.status == 413 && p.body[1] == 3 && !p.has_header("Retry-After")
@@ -161,7 +161,7 @@ priv fn wire_request(raw: str) -> Option<http.Request> {
 
 test "a 503 from a full worker queue is counted" {
     // `WorkerLane.None` turns every job away, like a pool with a full queue.
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api, http.WorkerLane.None, CountedLane } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api, http.WorkerLane.None, CountedLane } {
         for _ in 0..2 {
             let .Some(req) = wire_request("GET /trace/1 HTTP/1.1\r\nHost: x\r\n\r\n") else { break }
             assert http.WorkerLane.try_submit(1, http.ConnId { slot: 1, gen: 1 }, http.RequestMeta {}, move req, http.CompletedBody.Empty) is .Err(_)
@@ -172,7 +172,7 @@ test "a 503 from a full worker queue is counted" {
 }
 
 test "malformed ingest bodies are client errors" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         assert call(upload(.Logs, .Proto, b"\xff\xff\xff\xff")).status == 400
         assert call(upload(.Traces, .Proto, b"\x0a\x7f")).status == 400
         assert call(upload(.Logs, .Json, b"{\"resourceLogs\":[")).status == 400
@@ -189,7 +189,7 @@ test "malformed ingest bodies are client errors" {
 }
 
 test "oversized bodies are 413, before and after decompression" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         let big: Vec<u8> = Vec.filled(MAX_BODY + 1, ' ')
         assert call(upload(.Ndjson, .Ndjson, big)).status == 413
         let huge: Vec<u8> = Vec.filled(MAX_DECODED + 1, ' ')
@@ -200,7 +200,7 @@ test "oversized bodies are 413, before and after decompression" {
 }
 
 test "memory pressure and shutdown refuse uploads" {
-    provide { Probe.Memory, Fake, State.Live(1_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         let body = encoded(.Ndjson, .Ndjson, records())
         assert call(upload(.Ndjson, .Ndjson, body)).status == 200
         State.set_memtable_bytes(999)
@@ -218,7 +218,7 @@ test "memory pressure and shutdown refuse uploads" {
 }
 
 test "query answers rows and groups" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
         let rows = post("/query", "{\"signal\":\"logs\",\"filter\":{\"eq\":[\"service\",\"db\"]}}")
         assert rows.status == 200
@@ -242,7 +242,7 @@ test "query errors map to status codes" {
         (.MemoryExceeded, 422, "memory_exceeded"), (.Integrity("crc"), 500, "integrity"), (.Io("eio"), 500, "io"),
     ]
     for (e, status, code) in cases {
-        provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
             Probe.fail_queries(e)
             let want = "{\"error\":{\"code\":\"$code\""
             let rows = post("/query", "{\"signal\":\"logs\"}")
@@ -260,7 +260,7 @@ test "query errors map to status codes" {
 }
 
 test "malformed queries are 400" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         for body in ["", "{", "[]", "{\"signal\":\"metrics\"}", "{\"signal\":\"logs\",\"filter\":{\"regex\":[\"body\",\"(\"]}}"] {
             for path in ["/query", "/tail"] {
                 let res = post(path, body)
@@ -273,7 +273,7 @@ test "malformed queries are 400" {
 }
 
 test "a full query cap answers 503 and frees again" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         assert State.query_start(5) is .Some(5)
         let res = post("/query", "{\"signal\":\"logs\"}")
         assert res.status == 503 && res.has_header("Retry-After")
@@ -285,7 +285,7 @@ test "a full query cap answers 503 and frees again" {
 }
 
 test "cancel passes the id on" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         assert post("/query/42/cancel", "").status == 202
         assert Probe.get().cancelled == [42]
         for id in ["0", "x", "-1", "99999999999999999999"] { assert post("/query/$id/cancel", "").status == 400 }
@@ -294,7 +294,7 @@ test "cancel passes the id on" {
 }
 
 test "trace returns spans and logs of one trace, oldest first" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
         call(upload(.Traces, .Proto, encoded(.Traces, .Proto, records())))
         let body = text(get("/trace/$TRACE_HEX?start=5&end=1500"))
@@ -310,7 +310,7 @@ test "trace returns spans and logs of one trace, oldest first" {
 }
 
 test "trace says when a list was cut" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         let add = [TRACE_LIMIT - 1, 1]
         for n in add {
             assert !text(get("/trace/$TRACE_HEX")).contains("truncated")
@@ -328,7 +328,7 @@ test "trace says when a list was cut" {
 
 test "tail streams matching rows and reports drops" {
     let key = std.crypto.SipKey.from_bytes([7; 16])
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, http.SseHub.MemoryWithKey(key, http.SseHubConfig { max_pending_per_conn: 3 }), Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, http.SseHub.MemoryWithKey(key, http.SseHubConfig { max_pending_per_conn: 3 }), std.tasks.PoolTasks, Api } {
         let res = post("/tail", "{\"signal\":\"logs\",\"filter\":{\"eq\":[\"service\",\"db\"]}}")
         assert res.status == 200
         assert res.content_type() is .Some(ct) && ct.starts_with("text/event-stream")
@@ -358,7 +358,7 @@ test "tail streams matching rows and reports drops" {
 }
 
 test "a subscription the engine closed is forgotten" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, http.SseHub.None, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, http.SseHub.None, std.tasks.PoolTasks, Api } {
         assert post("/tail", "{\"signal\":\"logs\"}").status == 200
         assert State.tails().len() == 1
         Probe.close_tail(FAKE_SUB)
@@ -368,7 +368,7 @@ test "a subscription the engine closed is forgotten" {
 }
 
 test "readiness follows read_only" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         assert get("/readyz").status == 200
         Probe.set_stats(olly.engine.Stats { read_only: true })
         assert get("/readyz").status == 503
@@ -379,7 +379,7 @@ test "readiness follows read_only" {
 }
 
 test "metrics and stats list every series" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         Probe.set_stats(olly.engine.Stats { ingest_rows_logs: 12, min_ts: -5, read_only: true, segments: 3 })
         call(upload(.Traces, .Json, encoded(.Traces, .Json, records())))
         State.query_end(1, .Groups, 7_000_000, false)
@@ -409,7 +409,7 @@ test "metrics and stats list every series" {
 }
 
 test "unknown paths and wrong methods" {
-    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, std.tasks.PoolTasks, Api } {
         assert get("/nope").status == 404
         assert get("/v1/logs").status == 405
         assert post("/healthz", "").status == 405

@@ -266,6 +266,56 @@ test "the trace index is cached within its room and lookups agree" {
     }
 }
 
+test "the text index is cached within its room, prunes row groups and answers counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // 20 row groups of 100 rows. Each has ids of its own, and row group 3 one more sentence, with
+        // a separator that keeps it from sharing a template.
+        let recs: Vec<olly.core.Record> = Vec.from_fn(2000) { i =>
+            let id = std.enc.hex_str(le8(std.hash.mix64(i)))
+            olly.core.Record { ts: i.to_i64(), seq: i + 1, body: if i == 350 { "disk quota exceeded!" } else if i % 4 == 0 { "all is well" } else { "request $id done by worker_${i % 7}" } }
+        }
+        let w = one_segment(dir, recs, 100)?
+        defer close_world(move w)
+        assert w.segs[0].with({ f => f.text_cached() }) == 0
+        for room in [10i64, 1_000_000] {
+            let left: std.sync.Atomic<i64> = std.sync.Atomic.new(room)
+            let n = w.segs[0].with { f =>
+                let n: u64 = 0
+                f.with_text(left) { index => n = index.group_count() } catch { _ => n = 99 }
+                n
+            }
+            assert n == 20 && (w.segs[0].with({ f => f.text_cached() }) > 0) == (room > 10)
+        }
+        let id = std.enc.hex_str(le8(std.hash.mix64(777)))
+        // A filter may let a row group through by mistake, but seldom.
+        assert planned(body_contains(id, false), recs, w) <= 3
+        assert planned(body_token(id), recs, w) <= 3
+        assert planned(body_contains("request $id done", true), recs, w) <= 3
+        assert planned(body_contains("quota ex", false), recs, w) == 1
+        assert planned(body_contains("zebra", false), recs, w) == 0
+        assert planned(body_token("worker_9"), recs, w) == 0
+        assert planned(body_contains("worker_", false), recs, w) == 20
+        // Part of an id may be in any row group.
+        let part = id[3..7].clone()
+        assert planned(body_contains(part, false), recs, w) == 20
+        // Counts that static text decides need no read: the file is empty by now.
+        overwrite(dir.join("one.seg")?, [])?
+        let pats = olly.api.Patterns.compile([])?
+        for (needle, want) in [("is well", 500.0f64), ("quota", 1.0), ("request", 1499.0), ("zebra", 0.0)] {
+            let q = olly.core.Query { filter: body_contains(needle, false), aggs: [olly.core.Agg { func: .Count }] }
+            assert run_groups(q, pats, w.mem, w.segs, Ctl {})?.groups[0].vals[0] == .Some(want)
+        }
+    }
+}
+
+priv fn le8(x: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u64_le(x)
+    v
+}
+
 test "counts without a filter read no column" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?

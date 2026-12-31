@@ -4,8 +4,9 @@ namespace olly.query.bench
 //   blood build olly.query.bench.main -o <file> && <file> <scratch dir> 8
 // The first argument is an existing folder for the segment files. The second is the number of segments of
 // 250k rows. 64 of them (16M rows) take about 600 MB of disk while the bench runs. A third argument `corpus`
-// takes the rows of the benchmark generator (`olly.bench`) instead, and runs the searches and the distinct
-// count that are slowest there. `BLOOD_THREADS=1` in the environment gives the numbers of one core.
+// takes the rows of the benchmark generator (`olly.bench`) instead. `ONLY=text` in the environment runs only
+// the queries whose name holds that text. `KEEP=1` leaves the segment files in the folder and uses those it finds.
+// `BLOOD_THREADS=1` in the environment gives the numbers of one core.
 
 priv const SEGMENT_ROWS: u64 = 250_000
 priv const T0: i64 = 1_760_000_000_000_000_000
@@ -93,18 +94,20 @@ priv struct Failed { why: str }
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
-/// First, median and slowest of 15 runs, in milliseconds.
-priv fn time_it(name: str, run: () -> str fails E) needs { std.sys.Stdio } fails { E } {
+/// First, median and slowest of `$RUNS` runs, 15 by default, in milliseconds. Skips queries whose name lacks `$ONLY`, when it is set.
+priv fn time_it(name: str, run: () -> str fails E) needs { std.sys.Env, std.sys.Stdio } fails { E } {
+    if std.sys.Env.var("ONLY") is .Some(part) && !name.contains(part) { return }
     let took: Vec<u64> = []
     let what = ""
-    for _ in 0..15 {
+    let runs = std.num.parse_u64(std.sys.Env.var("RUNS") ?? "") ?? 15
+    for _ in 0..runs {
         let t0 = std.perf.now_ns()
         what = run()?
         took.push(std.perf.now_ns() - t0)
     }
     let first = took[0]
     took.sort_u64()
-    say("$name: median ${took[7].to_f64() / 1e6} ms, first ${first.to_f64() / 1e6} ms, max ${took[14].to_f64() / 1e6} ms; $what")
+    say("$name: median ${took[runs / 2].to_f64() / 1e6} ms, first ${first.to_f64() / 1e6} ms, max ${took[runs - 1].to_f64() / 1e6} ms; $what")
 }
 
 priv fn rows_of(q: olly.core.Query, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>]) -> str needs { std.sys.Fs, std.tasks.Tasks, olly.query.Stop } fails { olly.core.QueryError } {
@@ -129,7 +132,7 @@ priv fn body(needle: str, ci: bool) -> olly.core.Query {
 
 priv fn agg(func: olly.core.AggFn, field: olly.core.Field, q: f64) -> olly.core.Agg { olly.core.Agg { func, field: .Some(field), q } }
 
-priv fn run_all(mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], first: olly.core.RowBuf) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, olly.query.Stop } fails { olly.core.QueryError } {
+priv fn run_all(mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], first: olly.core.RowBuf) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, olly.query.Stop } fails { olly.core.QueryError } {
     let service = olly.core.Query { filter: .Cmp { field: .Service, op: .Eq, value: .Str("service-7") } }
     time_it("service = X, newest 100") { => rows_of(service, mem, segs)? }?
     let budget = olly.query.Ctl { max_memory_bytes: BUDGET }
@@ -171,7 +174,7 @@ priv fn run_all(mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared
 }
 
 /// The same newest-first and aggregation queries on rows that are still in memory.
-priv fn run_mem(mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, olly.query.Stop } fails { olly.core.QueryError } {
+priv fn run_mem(mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, olly.query.Stop } fails { olly.core.QueryError } {
     let count = olly.core.Agg { func: .Count }
     time_it("memtable: newest 100") { => rows_of(olly.core.Query {}, mem, segs)? }?
     let service = olly.core.Query { filter: .Cmp { field: .Service, op: .Eq, value: .Str("service-7") } }
@@ -196,16 +199,35 @@ priv fn corpus(rows: u64) -> olly.bench.Gen {
     olly.bench.Gen.new(1, olly.bench.GenConfig { rows, start_ts: T0, span_ns: (rows * CORPUS_GAP_NS).to_i64(), span_rows: rows })
 }
 
-priv fn write_corpus(dir: str, g: olly.bench.Gen, s: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_corpus(path: str, sig: olly.core.Signal, g: olly.bench.Gen, s: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bufs: Vec<olly.core.RowBuf> = Vec.from_fn(SEGMENT_ROWS / CORPUS_BATCH) { b =>
         let first = s * SEGMENT_ROWS + b * CORPUS_BATCH
         let rb = olly.core.RowBuilder.new()
-        for i in 0..CORPUS_BATCH { rb.push_record(g.record(olly.core.Signal.Logs, first + i)) }
+        for i in 0..CORPUS_BATCH { rb.push_record(g.record(sig, first + i)) }
         let buf = rb.finish()
         buf.base_seq = first
         buf
     }
-    let _ = olly.seg.write_segment("$dir/$s.seg", olly.core.Signal.Logs, s, bufs, std.i64.MIN, std.i64.MAX)?
+    let _ = olly.seg.write_segment(path, sig, s, bufs, std.i64.MIN, std.i64.MAX)?
+}
+
+/// Segments of spans in a run on the corpus.
+priv const SPAN_SEGMENTS: u64 = 8
+
+/// Average and p99 of the span durations of every service.
+priv fn run_spans(dir: str, g: olly.bench.Gen) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, olly.query.Stop } fails { std.sys.IoError, olly.seg.SegError, olly.core.QueryError } {
+    let segs: Vec<std.sync.Shared<olly.seg.SegFile>> = Vec.new_linear()
+    defer drop_all(move segs)
+    let none: Vec<std.sync.Shared<olly.core.RowBuf>> = Vec.new_linear()
+    defer drop_batches(move none)
+    for s in 0..SPAN_SEGMENTS {
+        let path = "$dir/spans.seg"
+        write_corpus(path, olly.core.Signal.Traces, g, s)?
+        segs.push_linear(std.sync.Shared.new(olly.seg.SegFile.new(olly.seg.Segment.open(path)?)))
+        std.sys.Fs.remove(path)?
+    }
+    let q = olly.core.Query { signal: .Traces, group_by: [.Field(.Service)], aggs: [agg(.Avg, .Dur, 0.0), agg(.Quantile, .Dur, 0.99)] }
+    time_it("spans: avg and p99 of the duration by service") { => groups_of(q, none, segs)? }?
 }
 
 /// The id of a request that some line names: its only variable of 16 hex digits.
@@ -224,7 +246,7 @@ priv fn request_id(g: olly.bench.Gen) -> str {
 
 priv fn count_of(needle: str, ci: bool) -> olly.core.Query { olly.core.Query { aggs: [olly.core.Agg { func: .Count }], ..body(needle, ci) } }
 
-priv fn run_corpus(g: olly.bench.Gen, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, olly.query.Stop } fails { olly.core.QueryError } {
+priv fn run_corpus(g: olly.bench.Gen, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, olly.query.Stop } fails { olly.core.QueryError } {
     let rare = "segv_0xdeadc0de"
     time_it("token, rare variable") { => rows_of(olly.core.Query { filter: .Token { field: .Body, token: rare.clone() } }, mem, segs)? }?
     time_it("contains, same text") { => rows_of(body(rare, false), mem, segs)? }?
@@ -258,11 +280,25 @@ priv fn run_corpus(g: olly.bench.Gen, mem: [std.sync.Shared<olly.core.RowBuf>], 
         let part = olly.core.Query { start: end - (units * 15_625 * CORPUS_GAP_NS).to_i64(), ..per_minute.clone() }
         time_it("count by service and minute, last $units row groups") { => groups_of(part, mem, segs)? }?
     }
+    for rows in [1u32, 100] { time_it("fetch $rows rows of one row group") { => fetch_some(segs, rows) } }
     let newest = olly.core.Query { filter: .Cmp { field: .Service, op: .Eq, value: .Str(SOME_SERVICE) } }
     for limit in [100u64, 1000, 5000] {
         let page = olly.core.Query { limit, ..newest.clone() }
         time_it("one service, newest $limit") { => rows_of(page, mem, segs)? }?
     }
+}
+
+/// Fetches the first rows of 16 row groups, one after the other. Divide the time by 16.
+priv fn fetch_some(segs: [std.sync.Shared<olly.seg.SegFile>], rows: u32) -> str needs { std.sys.Fs } {
+    let sc = olly.seg.Scratch.new()
+    let found: u64 = 0
+    for i in 0..16 {
+        segs[i % segs.len()].with { f =>
+            let picks: Vec<u32> = Vec.from_fn(rows.to_u64()) { k => (k * 100 + i).to_u32() }
+            found += (f.seg.materialize(i % f.seg.group_count(), picks, mut sc) catch { _ => [] }).len()
+        }
+    }
+    "$found rows of 16 row groups"
 }
 
 pub fn main() -> u8 {
@@ -292,19 +328,24 @@ priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tas
         defer drop_all(move no_segs)
         let mem: Vec<std.sync.Shared<olly.core.RowBuf>> = Vec.new_linear()
         defer drop_batches(move mem)
-        let ids: Vec<u64> = Vec.from_fn(n) { i => i }
+        let keep = std.sys.Env.var("KEEP").is_some()
+        let ids: Vec<u64> = []
+        for i in 0..n { if !keep || !std.sys.Fs.exists("$dir/$i.seg")? { ids.push(i) } }
         let from_corpus = args.len() > 2 && args[2] == "corpus"
         let g = corpus(n * SEGMENT_ROWS)
-        let done = std.tasks.par_map_dynamic(ids, 1) { s => if from_corpus { try write_corpus(dir, g, s) } else { try write_one(dir, s) } }
+        let done = std.tasks.par_map_dynamic(ids, 1) { s => if from_corpus { try write_corpus("$dir/$s.seg", olly.core.Signal.Logs, g, s) } else { try write_one(dir, s) } }
         for w in move done { w? }
         for s in 0..n {
             let path = "$dir/$s.seg"
             segs.push_linear(std.sync.Shared.new(olly.seg.SegFile.new(olly.seg.Segment.open(path)?)))
-            std.sys.Fs.remove(path)?
+            if !keep { std.sys.Fs.remove(path)? }
         }
         if from_corpus {
             say("${n * SEGMENT_ROWS} rows of the benchmark corpus, ${std.tasks.Tasks.width()} threads")
-            provide { olly.query.Stop.Never } { run_corpus(g, none, segs)? }
+            provide { olly.query.Stop.Never } {
+                run_corpus(g, none, segs)?
+                run_spans(dir, g)?
+            }
             return 0
         }
         // The first batch of segment 0 again: its generator starts with the same seed.

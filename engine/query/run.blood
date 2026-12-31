@@ -41,7 +41,7 @@ pub fn Span.has(t: Span, ts: i64) -> bool { ts >= t.lo && ts <= t.hi }
 priv fn meets(t: Span, min_ts: i64, max_ts: i64) -> bool { t.lo <= t.hi && min_ts <= t.hi && max_ts >= t.lo }
 
 @inline
-pub fn Span.covers(t: Span, min_ts: i64, max_ts: i64) -> bool { min_ts >= t.lo && max_ts <= t.hi }
+priv fn covers(t: Span, min_ts: i64, max_ts: i64) -> bool { min_ts >= t.lo && max_ts <= t.hi }
 
 priv fn span_of(q: olly.core.Query, ctl: Ctl) -> Span {
     if q.end == std.i64.MIN { return Span { lo: 1, hi: 0 } }
@@ -131,18 +131,13 @@ priv fn check_filter(q: olly.core.Query, f: olly.core.Filter) fails { olly.core.
 
 // ---- selecting rows ----
 
-/// Sets `sel` to the visible rows of row group `rg` that pass `f`.
+/// Sets `sel` to the visible rows of the row group that pass `f`.
 priv fn select_rows(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, u: Unit, t: Span, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rg = u.at.to_u64()
-    if t.covers(u.min_ts, u.max_ts) {
-        set_all(mut sel, u.n)
-    } else {
-        let at = need_int(mut s, seg, rg, olly.seg.C_TS)?
-        let ts = s.ints[at].data.vals.view_of()
-        let lo = t.lo
-        let hi = t.hi
-        bits_where(u.n, mut sel) { i => ts[i] >= lo && ts[i] <= hi }
-    }
+    s.cls = u.cls.clone()
+    set_all(mut sel, u.n)
+    let (from, to) = ranks_in(seg, rg, t, u, mut s)?
+    if from > 0 || to < u.n { keep_ranks(mut s, seg, rg, from, to, mut sel)? }
     narrow(f, q, pats, seg, rg, mut s, mut sel)?
 }
 

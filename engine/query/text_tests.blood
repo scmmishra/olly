@@ -133,12 +133,12 @@ priv fn random_text(mut r: std.rand.Rng, most: u64) -> str {
     s
 }
 
-/// A body from one of a few shapes, where `#` is replaced by a random token with a digit.
+/// A body from one of a few shapes, where `#` is replaced by a random token with or without a digit.
 priv fn from_shape(mut r: std.rand.Rng, shape: str) -> str {
     let s = ""
     for part in shape.split("#") {
         s.push(part)
-        s.push(["1", "2a", "a1", "é2", "12", "_1"][r.below(6)])
+        s.push(["1", "2a", "a1", "é2", "12", "_1", "a", "B", "ab", "é", "aab", "_"][r.below(12)])
     }
     s
 }
@@ -151,6 +151,12 @@ priv fn piece_of(mut r: std.rand.Rng, s: str) -> str {
     let out = s[from..to].clone()
     if r.below(4) == 0 { out.push(PIECES[r.below(PIECES.len())]) }
     out
+}
+
+/// A whole token of `s` in small letters, or nothing.
+priv fn whole_token(mut r: std.rand.Rng, s: str) -> str {
+    let found = pieces_of(s, true, true)
+    if found.len() == 0 { "" } else { std.text.from_utf8_lossy(found[r.below(found.len())].text) }
 }
 
 test "differential: body searches on random templates" (seed: u64) {
@@ -185,7 +191,7 @@ test "differential: body searches on random templates" (seed: u64) {
                     let part = start[..k].clone()
                     body_prefix(part, ci)
                 }
-                4 => body_token(std.text.ascii_lower_str(text))
+                4 => body_token(if r.below(2) == 0 { std.text.ascii_lower_str(text) } else { whole_token(mut r, recs[r.below(90)].body) })
                 _ => {
                     let ops: [olly.core.Op; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
                     body_cmp(ops[r.below(6)], recs[r.below(90)].body)

@@ -79,12 +79,20 @@ priv fn same_record(a: olly.core.Record, b: olly.core.Record) -> bool {
     true
 }
 
-/// Every record of the segment, in file order.
+/// The row of every rank of a row group.
+priv fn rank_rows(s: Segment, rg: u64) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let sc = Scratch.new()
+    if need_order(s, rg, mut sc)? { sc.row_of.clone() } else { Vec.from_fn(s.meta.groups[rg].rows) { i => i.to_u32() } }
+}
+
+/// Every record of the segment, row group by row group, each in (ts, seq) order.
 priv fn read_all(s: Segment) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let out: Vec<olly.core.Record> = []
+    let sc = Scratch.new()
     for rg in 0..s.group_count() {
         let rows: Vec<u32> = Vec.from_fn(s.meta.groups[rg].rows) { i => i.to_u32() }
-        let part = s.materialize(rg, rows)?
+        let part = s.materialize(rg, rows, mut sc)?
+        part.sort_by { a, b => cmp_rec(a, b) }
         out.append_move(move part)
     }
     out
@@ -163,7 +171,8 @@ test "one Segment serves several worker threads through Shared" {
 
 priv fn group_matches(s: Segment, rg: u64, rg_rows: u64, want: Vec<olly.core.Record>) -> bool needs { std.sys.Fs } {
     let rows: Vec<u32> = Vec.from_fn(s.meta.groups[rg].rows) { i => i.to_u32() }
-    let got: Vec<olly.core.Record> = try { s.materialize(rg, rows)? } catch { _ => return false }
+    let got: Vec<olly.core.Record> = try { s.materialize(rg, rows, mut Scratch.new())? } catch { _ => return false }
+    got.sort_by { a, b => cmp_rec(a, b) }
     for i in 0..got.len() {
         if !same_record(got[i], want[rg * rg_rows + i]) { return false }
     }

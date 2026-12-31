@@ -1,32 +1,45 @@
 namespace olly.seg
 
-// Segment file format, version 2. All integers are little-endian.
+// Segment file format, version 3. All integers are little-endian.
 //
 //   chunk*            one per (row group, column) that has at least one value, back to back. Columns of
 //                     a row group with equal chunks share one
 //   trace index       bloom filters, see bloom.blood (absent when no row has a trace id)
-//   footer            zstd frame, or raw bytes when zstd does not shrink it
+//   text index        templates and filters, see textindex.blood (absent when no body is stored as templates)
+//   footer
 //   trailer           TRAILER_LEN bytes at the end of the file:
 //     +0  footer offset: u64     +8  footer stored length: u32     +12 footer raw length: u32
 //     +16 xxh64 of the stored footer: u64
 //     +24 format version: u32    +28 magic: u32                    +32 xxh64 of bytes 0..32: u64
 //
-// Chunks have no header. Offset, lengths, encoding and checksum of a chunk are in the footer, so a
-// chunk read from the wrong place also fails its checksum. Checksums are xxh64 over stored bytes.
-// Chunk layouts are in cols.blood, integer packing in ints.blood, body templates in body.blood,
+// Offset, lengths, encoding and checksum of a chunk are in the footer, so a chunk read from the wrong
+// place also fails its checksum. Checksums are xxh64 over stored bytes. Chunks and the footer are cut
+// into parts that are compressed one by one, see parts.blood.
+//
+// Rows of a row group are cut into runs. A run holds the rows with one service, name and `num1`, and the
+// rows of a run are in (ts, seq) order. So a column that follows from these three has one value per run, and
+// is stored that way (Derived from C_ORDER). `ts`, `seq` and the ids are close to sorted or refer to rows
+// nearby, so they are the exception: their chunks hold the values in (ts, seq) order. C_ORDER gives the
+// run of every row in that order, which is all a reader needs to go from one order to the other. A row's
+// place in (ts, seq) order is its "rank". A row group with one run has no C_ORDER chunk.
+//
+// Chunk layouts are in cols.blood and times.blood, integer packing in ints.blood, body templates in body.blood,
 // their variables in slots.blood.
 //
 // Footer: signal u8, gen u64, rows u64, min_ts i64, max_ts i64, min_seq u64, max_seq u64,
-//   trace index (offset u64, length u64, xxh64 u64),
+//   trace index (offset u64, length u64, xxh64 u64), text index (offset, length, raw length, xxh64: u64 each),
 //   n u32, then n attribute columns (type u8, key), sorted by (key bytes, type),
-//   n u32, then n row groups (rows u32, min_ts i64, max_ts i64, n u32, then n chunks).
-// Chunk entry: column u32, encoding u8, zstd u8, present u32, offset u64, stored length u32,
-//   raw length u32, xxh64 u64, lo u64, hi u64, constant value. Keys and constants are length u32 + bytes.
+//   n u32, then n row groups (rows u32, min_ts i64, max_ts i64, n u32, then n chunks, n u32, then n run
+//   lengths u32).
+// Chunk entry: column u32, encoding u8, present u32, offset u64, stored length u32,
+//   raw length u32, xxh64 u64, lo u64, hi u64, value, absent runs. Keys, values and absent runs are
+//   length u32 + bytes. The value is a constant, or the raw bytes of a small chunk, which then has no
+//   bytes of its own in the file.
 
 /// Rows per row group. The last row group of a segment may be shorter.
 pub const RG_ROWS: u64 = 16384
 
-priv const VERSION: u32 = 2
+priv const VERSION: u32 = 3
 priv const MAGIC: u32 = 0x4745_534F
 priv const TRAILER_LEN: u64 = 40
 
@@ -49,7 +62,11 @@ pub const C_NAME: u32 = 9
 pub const C_BODY: u32 = 10
 pub const C_BODY_IDS: u32 = 11
 pub const C_BODY_VARS: u32 = 12
-pub const C_ATTRS: u32 = 13
+/// Order of the rows, see the top of this file.
+pub const C_ORDER: u32 = 13
+/// Rows per run and minute, see times.blood.
+pub const C_MINUTES: u32 = 14
+pub const C_ATTRS: u32 = 15
 
 /// How the bytes of a chunk are laid out (see cols.blood).
 @derive(Copy, Eq, Show)
@@ -75,6 +92,10 @@ pub enum Enc {
     Parents
     Derived
     DerivedBytes
+    Ipv4
+    Order
+    Time
+    Minutes
 }
 
 priv fn enc_code(e: Enc) -> u8 {
@@ -99,6 +120,10 @@ priv fn enc_code(e: Enc) -> u8 {
         .Parents => 17
         .Derived => 18
         .DerivedBytes => 19
+        .Ipv4 => 20
+        .Order => 21
+        .Time => 22
+        .Minutes => 23
     }
 }
 
@@ -124,6 +149,10 @@ priv fn enc_from(code: u8) -> Option<Enc> {
         17 => .Some(Enc.Parents)
         18 => .Some(Enc.Derived)
         19 => .Some(Enc.DerivedBytes)
+        20 => .Some(Enc.Ipv4)
+        21 => .Some(Enc.Order)
+        22 => .Some(Enc.Time)
+        23 => .Some(Enc.Minutes)
         _ => .None
     }
 }
@@ -138,13 +167,16 @@ pub struct Chunk {
     /// is NaN. String columns: `lo` is the fingerprint, see `may_equal`. Others: 0.
     pub lo: u64
     pub hi: u64
-    /// `Const` only: string bytes, 8 bytes of an integer or float, or 1 byte for `num1`, `num2` and bools.
+    /// `Const`: string bytes, 8 bytes of an integer or float, or 1 byte for `num1`, `num2` and bools.
+    /// Other encodings: the raw bytes when `stored_len` is 0, else empty.
     pub value: Vec<u8>
-    /// Bytes this chunk takes in the file. 0 for `Const`.
+    /// Attribute columns: bitmap of the runs in which no row has a value, lowest bit first. Empty when there is
+    /// none or the column has a value in every row.
+    pub absent: Vec<u8>
+    /// Bytes this chunk takes in the file. 0 when the footer holds all of it.
     pub stored_len: u32
     pub raw_len: u32
     priv off: u64
-    priv zstd: bool
     priv sum: u64
 }
 
@@ -152,6 +184,10 @@ pub fn Chunk.min_i64(c: Chunk) -> i64 { c.lo.to_i64() }
 pub fn Chunk.max_i64(c: Chunk) -> i64 { c.hi.to_i64() }
 pub fn Chunk.min_f64(c: Chunk) -> f64 { std.f64.from_bits(c.lo) }
 pub fn Chunk.max_f64(c: Chunk) -> f64 { std.f64.from_bits(c.hi) }
+
+/// False when no row of run `r` has a value.
+@inline
+pub fn Chunk.in_run(c: Chunk, r: u64) -> bool { r / 8 >= c.absent.len() || (c.absent[r / 8] >> (r % 8).to_u8()) & 1 == 0 }
 
 /// Where the chunk starts in the file. Columns with equal chunks share one.
 pub fn Chunk.offset(c: Chunk) -> u64 { c.off }
@@ -175,6 +211,8 @@ pub struct RowGroup {
     /// Ids of the columns that have a value in this row group, ascending. Parallel to `chunks`.
     pub cols: Vec<u32>
     pub chunks: Vec<Chunk>
+    /// Rows of each run, in row order.
+    pub runs: Vec<u32>
 }
 
 /// The chunk of a column, or `.None` when no row of the group has a value in it.
@@ -204,7 +242,20 @@ pub struct Meta {
     pub trace_index_len: u64
     priv trace_index_off: u64
     priv trace_index_sum: u64
+    /// Where the text index is. Its length is 0 when no row group has one.
+    pub text_index: Blob
 }
+
+/// Bytes in the file outside the row groups, stored in parts.
+@derive(Copy)
+pub struct Blob {
+    priv off: u64
+    pub len: u64
+    priv raw_len: u64
+    priv sum: u64
+}
+
+priv const NO_BLOB: Blob = Blob { off: 0, len: 0, raw_len: 0, sum: 0 }
 
 /// Orders attribute columns by (key bytes, type).
 priv fn col_cmp(key: [u8], ty: u8, other: Column) -> Ordering {
@@ -244,6 +295,7 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
     out.push_u64_le(m.trace_index_off)
     out.push_u64_le(m.trace_index_len)
     out.push_u64_le(m.trace_index_sum)
+    for x in [m.text_index.off, m.text_index.len, m.text_index.raw_len, m.text_index.sum] { out.push_u64_le(x) }
     out.push_u32_le(m.attrs.len().to_u32())
     for a in m.attrs {
         out.push_byte(a.ty)
@@ -256,6 +308,8 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
         out.push_u64_le(g.max_ts.to_u64())
         out.push_u32_le(g.chunks.len().to_u32())
         for i in 0..g.chunks.len() { put_chunk(mut out, g.cols[i], g.chunks[i]) }
+        out.push_u32_le(g.runs.len().to_u32())
+        for n in g.runs { out.push_u32_le(n) }
     }
     out
 }
@@ -263,7 +317,6 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
 priv fn put_chunk(mut out: Vec<u8>, col: u32, c: Chunk) {
     out.push_u32_le(col)
     out.push_byte(enc_code(c.enc))
-    out.push_byte(if c.zstd { 1 } else { 0 })
     out.push_u32_le(c.present)
     out.push_u64_le(c.off)
     out.push_u32_le(c.stored_len)
@@ -272,6 +325,7 @@ priv fn put_chunk(mut out: Vec<u8>, col: u32, c: Chunk) {
     out.push_u64_le(c.lo)
     out.push_u64_le(c.hi)
     put_bytes(mut out, c.value)
+    put_bytes(mut out, c.absent)
 }
 
 priv fn take_u8(d: [u8], mut at: u64) -> u8 fails { SegError } { take(d, mut at, 1)?[0] }
@@ -297,10 +351,13 @@ priv fn decode_footer(d: [u8], data_end: u64) -> Meta fails { SegError } {
         trace_index_off: take_u64(d, mut at)?
         trace_index_len: take_u64(d, mut at)?
         trace_index_sum: take_u64(d, mut at)?
+        text_index: Blob { off: take_u64(d, mut at)?, len: take_u64(d, mut at)?, raw_len: take_u64(d, mut at)?, sum: take_u64(d, mut at)? }
         attrs: []
         groups: []
     }
     check_span(m.trace_index_off, m.trace_index_len, data_end)?
+    check_span(m.text_index.off, m.text_index.len, data_end)?
+    if m.text_index.raw_len > MAX_CHUNK_BYTES { fail bad("impossible text index length") }
     let n_attrs = take_u32(d, mut at)?
     for i in 0..n_attrs {
         let ty = take_u8(d, mut at)?
@@ -333,6 +390,7 @@ priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: u64) -> RowGr
         max_ts: take_u64(d, mut at)?.to_i64()
         cols: []
         chunks: []
+        runs: []
     }
     if g.rows == 0 || g.rows > MAX_RG_ROWS { fail bad("impossible row group size") }
     let n = take_u32(d, mut at)?
@@ -343,12 +401,21 @@ priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: u64) -> RowGr
         g.cols.push(col)
         g.chunks.push(decode_chunk(d, mut at, g.rows, data_end)?)
     }
+    let sum: u64 = 0
+    let runs = take_u32(d, mut at)?
+    for _ in 0..runs {
+        let len = take_u32(d, mut at)?
+        if len == 0 { fail bad("empty run") }
+        g.runs.push(len.to_u32())
+        sum += len
+    }
+    if sum != g.rows { fail bad("runs do not match the rows") }
+    if runs > 1 && g.chunk(C_ORDER).is_none() { fail bad("the order of the rows is missing") }
     g
 }
 
 priv fn decode_chunk(d: [u8], mut at: u64, rows: u64, data_end: u64) -> Chunk fails { SegError } {
     let .Some(enc) = enc_from(take_u8(d, mut at)?) else { fail bad("unknown chunk encoding") }
-    let zstd = take_u8(d, mut at)? != 0
     let present = take_u32(d, mut at)?.to_u32()
     let off = take_u64(d, mut at)?
     let stored_len = take_u32(d, mut at)?.to_u32()
@@ -357,9 +424,11 @@ priv fn decode_chunk(d: [u8], mut at: u64, rows: u64, data_end: u64) -> Chunk fa
     let lo = take_u64(d, mut at)?
     let hi = take_u64(d, mut at)?
     let value = take_bytes(d, mut at)?.to_vec()
+    let absent = take_bytes(d, mut at)?.to_vec()
     if present.to_u64() > rows { fail bad("more values than rows") }
+    if stored_len == 0 && enc != Enc.Const && value.len() != raw_len.to_u64() { fail bad("chunk without bytes") }
     if enc == Enc.Const && present.to_u64() != rows { fail bad("constant chunk with missing rows") }
     if raw_len.to_u64() > MAX_CHUNK_BYTES { fail bad("impossible chunk size") }
     check_span(off, stored_len.to_u64(), data_end)?
-    Chunk { enc, present, lo, hi, value, stored_len, raw_len, off, zstd, sum }
+    Chunk { enc, present, lo, hi, value, absent, stored_len, raw_len, off, sum }
 }

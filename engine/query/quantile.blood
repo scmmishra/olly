@@ -71,6 +71,38 @@ pub fn Sketch.add(mut s: Sketch, x: f64) {
     }
 }
 
+/// `add` for many integers.
+@overflow(wrap)
+priv fn sketch_ints(mut s: Sketch, vals: [i64]) {
+    let rest: Vec<i64> = []
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let base = s.pos.base
+    let len = s.pos.counts.len()
+    if len > 0 {
+        let counts = s.pos.counts.items.slice_mut(0, len)
+        for v in vals {
+            // A negative number has the sign bit set, and 0 no bit, so neither is near the buckets.
+            let at = (std.f64.to_bits(v.to_f64()) >> BUCKET_SHIFT) - base
+            if at < len && v > 0 {
+                counts[at] += 1
+                lo = if v < lo { v } else { lo }
+                hi = if v > hi { v } else { hi }
+            } else {
+                rest.push(v)
+            }
+        }
+    } else {
+        rest = vals.to_vec()
+    }
+    if hi > 0 {
+        s.n += vals.len() - rest.len()
+        s.lo = std.num.min(s.lo, lo.to_f64())
+        s.hi = std.num.max(s.hi, hi.to_f64())
+    }
+    for v in rest { s.add(v.to_f64()) }
+}
+
 pub fn Sketch.merge(mut s: Sketch, o: Sketch) {
     s.n += o.n
     s.zeros += o.zeros
@@ -139,6 +171,16 @@ pub fn Quants.add(mut s: Quants, g: u64, x: f64) {
     s.small[g].push(x)
     s.held += 1
     if s.small[g].len() > EXACT_VALUES { s.to_sketch(g) }
+}
+
+/// `add` for many integers of one group.
+pub fn Quants.add_all(mut s: Quants, g: u64, vals: [i64]) {
+    let i: u64 = 0
+    while i < vals.len() && s.big_of[g] == NO_ENTRY {
+        s.add(g, vals[i].to_f64())
+        i += 1
+    }
+    if i < vals.len() { sketch_ints(mut s.big[s.big_of[g].to_u64()], vals[i..]) }
 }
 
 pub fn Quants.to_sketch(mut s: Quants, g: u64) {

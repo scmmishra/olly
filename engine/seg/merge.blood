@@ -1,0 +1,334 @@
+namespace olly.seg
+
+// Second pass over the templates of a row group. The first pass (`split_body`) makes a variable of every
+// token with a digit, so free text without digits gives a template to every sentence. This pass joins
+// templates that differ in words only.
+//
+// Templates with the same separators and the same number of tokens form a group. At one token place the
+// templates of a group may differ. The place becomes a variable when some template has a variable there, when
+// it holds more than SPLIT_WORDS different words, or when a word there has fewer than SPLIT_ROWS rows on
+// average. Otherwise its words split the group. A place that became a variable stays one in every part of
+// the group. So a text with n rows gets at most n / SPLIT_ROWS templates more than it has different separators.
+//
+// The other way round, a variable that has one value in all rows of a template with at least SAME_ROWS rows
+// becomes part of the template. That is common for version numbers and dates.
+//
+// The result depends on the texts and their order alone. The time is linear in the size of the templates,
+// times the number of splits a group goes through, which is at most log(rows) for groups of even size and
+// SPLIT_LIMIT for any group.
+
+priv const SPLIT_WORDS: u64 = 4
+priv const SPLIT_ROWS: u64 = 16
+priv const SAME_ROWS: u64 = 16
+/// Splits one after the other. A group that was split this often gets variables for all its other differences.
+priv const SPLIT_LIMIT: u32 = 24
+
+/// A set of templates that become one: `order[from..to]`, with the places in `kinds[kinds_at..]`.
+@derive(Copy)
+priv struct Family {
+    from: u64
+    to: u64
+    kinds_at: u64
+    splits: u32
+}
+
+/// The same token in every template: a word, or until `list_slots` a variable.
+priv const P_STATIC: u8 = 0
+priv const P_VAR: u8 = 1
+/// A variable whose rows all have the value of `Merger.one`.
+priv const P_ONE: u8 = 2
+
+/// Working space, reused for every column.
+priv struct Merger {
+    /// Tokens of all templates: offset and length in the text of the list, and a hash.
+    at: Vec<u32>
+    len: Vec<u32>
+    hash: Vec<u64>
+    /// First token of each template, plus one end entry.
+    first: Vec<u32>
+    shapes: Interner
+    shape: Vec<u8>
+    shape_of: Vec<u32>
+    order: Vec<u32>
+    rows: Vec<u64>
+    kinds: Vec<u8>
+    /// Next to `kinds`: index of the first variable of a place, or NO_VAR.
+    one: Vec<u32>
+    /// Tokens of each template that are variables in the end, and the first of them for each template.
+    slots: Vec<u32>
+    first_slot: Vec<u32>
+    todo: Vec<Family>
+    /// Family that each template ended in.
+    family_of: Vec<u32>
+    done: Vec<Family>
+    vars: StrList
+}
+
+priv fn merger_new() -> Merger {
+    Merger {
+        at: [], len: [], hash: [], first: [], shapes: interner_new(), shape: [], shape_of: [], order: [], rows: []
+        kinds: [], one: [], slots: [], first_slot: [], todo: [], family_of: [], done: [], vars: StrList.new()
+    }
+}
+
+/// Joins the templates in `list`. `ids` holds the template of each text and `vars` the variables of all
+/// texts, in order. Both follow the change.
+priv fn merge_templates(mut m: Merger, mut list: StrList, mut ids: Vec<u64>, mut vars: StrList, cls: [u8]) {
+    find_tokens(mut m, list, cls)
+    fill_all(mut m.rows, list.len(), 0u64)
+    for e in ids { m.rows[e] += 1 }
+    split_families(mut m, list)
+    list_slots(mut m, list.len())
+    find_constants(mut m, ids, vars)
+    let changed = m.done.len() < list.len() || m.kinds.any({ k => k == P_ONE })
+    if !changed { return }
+    rewrite_vars(mut m, list, ids, vars)
+    std.mem.swap(mut m.vars, mut vars)
+    let joined = StrList.new()
+    for f in m.done { join_family(m, f, list, mut joined) }
+    for i in 0..ids.len() { ids[i] = m.family_of[ids[i]].to_u64() }
+    list = joined
+}
+
+/// Fills the token arrays and groups the templates by their separators.
+priv fn find_tokens(mut m: Merger, list: StrList, cls: [u8]) {
+    m.at.clear()
+    m.len.clear()
+    m.hash.clear()
+    m.first.clear()
+    m.shape_of.clear()
+    interner_reset(mut m.shapes, list.len())
+    for e in 0..list.len() {
+        m.first.push(m.at.len().to_u32())
+        let t = list.entry(e)
+        let base = list.offs[e].to_u64()
+        m.shape.clear()
+        let at: u64 = 0
+        while at < t.len() {
+            let from = at
+            while at < t.len() && cls[t[at].to_u64()] == 0 { at += 1 }
+            m.shape.push_bytes(t[from..at])
+            if at == t.len() { break }
+            let start = at
+            while at < t.len() && cls[t[at].to_u64()] != 0 { at += 1 }
+            m.shape.push_byte(VAR_MARK)
+            m.at.push((base + start).to_u32())
+            m.len.push((at - start).to_u32())
+            m.hash.push(if t[start] == VAR_MARK { MARK_HASH } else { std.hash.wyhash(t[start..at], 0) | 1 })
+        }
+        m.shape_of.push(intern(mut m.shapes, m.shape).to_u32())
+    }
+    m.first.push(m.at.len().to_u32())
+}
+
+/// Hash of the token VAR_MARK. No other token has an even one.
+priv const MARK_HASH: u64 = 0
+
+priv fn split_families(mut m: Merger, list: StrList) {
+    // Templates in the order of their groups, and of the list inside a group.
+    let n = m.shape_of.len()
+    let ends: Vec<u64> = Vec.filled(m.shapes.list.len(), 0u64)
+    for s in m.shape_of { ends[s.to_u64()] += 1 }
+    let total: u64 = 0
+    for i in 0..ends.len() {
+        total += ends[i]
+        ends[i] = total - ends[i]
+    }
+    fill_all(mut m.order, n, 0u32)
+    let starts = ends.clone()
+    for e in 0..n {
+        let s = m.shape_of[e].to_u64()
+        m.order[ends[s]] = e.to_u32()
+        ends[s] += 1
+    }
+    m.kinds.clear()
+    m.todo.clear()
+    m.done.clear()
+    fill_all(mut m.family_of, n, 0u32)
+    for s in 0..starts.len() {
+        let e = m.order[starts[s]].to_u64()
+        let kinds_at = m.kinds.len()
+        for _ in m.first[e]..m.first[e + 1] { m.kinds.push(P_STATIC) }
+        m.todo.push(Family { from: starts[s], to: ends[s], kinds_at, splits: 0 })
+        while m.todo.len() > 0 {
+            let f = m.todo[m.todo.len() - 1]
+            m.todo.truncate(m.todo.len() - 1)
+            split_family(mut m, list, f)
+        }
+    }
+}
+
+/// Decides the places of one family. It ends as one template or in parts on `m.todo`.
+priv fn split_family(mut m: Merger, list: StrList, f: Family) {
+    let places = (m.first[m.order[f.from].to_u64() + 1] - m.first[m.order[f.from].to_u64()]).to_u64()
+    let rows: u64 = 0
+    for k in f.from..f.to { rows += m.rows[m.order[k].to_u64()] }
+    let best = places
+    let fewest = SPLIT_WORDS + 1
+    if f.to - f.from > 1 {
+        for j in 0..places {
+            if m.kinds[f.kinds_at + j] == P_VAR { continue }
+            let words = words_at(m, list, f, j)
+            if words == 1 { continue }
+            if words == 0 || words * SPLIT_ROWS > rows || f.splits == SPLIT_LIMIT {
+                m.kinds[f.kinds_at + j] = P_VAR
+            } else if words < fewest {
+                fewest = words
+                best = j
+            }
+        }
+    }
+    if best < places {
+        split_at(mut m, f, best, places)
+        return
+    }
+    for k in f.from..f.to { m.family_of[m.order[k].to_u64()] = m.done.len().to_u32() }
+    m.done.push(f)
+}
+
+/// Number of different words at place `j`, or 0 when it must be a variable.
+priv fn words_at(m: Merger, list: StrList, f: Family, j: u64) -> u64 {
+    let have: [u64; 4] = [0; 4]
+    let n: u64 = 0
+    let one = m.first[m.order[f.from].to_u64()].to_u64() + j
+    for k in f.from..f.to {
+        let t = m.first[m.order[k].to_u64()].to_u64() + j
+        let h = m.hash[t]
+        if h == MARK_HASH { return if m.hash[one] == MARK_HASH && all_marks(m, f, j) { 1 } else { 0 } }
+        let known = false
+        for i in 0..n { known = known || have[i] == h }
+        if known { continue }
+        if n == SPLIT_WORDS { return 0 }
+        have[n] = h
+        n += 1
+    }
+    // Equal hashes are only taken for equal words after a look at the words.
+    if n == 1 && !same_words(m, list, f, j) { 0 } else { n }
+}
+
+priv fn all_marks(m: Merger, f: Family, j: u64) -> bool {
+    for k in f.from..f.to { if m.hash[m.first[m.order[k].to_u64()].to_u64() + j] != MARK_HASH { return false } }
+    true
+}
+
+priv fn token(m: Merger, list: StrList, t: u64) -> [u8] from { list } { list.data.view_range(m.at[t].to_u64(), (m.at[t] + m.len[t]).to_u64()) }
+
+priv fn same_words(m: Merger, list: StrList, f: Family, j: u64) -> bool {
+    let one = token(m, list, m.first[m.order[f.from].to_u64()].to_u64() + j)
+    for k in f.from + 1..f.to { if !token(m, list, m.first[m.order[k].to_u64()].to_u64() + j).eq(one) { return false } }
+    true
+}
+
+/// Cuts a family into one part per word at place `j`.
+priv fn split_at(mut m: Merger, f: Family, j: u64, places: u64) {
+    let from = f.from
+    while from < f.to {
+        let h = m.hash[m.first[m.order[from].to_u64()].to_u64() + j]
+        // Moves the templates with this word to the front and keeps the order of the others.
+        let rest: Vec<u32> = []
+        let to = from
+        for k in from..f.to {
+            let e = m.order[k]
+            if m.hash[m.first[e.to_u64()].to_u64() + j] == h {
+                m.order[to] = e
+                to += 1
+            } else {
+                rest.push(e)
+            }
+        }
+        for i in 0..rest.len() { m.order[to + i] = rest[i] }
+        let kinds_at = m.kinds.len()
+        for p in 0..places {
+            let kind = m.kinds[f.kinds_at + p]
+            m.kinds.push(kind)
+        }
+        m.todo.push(Family { from, to, kinds_at, splits: f.splits + 1 })
+        from = to
+    }
+}
+
+/// Appends the template of a family. `m.vars` holds the variables of the first pass.
+priv fn join_family(m: Merger, f: Family, list: StrList, mut out: StrList) {
+    let e = m.order[f.from].to_u64()
+    let at = list.offs[e].to_u64()
+    for t in m.first[e].to_u64()..m.first[e + 1].to_u64() {
+        let p = f.kinds_at + t - m.first[e].to_u64()
+        if m.kinds[p] == P_STATIC { continue }
+        out.data.push_bytes(list.data.view_range(at, m.at[t].to_u64()))
+        if m.kinds[p] == P_ONE { out.data.push_bytes(m.vars.entry(m.one[p].to_u64())) } else { out.data.push_byte(VAR_MARK) }
+        at = (m.at[t] + m.len[t]).to_u64()
+    }
+    out.data.push_bytes(list.data.view_range(at, list.offs[e + 1].to_u64()))
+    out.offs.push(out.data.len().to_u32())
+}
+
+priv const NO_VAR: u32 = 0xFFFF_FFFF
+
+/// Lists the tokens of every template that its family made variables.
+priv fn list_slots(mut m: Merger, templates: u64) {
+    m.slots.clear()
+    m.first_slot.clear()
+    for e in 0..templates {
+        m.first_slot.push(m.slots.len().to_u32())
+        let first = m.first[e].to_u64()
+        let kinds_at = m.done[m.family_of[e].to_u64()].kinds_at
+        for t in first..m.first[e + 1].to_u64() {
+            // A place where every template has a variable counts as static up to here.
+            if m.hash[t] == MARK_HASH { m.kinds[kinds_at + t - first] = P_VAR }
+            if m.kinds[kinds_at + t - first] == P_VAR { m.slots.push(t.to_u32()) }
+        }
+    }
+    m.first_slot.push(m.slots.len().to_u32())
+}
+
+/// Finds the variables that have one value in all rows of their family.
+priv fn find_constants(mut m: Merger, ids: [u64], vars: StrList) {
+    let rows: Vec<u64> = Vec.filled(m.done.len(), 0u64)
+    for id in ids { rows[m.family_of[id].to_u64()] += 1 }
+    fill_all(mut m.one, m.kinds.len(), NO_VAR)
+    // Places that hold more than one value.
+    let mixed: Vec<bool> = Vec.filled(m.kinds.len(), false)
+    let v: u64 = 0
+    for id in ids {
+        let first = m.first[id].to_u64()
+        let kinds_at = m.done[m.family_of[id].to_u64()].kinds_at
+        for k in m.first_slot[id]..m.first_slot[id + 1] {
+            let t = m.slots[k.to_u64()].to_u64()
+            let p = kinds_at + t - first
+            if m.hash[t] != MARK_HASH {
+                mixed[p] = true
+                continue
+            }
+            if !mixed[p] {
+                if m.one[p] == NO_VAR { m.one[p] = v.to_u32() } else if !vars.entry(m.one[p].to_u64()).eq(vars.entry(v)) { mixed[p] = true }
+            }
+            v += 1
+        }
+    }
+    for i in 0..m.done.len() {
+        if rows[i] < SAME_ROWS { continue }
+        let f = m.done[i]
+        let e = m.order[f.from].to_u64()
+        for p in f.kinds_at..f.kinds_at + (m.first[e + 1] - m.first[e]).to_u64() {
+            if m.kinds[p] == P_VAR && !mixed[p] { m.kinds[p] = P_ONE }
+        }
+    }
+}
+
+/// Fills `m.vars` with the variables of all texts under the new templates.
+priv fn rewrite_vars(mut m: Merger, list: StrList, ids: [u64], vars: StrList) {
+    list_clear(mut m.vars)
+    let v: u64 = 0
+    for id in ids {
+        let first = m.first[id].to_u64()
+        let kinds_at = m.done[m.family_of[id].to_u64()].kinds_at
+        for k in m.first_slot[id]..m.first_slot[id + 1] {
+            let t = m.slots[k.to_u64()].to_u64()
+            let mark = m.hash[t] == MARK_HASH
+            if m.kinds[kinds_at + t - first] == P_VAR {
+                list_push(mut m.vars, if mark { vars.entry(v) } else { list.data.view_range(m.at[t].to_u64(), (m.at[t] + m.len[t]).to_u64()) })
+            }
+            if mark { v += 1 }
+        }
+    }
+}

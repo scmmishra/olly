@@ -13,7 +13,7 @@ priv const MAX_TIMEOUT_MS: u64 = 86_400_000
 pub const MAX_ANSWER: u64 = 268_435_456
 
 /// `POST /query`
-priv fn query(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
+priv fn query(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock, std.tasks.Tasks } {
     let q = olly.api.parse_query(req.body_bytes()) catch {
         olly.api.BadQuery { msg } => return error_response(400, "bad_query", msg)
     }
@@ -29,7 +29,7 @@ priv fn query(req: http.Request) -> http.Response needs { olly.engine.Engine, St
 }
 
 /// `GET /trace/{trace_id}?start=&end=`
-priv fn trace(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
+priv fn trace(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock, std.tasks.Tasks } {
     let hex = req.param(0) ?? ""
     let trace_id = std.enc.hex_decode_vec(hex) ?? []
     if trace_id.len() != 16 { return error_response(400, "bad_query", "the trace id must be 32 hex digits") }
@@ -57,7 +57,7 @@ priv fn effective_timeout(wanted: u64) -> u64 {
 }
 
 /// Runs `q` and writes its JSON result to `out`. Answers the error, if there was one.
-priv fn run_query(q: olly.core.Query, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine } {
+priv fn run_query(q: olly.core.Query, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine, std.tasks.Tasks } {
     try {
         if q.aggs.len() == 0 {
             olly.api.rows_to_json(q.signal, olly.engine.Engine.query_rows(q)?, mut out)
@@ -68,21 +68,27 @@ priv fn run_query(q: olly.core.Query, mut out: std.bytes.Bytes) -> Option<olly.c
     } catch { e => .Some(e) }
 }
 
-priv fn run_trace(trace_id: Vec<u8>, start: i64, end: i64, id: u64, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine } {
+priv fn run_trace(trace_id: Vec<u8>, start: i64, end: i64, id: u64, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine, std.tasks.Tasks } {
+    // Both halves run at the same time.
+    let signals: Vec<olly.core.Signal> = [olly.core.Signal.Traces, olly.core.Signal.Logs]
+    let halves = std.tasks.par_map_dynamic(signals, 1) { signal => try trace_rows(signal, trace_id, start, end, id) }
     try {
-        out.push_str("{\"spans\":")
-        let more_spans = push_trace_rows(olly.core.Signal.Traces, trace_id, start, end, id, mut out)?
-        out.push_str(",\"logs\":")
-        let more_logs = push_trace_rows(olly.core.Signal.Logs, trace_id, start, end, id, mut out)?
-        if more_spans { out.push_str(",\"spans_truncated\":true") }
-        if more_logs { out.push_str(",\"logs_truncated\":true") }
+        let more: Vec<bool> = []
+        for half in move halves {
+            let (rows, full) = half?
+            out.push_str(if more.len() == 0 { "{\"spans\":" } else { ",\"logs\":" })
+            out.push_bytes(rows)
+            more.push(full)
+        }
+        if more[0] { out.push_str(",\"spans_truncated\":true") }
+        if more[1] { out.push_str(",\"logs_truncated\":true") }
         out.push_byte('}')
         .None
     } catch { e => .Some(e) }
 }
 
-/// Writes the rows of one signal. True when the list is as long as it may be, so rows can be missing.
-priv fn push_trace_rows(signal: olly.core.Signal, trace_id: Vec<u8>, start: i64, end: i64, id: u64, mut out: std.bytes.Bytes) -> bool needs { olly.engine.Engine } fails { olly.core.QueryError } {
+/// The JSON array of the rows of one signal. True when the list is as long as it may be, so rows can be missing.
+priv fn trace_rows(signal: olly.core.Signal, trace_id: Vec<u8>, start: i64, end: i64, id: u64) -> (std.bytes.Bytes, bool) needs { olly.engine.Engine } fails { olly.core.QueryError } {
     let res = olly.engine.Engine.query_rows(olly.core.Query {
         signal, start, end, id
         filter: olly.core.Filter.IdEq { field: olly.core.Field.TraceId, id: trace_id.clone() }
@@ -91,8 +97,9 @@ priv fn push_trace_rows(signal: olly.core.Signal, trace_id: Vec<u8>, start: i64,
         timeout_ms: DEFAULT_TIMEOUT_MS
     })?
     let full = res.rows.len() >= TRACE_LIMIT
+    let out = std.bytes.Bytes.new()
     push_rows_array(signal, move res, mut out)
-    full
+    (out, full)
 }
 
 /// Writes only the JSON array of rows. `rows_to_json` wraps it as `{"rows":[...]}`.

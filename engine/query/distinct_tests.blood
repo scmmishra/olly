@@ -80,3 +80,67 @@ test "groups with a sketch, groups without, and other states in one query" {
         for g in got { assert g.vals[1] == .Some(40_000.0) }
     }
 }
+
+test "groups past the ones with their own set count the same" (seed: u64) {
+    let s = new_distinct()
+    let n = OWN_SETS + 3
+    s.set_groups(n)
+    for g in 0..n { for i in 0..g % 5 { for _ in 0..2 { s.add(g.to_u32(), hash_word(E_INT, i, seed)) } } }
+    let many: Vec<u64> = Vec.from_fn(50_000) { i => hash_word(E_INT, i, seed) }
+    for h in many { s.add(OWN_SETS.to_u32(), h) }
+    s.add_all(7, many)
+    let to: Vec<u64> = Vec.from_fn(n) { g => n - 1 - g }
+    let t = new_distinct()
+    t.set_groups(n)
+    for i in 0..10 { t.add(3, hash_word(E_INT, i, seed)) }
+    t.merge(s, to)
+    let got = t.results()
+    // One by one or all at once, the estimate is the same.
+    assert got[n - 1 - 7] == got[n - 1 - OWN_SETS]
+    for g in 0..n {
+        if g == 7 || g == OWN_SETS { assert off_by(got[n - 1 - g], 50_000) <= 0.02 } else if n - 1 - g != 3 { assert got[n - 1 - g] == g % 5 }
+    }
+    assert got[3] == 10
+}
+
+test "a string hashes the same as its text and its number" (seed: u64) {
+    for prefix in ["", "usr_", "a-1.", "é"] {
+        let p = std.hash.wyhash(prefix, seed)
+        for x in [0u64, 7, 10, 1234567, 9_999_999_999_999_999_999] { assert hash_str("$prefix$x", seed) == hash_number(p, x) }
+    }
+    // Other spellings of a number are other strings.
+    let all = ["7", "07", "007", "a7", "a07", "a", "", "18446744073709551616", "00000000000000000007", "7a", "a77"]
+    for i in 0..all.len() { for k in 0..i { assert hash_str(all[i], seed) != hash_str(all[k], seed) } }
+}
+
+test "distinct counts agree however a row group stores the values" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Row group 0 has prefixes and numbers, 1 has spellings that are none, 2 a dictionary, and the rest is in memory.
+        let recs: Vec<olly.core.Record> = Vec.from_fn(4000) { i =>
+            let user = match i / 1000 {
+                0 => "u${i * 3}"
+                1 => if i % 3 == 0 { "u0${i % 500}" } else { "u${i % 900}" }
+                2 => "u${i % 5}"
+                _ => if i % 2 == 0 { "u${i % 300}" } else { "v${i % 300}" }
+            }
+            let r = olly.core.Record { ts: i.to_i64(), seq: i + 1, service: "s${i % 2}" }
+            if i % 7 != 0 { r.attrs.push(olly.core.Attr { key: "user", val: .Str(user) }) }
+            r
+        }
+        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        defer close_world(move w)
+        w.segs.push_linear(write_seg(dir, "a.seg", olly.core.Signal.Logs, [batch_of(recs[..3000])], 1000)?)
+        w.mem.push_linear(std.sync.Shared.new(batch_of(recs[3000..])))
+        let col = w.segs[0].with { f => f.seg.attr_col("user", olly.core.T_STR) ?? 0 }
+        let encs = w.segs[0].with { f => Vec.from_fn(3) { rg => if f.seg.chunk(rg, col) is .Some(c) { c.enc } else { olly.seg.Enc.Const } } }
+        assert encs[0] == olly.seg.Enc.Numbered && encs[1] != olly.seg.Enc.Numbered && encs[2] != olly.seg.Enc.Numbered
+        let q = olly.core.Query { keys: ["user"], aggs: [olly.core.Agg { func: .CountDistinct, field: .Some(.Attr(0)) }] }
+        assert agrees(q, recs, w, std.i64.MIN)
+        q.group_by = [.Field(.Service)]
+        assert agrees(q, recs, w, std.i64.MIN)
+        q.filter = .Cmp { field: .Attr(0), op: .Gt, value: .Str("u2") }
+        assert agrees(q, recs, w, std.i64.MIN)
+    }
+}

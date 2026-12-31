@@ -17,7 +17,7 @@ test "the body is stored as templates and its parts read separately" {
         s.read_template_ids(0, mut sc, mut ids)?
         assert ids.len() == 100 && ids[49] == 0 && ids[50] == 1
         let vars = StrList.new()
-        s.read_body_vars(0, mut sc, mut vars)?
+        s.read_body_vars_of(0, templates, ids, mut sc, mut vars)?
         assert vars.len() == 198 && vars.entry(3).eq(b"a_1x")
         let first: Vec<u32> = []
         first_vars(templates, ids, vars.len(), mut first)?
@@ -36,9 +36,9 @@ test "the body falls back to strings with many templates or a marker byte" {
         for marker in [false, true] {
             let rb = olly.core.RowBuilder.new()
             let bodies: Vec<Vec<u8>> = []
-            for i in 0..100 {
+            for i in 0..400 {
                 let b: Vec<u8> = []
-                if marker { b.push_bytes(b"bad \xFF byte 7") } else { b.push_bytes("w".repeat(i + 1)) }
+                if marker { b.push_bytes(b"bad \xFF byte 7") } else { b.push_bytes(".".repeat(i + 1)) }
                 rb.begin(i.to_i64(), 0, 0, 0, [], [], [], "s", "n", b)
                 rb.end()
                 bodies.push(move b)
@@ -53,8 +53,8 @@ test "the body falls back to strings with many templates or a marker byte" {
             s.read_body(0, mut sc, mut c)?
             let all = StrList.new()
             c.append_all(mut all)
-            assert all.len() == 100
-            for i in 0..100 { assert all.entry(i).eq(bodies[i]) }
+            assert all.len() == 400
+            for i in 0..400 { assert all.entry(i).eq(bodies[i]) }
         }
     }
 }
@@ -159,8 +159,8 @@ test "constant and missing columns take no bytes" {
         let ints = IntCol {}
         assert try { s.read_int(0, C_SERVICE, mut sc, mut ints)?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
         assert try { s.read_ts(9, mut sc, mut ints.vals)?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
-        assert try { let _ = s.materialize(9, [0])?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
-        assert try { let _ = s.materialize(0, [16])?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
+        assert try { let _ = s.materialize(9, [0], mut sc)?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
+        assert try { let _ = s.materialize(0, [16], mut sc)?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
     }
 }
 

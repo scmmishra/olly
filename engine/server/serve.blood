@@ -29,7 +29,7 @@ priv const PUMP_MS: i64 = 25
 /// Reading the process RSS once a second is enough.
 priv const RSS_EVERY: u64 = 40
 
-pub layer Api: http.Exchange needs { olly.engine.Engine, State, std.sys.Clock } {
+pub layer Api: http.Exchange needs { olly.engine.Engine, State, std.sys.Clock, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let upload = http.RoutePolicy { body_plan: .Worker { max_bytes: .Some(MAX_BODY) } }
         b.add(.Post, "/v1/logs", R_LOGS, upload)?
@@ -71,7 +71,7 @@ pub layer Api: http.Exchange needs { olly.engine.Engine, State, std.sys.Clock } 
     }
 }
 
-pub layer Work: http.WorkerHandler needs { olly.engine.Engine, State, std.sys.Clock } {
+pub layer Work: http.WorkerHandler needs { olly.engine.Engine, State, std.sys.Clock, std.tasks.Tasks } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(work(req)) }
 }
 
@@ -96,7 +96,7 @@ priv fn ingest_route(id: u32) -> Option<IngestRoute> {
 }
 
 /// The routes that read bodies, wait for the disk or burn CPU.
-priv fn work(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
+priv fn work(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock, std.tasks.Tasks } {
     if ingest_route(req.route_id) is .Some(route) { return ingest(route, req) }
     match req.route_id {
         R_QUERY => query(req)

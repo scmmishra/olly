@@ -95,8 +95,22 @@ priv fn hash_entry(e: [u8], seed: u64) -> u64 {
     }
 }
 
+/// Hash of a string. One that ends in a decimal number is hashed as the text before it and the number, so that
+/// a column stored that way needs no texts. The number must be the only one with that spelling: at most 19
+/// digits, no leading zero, and no digit before it.
+priv fn hash_str(s: [u8], seed: u64) -> u64 {
+    let k = s.len()
+    while k > 0 && s[k - 1] >= '0' && s[k - 1] <= '9' { k -= 1 }
+    let digits = s.len() - k
+    if digits == 0 || digits > 19 || (digits > 1 && s[k] == '0') { return std.hash.wyhash(s, seed) }
+    let x: u64 = 0
+    for c in s[k..] { x = x * 10 + (c - '0').to_u64() }
+    hash_number(std.hash.wyhash(s[..k], seed), x)
+}
+
+/// Hash of the string that is a text with hash `prefix`, which does not end in a digit, and the number `x`.
 @inline
-priv fn hash_str(s: [u8], seed: u64) -> u64 { std.hash.wyhash(s, seed) }
+priv fn hash_number(prefix: u64, x: u64) -> u64 { hash_word(E_STR, x, prefix) }
 
 // ---- states ----
 
@@ -138,6 +152,31 @@ priv fn add_num(mut a: Num, x: f64) {
     a.hi = if x > a.hi { x } else { a.hi }
 }
 
+/// `Num` of a list that is not empty. It adds four sums side by side, because one sum waits for each addition.
+@overflow(wrap)
+priv fn num_of(vals: [i64]) -> Num {
+    let lo = vals[0]
+    let hi = vals[0]
+    let sums: [f64; 4] = [0.0; 4]
+    let whole = vals.len() / 4 * 4
+    let i: u64 = 0
+    while i < whole {
+        for k in 0u64..4 {
+            let v = vals[i + k]
+            sums[k] += v.to_f64()
+            lo = if v < lo { v } else { lo }
+            hi = if v > hi { v } else { hi }
+        }
+        i += 4
+    }
+    for v in vals[whole..] {
+        sums[0] += v.to_f64()
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    Num { n: vals.len(), sum: (sums[0] + sums[1]) + (sums[2] + sums[3]), lo: lo.to_f64(), hi: hi.to_f64() }
+}
+
 /// One `Want` for every group. Only the member of its kind is used.
 priv struct State {
     counts: Vec<u64> = []
@@ -150,6 +189,8 @@ priv struct State {
 priv struct Partial {
     keys: KeyTable
     states: Vec<State>
+    /// Counts by time bucket, when the query has a `GridPlan`.
+    grid: Grid
     // What was last counted against the limits of the query, and the key size at which to count again.
     counted_bytes: u64 = 0
     counted_groups: u64 = 0
@@ -184,6 +225,7 @@ priv fn agg_plan(q: olly.core.Query) -> AggPlan {
 priv fn new_partial(p: AggPlan) -> Partial {
     Partial {
         keys: key_table(p.seed)
+        grid: Grid { keys: key_table(p.seed) }
         states: Vec.from_fn(p.wants.len()) { _ => State { set: new_distinct(), quants: Quants {} } }
     }
 }
@@ -207,7 +249,7 @@ priv fn fit_states(p: AggPlan, mut t: Partial) {
 
 /// Rough heap size.
 priv fn partial_bytes(t: Partial) -> u64 {
-    let n = t.keys.bytes()
+    let n = t.keys.bytes() + t.grid.keys.bytes() + t.grid.cells.len() * 8
     for s in t.states { n += s.counts.len() * 8 + s.nums.len() * 32 + s.set.bytes() + s.quants.bytes() }
     n
 }

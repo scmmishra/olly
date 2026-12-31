@@ -273,3 +273,9 @@ test "power loss at every write keeps every synced entry" {
         }
     }
 }
+
+test "a newest file with bytes but no header is damaged, not half made" {
+    let d: Vec<u8> = Vec.filled(HEADER_LEN + 1, 7u8)
+    assert scan(d, 1, true).ending == Ending.Corrupt && scan(d, 1, true).bad == 1
+    assert scan(d.view_of()[..HEADER_LEN], 1, true).ending == Ending.Torn
+}

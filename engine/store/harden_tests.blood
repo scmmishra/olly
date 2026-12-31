@@ -1,0 +1,632 @@
+namespace olly.store
+
+// The commit path under load and under faults: what runs outside the writer lock, the ceilings, and
+// that every caller gets an answer.
+
+/// Switches for `std.sys.Fs.Faulty`, and what it saw.
+priv struct FaultState {
+    writes: bool = false
+    truncates: bool = false
+    dir_syncs: bool = false
+    opens: bool = false
+    removes: bool = false
+    /// Every open of a `.tmp` file waits until this is off.
+    holds_segments: bool = false
+    /// Segments that wait or have waited.
+    held: u64 = 0
+    /// Files opened and directories synced.
+    names: u64 = 0
+    /// Number of WAL files at the time each segment file was opened for writing.
+    wals: Vec<u64> = []
+}
+
+priv shareable service Faults {
+    fn set(s: FaultState)
+    fn get() -> FaultState
+    fn named()
+    fn holding()
+    fn saw_wals(n: u64)
+}
+
+priv layer Faults.Memory: Faults {
+    let st: Mutex<FaultState> = Mutex.new(FaultState {})
+    fn set(s: FaultState) { st.with { mut x => x = s.clone() } }
+    fn get() -> FaultState { st.with { x => x.clone() } }
+    fn named() { st.with { mut x => x.names += 1 } }
+    fn holding() { st.with { mut x => x.held += 1 } }
+    fn saw_wals(n: u64) { st.with { mut x => x.wals.push(n) } }
+}
+
+priv layer std.sys.Fs.Faulty: std.sys.Fs needs { std.sys.Fs, Faults } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if Faults.get().writes {
+            // Half of it lands, as in a torn write.
+            std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2])?
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if Faults.get().truncates { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        Faults.named()
+        if Faults.get().dir_syncs { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        Faults.named()
+        if path.ends_with(TMP_SUFFIX) { Faults.saw_wals(std.sys.Fs.list("/data/olly/wal")?.len()) }
+        if path.ends_with(TMP_SUFFIX) && Faults.get().holds_segments {
+            Faults.holding()
+            let never = std.sync.WaitFlag.new()
+            while Faults.get().holds_segments { let _ = never.wait_timeout(1_000_000) }
+            never.close()
+        }
+        if Faults.get().opens { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.open(path, how)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if Faults.get().removes { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// `callers` tasks send `each` batches of 3 rows. Returns for every batch its first id, and its first
+/// `seq` when it was stored. Returning at all proves that no caller hangs.
+priv fn storm(callers: u64, each: u64, id0: u64) -> Vec<(u64, Option<u64>)> needs { Store, std.tasks.Tasks } {
+    let who: Vec<u64> = [c for c in 0..callers]
+    let parts = std.tasks.par_map_dynamic(who, 1) { c =>
+        let out: Vec<(u64, Option<u64>)> = []
+        for i in 0..each {
+            let id = id0 + (c * each + i) * 3
+            let r = try put(LOGS, id, 3)
+            out.push((id, if r is .Ok(a) { Option<u64>.Some(a.first_seq) } else { Option<u64>.None }))
+        }
+        out
+    }
+    let all: Vec<(u64, Option<u64>)> = []
+    for p in parts { for x in p { all.push(x) } }
+    all
+}
+
+/// True when `v` holds the rows of every stored batch once with their `seq`, and nothing else unless `ghosts`.
+priv fn has_exactly(v: Vec<Seen>, sent: Vec<(u64, Option<u64>)>, ghosts: bool) -> bool {
+    let by_seq: Map<u64, u64> = Map.new()
+    let ids: Set<u64> = Set.new()
+    for s in v {
+        by_seq.insert(s.seq, s.id)
+        if !ids.insert(s.id) { return false }
+    }
+    let n: u64 = 0
+    for (id, seq) in sent {
+        if seq is .Some(q) {
+            for i in 0..3 { if by_seq.lookup(q + i) != .Some(id + i) { return false } }
+            n += 3
+        }
+    }
+    ghosts || n == v.len()
+}
+
+priv fn stored(sent: Vec<(u64, Option<u64>)>) -> u64 {
+    let n: u64 = 0
+    for (_, seq) in sent { if seq.is_some() { n += 1 } }
+    n
+}
+
+// ---- commit path ----
+
+test "a rotation after a tick opens no file and syncs no directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory, std.sys.Fs.Faulty, Store.Live(olly.engine.Config { memtable_rows: 30, ..test_config() }) } {
+        let next: u64 = 0
+        for _ in 0..4 {
+            let _ = put(LOGS, next, 10)?
+            let _ = Store.tick()?
+            let before = Faults.get().names
+            let _ = put(LOGS, next + 10, 10)?
+            let _ = put(LOGS, next + 20, 10)?
+            assert Store.stats().frozen_generations == 1
+            assert Faults.get().names == before
+            next += 30
+        }
+        assert is_range(dump(LOGS)?, 0, next)
+        assert Store.stats().wal_bytes == wal_dir_bytes()?
+    }
+}
+
+priv fn wal_dir_bytes() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list("/data/olly/wal")? { n += std.sys.Fs.stat(std.path.join("/data/olly/wal", e.name))?.len }
+    n
+}
+
+/// Waits up to 10 seconds for `n` rows in the active generation.
+priv fn reaches(core: Core, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..2000 {
+        if core.view.with({ v => v.active.rows == n }) { return true }
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+    false
+}
+
+priv fn hold_tails(core: Core, held: std.sync.WaitFlag, go: std.sync.WaitFlag) {
+    core.tails.with { mut _ =>
+        held.notify_all()
+        let _ = go.wait_timeout(60 * WAIT_NS)
+    }
+}
+
+/// Stores the rows `id0 .. id0 + 5`.
+priv fn stores(core: Core, id0: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    (try ingest_batch(core, LOGS, rows_of(id0, 5, T0, 1))).is_ok()
+}
+
+test "a busy live tail does not hold up the next commit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let core: Core = open_core(test_config())?
+        defer close_core(move core)
+        let id = open_tail(core, olly.core.Query { signal: LOGS })?
+        let held = std.sync.WaitFlag.new()
+        let go = std.sync.WaitFlag.new()
+        let both = scope {
+            // While this task holds the lock of the tails, no caller can finish feeding them.
+            let holder = fork { hold_tails(core, held, go) }
+            let _ = held.wait_timeout(10 * WAIT_NS)
+            let a = fork { stores(core, 0) }
+            let first = reaches(core, 5)
+            let b = fork { stores(core, 5) }
+            let second = reaches(core, 10)
+            go.notify_all()
+            holder.join_ok()
+            let done = a.join_ok()
+            b.join_ok() && done && first && second
+        }
+        assert both
+        let rows = take_tail(core, id, 100).rows
+        assert rows.len() == 10
+        for i in 0..10 { assert rows[i].seq == i }
+        held.close()
+        go.close()
+    }
+}
+
+test "every subscription sees all rows in WAL order while callers compete" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { memtable_rows: 100, ..test_config() }) } {
+        let subs = [Store.tail_open(olly.core.Query { signal: LOGS })?, Store.tail_open(olly.core.Query { signal: LOGS })?]
+        let sent = storm(16, 40, 0)
+        assert stored(sent) == 640
+        for id in subs {
+            let b = Store.tail_take(id, 10_000)
+            assert b.dropped == 0 && b.rows.len() == 1920
+            for i in 0..1920 { assert b.rows[i].seq == i }
+        }
+        assert has_exactly(dump(LOGS)?, sent, false)
+    }
+}
+
+test "a subscription does not get rows from before it was opened" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
+        let first = Store.tail_open(olly.core.Query { signal: LOGS })?
+        let _ = put(LOGS, 0, 5)?
+        let second = Store.tail_open(olly.core.Query { signal: LOGS })?
+        let _ = put(LOGS, 5, 5)?
+        assert Store.tail_take(first, 100).rows.len() == 10
+        assert Store.tail_take(second, 100).rows[0].seq == 5
+    }
+}
+
+// ---- flush ----
+
+/// Waits up to 10 seconds until `n` segments are held up.
+priv fn waiting(n: u64) -> bool needs { Faults, std.tasks.Tasks } {
+    for _ in 0..2000 {
+        if Faults.get().held >= n { return true }
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+    false
+}
+
+priv fn ticks(core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let r = try run_tick(core)
+    if r is .Ok(t) { t.flushed_generations } else { 0 }
+}
+
+test "two generations are flushed at once, and a third tick still does its other work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory, std.sys.Fs.Faulty } {
+        advance(T0)
+        let core: Core = open_core(olly.engine.Config { memtable_rows: 10, ttl_ns: HOUR, ..test_config() })?
+        defer close_core(move core)
+        // An expired segment, for the third tick to delete.
+        let _ = ingest_batch(core, LOGS, rows_of(900, 10, T0 - 2 * HOUR, 1))?
+        assert flush_in_free_lane(core, 1)?.segments == 1
+        for i in 0..2 { let _ = ingest_batch(core, LOGS, rows_of(i * 10, 10, T0, 1))? }
+        Faults.set(FaultState { holds_segments: true })
+        let (first, second, third) = scope {
+            let a = fork { ticks(core) }
+            let one = waiting(1)
+            let b = fork { ticks(core) }
+            let two = one && waiting(2)
+            let c = try run_tick(core)
+            // The copies of both count, so the ceiling holds during a flush.
+            let mem = core.view.with { v => view_mem_bytes(v) - v.active.bytes }
+            let rows = core.view.with { v => v.frozen.view_linear()[0].bytes }
+            Faults.set(FaultState {})
+            let n = a.join_ok() + b.join_ok()
+            (two && mem >= 4 * rows, n, c)
+        }
+        assert first
+        assert third is .Ok(t) && t.flushed_generations == 0 && t.deleted_segments == 1
+        assert second == 2 && read_stats(core).frozen_generations == 0
+    }
+}
+
+test "a flush of everything waits for a flush that runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory, std.sys.Fs.Faulty } {
+        let core: Core = open_core(olly.engine.Config { memtable_rows: 10, ..test_config() })?
+        defer close_core(move core)
+        let _ = ingest_batch(core, LOGS, rows_of(0, 10, T0, 1))?
+        Faults.set(FaultState { holds_segments: true })
+        let left = scope {
+            let a = fork { ticks(core) }
+            let _ = waiting(1)
+            let b = fork { flushed_rest(core) }
+            std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled { .. } => () }
+            Faults.set(FaultState {})
+            let _ = a.join_ok()
+            b.join_ok()
+        }
+        assert left == 0
+    }
+}
+
+test "the WAL file of a generation goes away before the next generation is flushed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory, std.sys.Fs.Faulty, Store.Live(olly.engine.Config { memtable_rows: 10, ..test_config() }) } {
+        for i in 0..4 { let _ = put(LOGS, i * 10, 10)? }
+        assert Store.stats().frozen_generations == 4
+        Store.flush()?
+        // The fifth file belongs to the active generation.
+        assert Faults.get().wals == [5, 4, 3, 2]
+        assert Store.stats().wal_bytes == wal_dir_bytes()?
+    }
+}
+
+/// Rows of many hours, so that every flush writes many segments.
+priv fn storm_hours(c: u64) -> bool needs { Store } {
+    for i in 0..20 {
+        if c % 4 == 0 {
+            if (try Store.flush()).is_err() { return false }
+        } else if c % 4 == 1 {
+            if (try Store.tick()).is_err() { return false }
+        } else if (try Store.ingest(LOGS, rows_of((c * 20 + i) * 30, 30, T0, HOUR))).is_err() {
+            return false
+        }
+    }
+    true
+}
+
+test "flushes, ticks and ingest at once neither hang nor lose rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { memtable_rows: 60, ..test_config() }) } {
+        let who: Vec<u64> = [c for c in 0..16]
+        for ok in std.tasks.par_map_dynamic(who, 1, { c => storm_hours(c) }) { assert ok }
+        Store.flush()?
+        assert Store.stats().frozen_generations == 0 && Store.stats().segment_rows == 8 * 20 * 30
+        assert dump(LOGS)?.len() == 8 * 20 * 30
+    }
+}
+
+/// Generations that are still frozen when `flush_all` returns.
+priv fn flushed_rest(core: Core) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    if (try flush_all(core)).is_err() { return 99 }
+    read_stats(core).frozen_generations
+}
+
+// ---- WAL files made ahead of time ----
+
+priv const WAL_1: str = "/data/olly/wal/0000000000000001.wal"
+priv const WAL_2: str = "/data/olly/wal/0000000000000002.wal"
+
+test "a torn tail before an unused spare is a normal crash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let one: Vec<u8> = []
+        let two: Vec<u8> = []
+        provide { Store.Live(test_config()) } {
+            let _ = put(LOGS, 0, 10)?
+            let _ = Store.tick()?
+            let _ = put(LOGS, 10, 10)?
+            one = std.sys.Fs.read(WAL_1)?
+            two = std.sys.Fs.read(WAL_2)?
+        }
+        // A clean stop removes the spare.
+        assert !std.sys.Fs.exists(WAL_2)?
+        // What a crash leaves: half of an entry, then a spare that is whole, was being made, or has garbage.
+        let cut = one.len() - 40
+        let garbage = two.clone()
+        for i in 0..500 { garbage.push((i * 7).to_u8()) }
+        for spare in [two[..].to_vec(), [], two[..11].to_vec(), garbage[..].to_vec()] {
+            std.sys.Fs.remove_tree("/data/olly")?
+            std.sys.Fs.make_dir_all("/data/olly/wal")?
+            std.sys.Fs.write(WAL_1, one[..cut].to_vec())?
+            std.sys.Fs.write(WAL_2, spare)?
+            let (v, _, st) = reopen(test_config())?
+            assert is_range(v, 0, 10)
+            assert st.integrity_errors == 0
+        }
+    }
+}
+
+test "damage at the end of an older WAL file is still reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        provide { Store.Live(test_config()) } { for i in 0..2 { let _ = put(LOGS, i * 10, 10)? } }
+        // This start makes the file of generation 2, so file 1 has no torn tail from now on.
+        let _ = reopen(test_config())?
+        let d = std.sys.Fs.read(WAL_1)?
+        d[d.len() - 5] = d[d.len() - 5] ^ 0xFF
+        std.sys.Fs.write(WAL_1, d)?
+        let (v, _, st) = reopen(test_config())?
+        assert is_range(v, 0, 10)
+        assert st.integrity_errors == 1
+        assert std.sys.Fs.exists("$WAL_1.corrupt")?
+    }
+}
+
+test "sequence numbers go on without a gap when a spare comes into use" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { memtable_rows: 10, ..test_config() }) } {
+        for i in 0..12 {
+            assert put(LOGS, i * 5, 5)?.first_seq == i * 5
+            let _ = Store.tick()?
+        }
+    }
+}
+
+// ---- ceilings ----
+
+test "a batch that can never fit is TooLarge, not Busy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { max_memory_bytes: 5_000, ..test_config() }) } {
+        assert (try put(LOGS, 0, 200)) is .Err(.TooLarge(_))
+        let st = Store.stats()
+        assert st.rejected_busy == 0 && !st.read_only
+        let _ = put(LOGS, 0, 10)?
+    }
+}
+
+/// Ticks until `done`. Returns false when row data ever passed `max`.
+priv fn tick_below(max: u64, done: Atomic<bool>) -> bool needs { Store } {
+    let ok = true
+    loop {
+        let last = done.load(.SeqCst)
+        if Store.stats().memtable_bytes > max { ok = false }
+        let _ = try Store.tick()
+        if last { return ok }
+    }
+}
+
+test "many callers at the memory ceiling all get through and never pass it" {
+    let max: u64 = 6_000
+    let cfg = olly.engine.Config { max_memory_bytes: max, ..test_config() }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(cfg) } {
+        let done: Atomic<bool> = Atomic.new(false)
+        let busy: Atomic<u64> = Atomic.new(0u64)
+        let below = scope {
+            let ticker = fork { tick_below(max, done) }
+            let who: Vec<u64> = [c for c in 0..24]
+            let _ = std.tasks.par_map_dynamic(who, 1) { c =>
+                for i in 0..30 {
+                    while (try put(LOGS, (c * 30 + i) * 4, 4)) is .Err(_) { busy.fetch_add(1, .SeqCst) }
+                }
+                c
+            }
+            done.store(true, .SeqCst)
+            ticker.join_ok()
+        }
+        assert below
+        assert busy.load(.SeqCst) > 0
+        let all = ids(dump(LOGS)?)
+        all.sort()
+        assert all.len() == 2880
+        for i in 0..all.len() { assert all[i] == i }
+        assert Store.stats().rejected_busy == busy.load(.SeqCst)
+    }
+}
+
+test "callers that race for the last memory cannot pass the ceiling together" {
+    // No tick runs, so what was let in stays in memory.
+    for round in 0..40 {
+        let max: u64 = 3_000 + round * 7
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { max_memory_bytes: max, memtable_rows: 100_000, ..test_config() }) } {
+            let sent = storm(16, 10, 0)
+            assert stored(sent) < 160 && stored(sent) > 0
+            assert Store.stats().memtable_bytes <= max
+        }
+    }
+}
+
+// ---- failures ----
+
+test "a write error with a failed rollback answers every caller" {
+    provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory } {
+        let sent: Vec<(u64, Option<u64>)> = []
+        provide { std.sys.SimFs, std.sys.Fs.Faulty, Store.Live(test_config()) } {
+            for x in storm(8, 4, 0) { sent.push(x) }
+            assert stored(sent) == 32
+            Faults.set(FaultState { writes: true, truncates: true })
+            let refused = storm(8, 4, 1000)
+            assert stored(refused) == 0 && Store.stats().read_only
+            // Now only the rollback fails.
+            Faults.set(FaultState { truncates: true })
+            assert stored(storm(8, 4, 2000)) == 0
+            assert has_exactly(dump(LOGS)?, sent, false)
+            Faults.set(FaultState {})
+            for x in storm(8, 4, 3000) { sent.push(x) }
+            assert stored(sent) == 64 && !Store.stats().read_only
+            assert has_exactly(dump(LOGS)?, sent, false)
+            std.sim.Disk.crash(3)
+        }
+        provide { std.sys.SimFs, Store.Live(test_config()) } {
+            assert has_exactly(dump(LOGS)?, sent, false)
+            assert Store.stats().integrity_errors == 0
+        }
+    }
+}
+
+test "a crash while the rollback fails keeps every acknowledged row" {
+    for seed in 0..16 {
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory } {
+            let sent: Vec<(u64, Option<u64>)> = []
+            provide { std.sys.SimFs, std.sys.Fs.Faulty, Store.Live(test_config()) } {
+                for x in storm(4, 3, 0) { sent.push(x) }
+                Faults.set(FaultState { writes: true, truncates: true })
+                assert stored(storm(4, 3, 1000)) == 0
+                std.sim.Disk.crash(seed)
+            }
+            provide { std.sys.SimFs, Store.Live(test_config()) } {
+                assert has_exactly(dump(LOGS)?, sent, true)
+                assert Store.stats().integrity_errors == 0
+            }
+        }
+    }
+}
+
+test "a failed rotation under concurrent callers loses nothing and hangs nobody" {
+    // Either the next file is never made, or it is there and cannot be removed again.
+    for stuck in [false, true] {
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory } {
+            let cfg = olly.engine.Config { memtable_rows: 20, ..test_config() }
+            let sent: Vec<(u64, Option<u64>)> = []
+            provide { std.sys.SimFs, std.sys.Fs.Faulty, Store.Live(cfg.clone()) } {
+                Faults.set(if stuck { FaultState { dir_syncs: true, removes: true } } else { FaultState { opens: true } })
+                for x in storm(12, 6, 0) { sent.push(x) }
+                // A tick cannot make the next file either. When one is stuck, it leaves that to the next write.
+                assert (try Store.tick()).is_err() == !stuck
+                for x in storm(12, 6, 1000) { sent.push(x) }
+                assert stored(sent) > 0
+                // Nothing may be written while a newer file may exist.
+                assert (stored(sent) < 144) == stuck
+                assert has_exactly(dump(LOGS)?, sent, false)
+                Faults.set(FaultState {})
+                let more = storm(12, 6, 2000)
+                assert stored(more) == 72
+                for x in more { sent.push(x) }
+                while Store.tick()?.flushed_generations > 0 {}
+                assert has_exactly(dump(LOGS)?, sent, false) && Store.stats().frozen_generations == 0
+                std.sim.Disk.crash(1)
+            }
+            provide { std.sys.SimFs, Store.Live(cfg.clone()) } {
+                assert has_exactly(dump(LOGS)?, sent, false)
+                assert Store.stats().integrity_errors == 0
+            }
+        }
+    }
+}
+
+// ---- readiness ----
+
+test "a tick finds out that writes work again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Faults.Memory, std.sys.Fs.Faulty, Store.Live(test_config()) } {
+        let _ = put(LOGS, 0, 5)?
+        for broken in [FaultState { writes: true }, FaultState { writes: true, truncates: true }] {
+            Faults.set(broken)
+            assert (try put(LOGS, 5, 5)) is .Err(.Io(_))
+            assert Store.stats().read_only
+            let _ = try Store.tick()
+            assert Store.stats().read_only
+            Faults.set(FaultState {})
+            let _ = try Store.tick()
+            assert !Store.stats().read_only
+        }
+        assert std.sys.Fs.list("/data/olly/seg")?.len() == 0
+        let _ = put(LOGS, 5, 5)?
+        assert is_range(dump(LOGS)?, 0, 10)
+    }
+}
+
+test "a full disk that got space back is writable without a write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 3000 })
+        assert (try put(LOGS, 0, 100)) is .Err(.DiskFull(_))
+        let _ = try Store.tick()
+        assert Store.stats().read_only
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let _ = Store.tick()?
+        assert !Store.stats().read_only
+    }
+}
+
+test "the disk ceiling is over when retention has made room" {
+    let cfg = olly.engine.Config { max_disk_bytes: 60_000, evict_oldest: false, ttl_ns: HOUR, ..test_config() }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(cfg) } {
+        advance(T0)
+        let n: u64 = 0
+        while !((try put(LOGS, n * 20, 20)) is .Err(_)) && n < 1000 {
+            n += 1
+            let _ = Store.tick()?
+        }
+        Store.flush()?
+        for _ in 0..3 { let _ = Store.tick()? }
+        let held = Store.stats()
+        advance(HOUR * 2)
+        for _ in 0..2 { let _ = Store.tick()? }
+        assert held.segment_bytes > 0 && Store.stats().segment_bytes == 0
+        assert !Store.stats().read_only
+    }
+}
+
+// ---- retention at low rates ----
+
+test "with a TTL, rows leave the memtable after a quarter of it or 15 minutes" {
+    let minute = HOUR / 60
+    for (ttl, wait) in [(HOUR * 24, 15 * minute), (20 * minute, 5 * minute)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { ttl_ns: ttl, ..test_config() }) } {
+            advance(T0)
+            // The first row decides, not the newest one.
+            let _ = put(LOGS, 0, 5)?
+            advance(wait - 1000)
+            let _ = Store.ingest(LOGS, rows_of(5, 5, T0 + wait, 1))?
+            assert Store.tick()?.flushed_generations == 0
+            advance(1000)
+            assert Store.tick()?.flushed_generations == 1
+            assert Store.stats().memtable_rows == 0
+            // The disk space is back soon after the last row expires, although no row arrives any more.
+            advance(ttl + wait)
+            let _ = Store.tick()?
+            assert Store.stats().segments == 0 && Store.stats().memtable_rows == 0
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
+        let _ = put(LOGS, 0, 5)?
+        advance(HOUR * 100)
+        assert Store.tick()?.flushed_generations == 0
+    }
+}
+
+// ---- tail queue ----
+
+test "one large batch fits the default tail queue" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
+        let id = Store.tail_open(olly.core.Query { signal: LOGS })?
+        let _ = put(LOGS, 0, 20_000)?
+        let b = Store.tail_take(id, 100_000)
+        assert b.dropped == 0 && b.rows.len() == 20_000
+    }
+}
+
+/// A batch of `n` rows with a body of 1 MB each.
+priv fn wide_rows(n: u64) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    let body = std.text.from_utf8_lossy(Vec.filled(1_000_000, 120u8))
+    for i in 0..n { rb.push_record(olly.core.Record { ts: T0 + i.to_i64(), body: body.clone() }) }
+    rb.finish()
+}
+
+test "a tail queue holds at most 32 MiB" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
+        let id = Store.tail_open(olly.core.Query { signal: LOGS })?
+        for _ in 0..2 {
+            let _ = Store.ingest(LOGS, wide_rows(40))?
+            let b = Store.tail_take(id, 100)
+            assert b.rows.len() == 33 && b.dropped == 7
+        }
+        assert Store.stats().tail_dropped == 14
+    }
+}

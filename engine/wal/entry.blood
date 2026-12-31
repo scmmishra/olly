@@ -1,15 +1,17 @@
 namespace olly.wal
 
-// WAL file format, version 1. All integers are little-endian.
+// WAL file format, version 2. All integers are little-endian.
 //
 // File header, HEADER_LEN bytes:
-//   +0 magic "OLLYWAL1"   +8 generation: u64   +16 first_seq: u64   +24 crc32c of bytes 0..24
+//   +0 magic "OLLYWAL2"   +8 generation: u64   +16 first_seq: u64   +24 crc32 of bytes 0..24
 // `first_seq` is the next unused sequence number when the file was made. It keeps sequence numbers
 // increasing even when the file holds no entry.
+// A spare file is made while the file before it still takes entries. Its magic is "OLLYSPR2", also after
+// it came into use, and its `first_seq` leaves room for the rows that arrive before that.
 //
 // Then entries, back to back. Entry head, ENTRY_HEAD bytes:
-//   +0 magic: u32   +4 payload length: u32 (never 0)   +8 crc32c of the payload
-//   +12 sync_at: u64   +20 crc32c over bytes 0..20, the generation and the entry's own file offset
+//   +0 magic: u32   +4 payload length: u32 (never 0)   +8 crc32 of the payload
+//   +12 sync_at: u64   +20 crc32 over bytes 0..20, the generation and the entry's own file offset
 // `sync_at` is the file length covered by the last sync before this entry was written. Entries with
 // the same `sync_at` were made durable by the same sync, so after a power cut any subset of them may
 // be on disk. An entry with a larger `sync_at` proves that everything before `sync_at` was synced.
@@ -19,7 +21,8 @@ namespace olly.wal
 //   signal: u8, base_seq: u64, rows: u32, keys: u32, min_ts: i64, max_ts: i64,
 //   keys (length u32 + bytes), offsets (u32 per row), row data up to the end of the payload.
 
-priv const FILE_MAGIC: [u8; 8] = b"OLLYWAL1"
+priv const FILE_MAGIC: [u8; 8] = b"OLLYWAL2"
+priv const SPARE_MAGIC: [u8; 8] = b"OLLYSPR2"
 priv const ENTRY_MAGIC: u32 = 0xA7E1_5CB3
 /// `ENTRY_MAGIC` as it appears in a file.
 priv const ENTRY_MAGIC_BYTES: [u8; 4] = b"\xB3\x5C\xE1\xA7"
@@ -31,21 +34,21 @@ priv const PAYLOAD_HEAD: u64 = 33
 /// Largest `RowBuf` (rows, offsets and keys) that one entry can hold.
 pub const MAX_ENTRY_BYTES: u64 = 2_147_483_648
 
-priv fn encode_header(gen: u64, first_seq: u64) -> std.bytes.Bytes {
+priv fn encode_header(gen: u64, first_seq: u64, spare: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(HEADER_LEN)
-    b.push_bytes(FILE_MAGIC)
+    b.push_bytes(if spare { SPARE_MAGIC } else { FILE_MAGIC })
     b.push_u64_le(gen)
     b.push_u64_le(first_seq)
-    b.push_u32_le(std.hash.crc32c(b))
+    b.push_u32_le(std.hash.crc32(b))
     b
 }
 
 /// `first_seq` of a valid file header, or `.None`.
 priv fn decode_header(d: [u8], gen: u64) -> Option<u64> {
     if d.len() < HEADER_LEN { return .None }
-    if !d[0..8].eq(FILE_MAGIC) { return .None }
+    if !d[0..8].eq(FILE_MAGIC) && !d[0..8].eq(SPARE_MAGIC) { return .None }
     if std.bytes.load_u64_le(d, 8) != gen { return .None }
-    if std.bytes.load_u32_le(d, 24) != std.hash.crc32c(d[0..24]) { return .None }
+    if std.bytes.load_u32_le(d, 24) != std.hash.crc32(d[0..24]) { return .None }
     .Some(std.bytes.load_u64_le(d, 16))
 }
 
@@ -53,7 +56,7 @@ priv fn head_crc(head: [u8], gen: u64, at: u64) -> u32 {
     let place = std.bytes.Bytes.with_capacity(16)
     place.push_u64_le(gen)
     place.push_u64_le(at)
-    std.hash.crc32c_from(std.hash.crc32c(head), place)
+    std.hash.crc32_from(std.hash.crc32(head), place)
 }
 
 /// Appends the entry for `b` to `out`. `at` is the file offset where the entry will start.
@@ -77,7 +80,7 @@ priv fn encode_entry(mut out: std.bytes.Bytes, gen: u64, at: u64, sync_at: u64, 
     let len = out.len() - body
     out.put_u32_le(start, ENTRY_MAGIC)
     out.put_u32_le(start + 4, len.to_u32())
-    out.put_u32_le(start + 8, std.hash.crc32c(out.view_range(body, body + len)))
+    out.put_u32_le(start + 8, std.hash.crc32(out.view_range(body, body + len)))
     out.put_u64_le(start + 12, sync_at)
     out.put_u32_le(start + 20, head_crc(out.view_range(start, start + 20), gen, at))
 }
@@ -113,7 +116,7 @@ priv fn decode_head(d: [u8], gen: u64, at: u64) -> Option<Head> {
 priv fn decode_entry(d: [u8], at: u64, h: Head) -> Option<Entry> {
     let from = at + ENTRY_HEAD
     let payload: [u8] = d[from..from + h.len]
-    if std.hash.crc32c(payload) != h.crc { return .None }
+    if std.hash.crc32(payload) != h.crc { return .None }
     decode_payload(payload)
 }
 

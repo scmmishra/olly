@@ -1,0 +1,239 @@
+namespace olly.store
+
+// Segment files stay open for as long as the store or a snapshot holds them, and there can be thousands.
+// `SegmentFs` hands out handles for them and keeps at most `MAX_OPEN` real descriptors. A read that finds
+// none opens the file again and closes the one that was not used for the longest time.
+
+/// Real descriptors kept between reads. A read opens one more when all of these are in use, so the bound
+/// is this plus the number of reads at the same time.
+priv const MAX_OPEN: u64 = 128
+/// Of those, at most this many belong to deleted files. They cannot be opened again, so they stay open
+/// until the last snapshot that reads them is released.
+priv const MAX_DELETED: u64 = 64
+/// Handles start here. No system gives out real descriptors this large.
+priv const FIRST_HANDLE: i32 = 1_073_741_824
+
+pub struct OpenFiles {
+    priv table: Mutex<FileTable>
+}
+
+priv struct FileTable {
+    /// Index: handle - FIRST_HANDLE.
+    files: Vec<OpenFile>
+    /// Entries of `files` that belong to no handle.
+    unused: Vec<u64>
+    /// Entries that have a real descriptor.
+    open: Vec<u64>
+    /// Counts reads, to order them.
+    clock: u64
+}
+
+@derive(Copy)
+priv struct FileState {
+    /// The real descriptor, or -1.
+    raw: i32 = -1
+    /// Reads in progress. The entry and its descriptor stay until they are done.
+    reads: u64 = 0
+    last_read: u64 = 0
+    /// The name is gone or about to go.
+    deleted: bool = false
+    /// The handle is closed. The last read frees the entry.
+    closed: bool = false
+}
+
+priv struct OpenFile {
+    path: str
+    st: FileState
+}
+
+priv fn open_files_new() -> OpenFiles {
+    OpenFiles { table: Mutex.new(FileTable { files: [], unused: [], open: [], clock: 0 }) }
+}
+
+priv fn release_files(move s: Shared<OpenFiles>) {
+    s.release_with { move f =>
+        let OpenFiles { table } = move f
+        let _ = table.into_inner()
+    }
+}
+
+/// Everything that reads or closes a segment of the store must run inside this layer. It takes over files
+/// opened with `.Read`. Other files pass through.
+pub layer SegmentFs(move all: Shared<OpenFiles>): std.sys.Fs needs { std.sys.Fs } {
+    defer release_files(move all)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) { return std.sys.Fs.open(path, how)? }
+        let r = all.with { f => try open_handle(f, path) }
+        std.os.from_raw(r?)
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        let .Some(i) = index_of(fd) else { return std.sys.Fs.size(fd)? }
+        let r = all.with { f => try with_file(f, i, { real => try std.sys.Fs.size(real) }) }
+        r?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let .Some(i) = index_of(fd) else { return std.sys.Fs.read_at(fd, at, len, mut into)? }
+        let r = all.with { f => try with_file(f, i, { real => try std.sys.Fs.read_at(real, at, len, mut into) }) }
+        r?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if index_of(fd) is .Some(i) {
+            let _ = std.os.into_raw(move fd)
+            all.with { f => close_handle(f, i) }
+        } else {
+            std.sys.Fs.close(move fd)?
+        }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let r = all.with { f => try keep_readable(f, path) }
+        r?
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// Index of the handle `fd` in `FileTable.files`, or `.None` for a real descriptor.
+priv fn index_of(fd: std.os.Fd) -> Option<u64> {
+    let raw = fd.borrow().raw_fd()
+    if raw >= FIRST_HANDLE { .Some((raw - FIRST_HANDLE).to_u64()) } else { .None }
+}
+
+/// Returns the number of a new handle for `path`.
+priv fn open_handle(f: OpenFiles, path: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = f.table.with { mut t =>
+        let file = OpenFile { path: path.clone(), st: FileState {} }
+        if (try t.unused.pop()).ok() is .Some(i) {
+            t.files[i] = move file
+            i
+        } else {
+            t.files.push(move file)
+            t.files.len() - 1
+        }
+    }
+    // A missing file fails here and not at the first read.
+    let r = try start_read(f, i)
+    if r is .Err(e) {
+        close_handle(f, i)
+        fail e
+    }
+    end_read(f, i)
+    FIRST_HANDLE + i.to_i32()
+}
+
+/// Runs `body` on the real descriptor of file `i`.
+priv fn with_file(f: OpenFiles, i: u64, body: std.os.Fd -> Result<u64, std.sys.IoError>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.os.from_raw(start_read(f, i)?)
+    let r = body(real)
+    let _ = std.os.into_raw(move real)
+    end_read(f, i)
+    r?
+}
+
+/// Returns the real descriptor of file `i`, which stays open until `end_read`.
+priv fn start_read(f: OpenFiles, i: u64) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = ""
+    let idle: Vec<i32> = []
+    let have = f.table.with { mut t =>
+        t.clock += 1
+        t.files[i].st.reads += 1
+        t.files[i].st.last_read = t.clock
+        if t.files[i].st.raw < 0 {
+            path = t.files[i].path.clone()
+            take_idle(mut t, mut idle)
+        }
+        t.files[i].st.raw
+    }
+    if have >= 0 { return have }
+    for raw in idle { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+    let mine: i32 = -1
+    let why: Option<std.sys.IoError> = .None
+    try { mine = std.os.into_raw(std.sys.Fs.open(path, .Read)?) } catch { e => why = .Some(e) }
+    // Another task may have opened the file meanwhile, also just before it deleted the name.
+    let raw = f.table.with { mut t =>
+        if t.files[i].st.raw < 0 && mine >= 0 {
+            t.files[i].st.raw = mine
+            t.open.push(i)
+        }
+        t.files[i].st.raw
+    }
+    if mine >= 0 && mine != raw { std.sys.Fs.close_quiet(std.os.from_raw(mine)) }
+    if raw < 0 && why is .Some(e) {
+        end_read(f, i)
+        fail e.clone()
+    }
+    raw
+}
+
+priv fn end_read(f: OpenFiles, i: u64) needs { std.sys.Fs } {
+    let raw = f.table.with { mut t =>
+        t.files[i].st.reads -= 1
+        free_entry(mut t, i)
+    }
+    if raw >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+}
+
+priv fn close_handle(f: OpenFiles, i: u64) needs { std.sys.Fs } {
+    let raw = f.table.with { mut t =>
+        t.files[i].st.closed = true
+        free_entry(mut t, i)
+    }
+    if raw >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// Frees entry `i` when its handle is closed and nobody reads. Returns the descriptor to close, or -1.
+priv fn free_entry(mut t: FileTable, i: u64) -> i32 {
+    let s = t.files[i].st
+    if !s.closed || s.reads > 0 { return -1 }
+    t.files[i] = OpenFile { path: "", st: FileState {} }
+    t.unused.push(i)
+    t.open.retain { x => x != i }
+    s.raw
+}
+
+/// Takes descriptors that nobody reads from out of `t` until there is room for one more. The caller
+/// closes them.
+priv fn take_idle(mut t: FileTable, mut out: Vec<i32>) {
+    while t.open.len() >= MAX_OPEN {
+        let oldest: Option<u64> = .None
+        for at in 0..t.open.len() {
+            let s = t.files[t.open[at]].st
+            if s.reads > 0 || s.deleted { continue }
+            if oldest is .Some(o) && t.files[t.open[o]].st.last_read <= s.last_read { continue }
+            oldest = .Some(at)
+        }
+        let .Some(at) = oldest else { return }
+        let i = t.open[at]
+        out.push(t.files[i].st.raw)
+        t.files[i].st.raw = -1
+        let _ = try t.open.swap_remove(at)
+    }
+}
+
+/// Makes the open handles of `path` work after its name is gone. Fails when too many deleted files are
+/// still being read. The caller then keeps the file and tries again later.
+priv fn keep_readable(f: OpenFiles, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held: Vec<u64> = []
+    let full = f.table.with { mut t =>
+        let deleted: u64 = 0
+        for i in t.open { if t.files[i].st.deleted { deleted += 1 } }
+        for i in 0..t.files.len() { if !t.files[i].st.deleted && t.files[i].path == path { held.push(i) } }
+        if held.len() > 0 && deleted + held.len() > MAX_DELETED { return true }
+        // Counts as a read, so the entry stays when its handle is closed meanwhile.
+        for i in held { t.files[i].st.reads += 1 }
+        false
+    }
+    if full { fail std.sys.IoError { kind: .WouldBlock, path: path.clone() } }
+    let failed: Option<std.sys.IoError> = .None
+    for i in held {
+        let r = try start_read(f, i)
+        if r is .Err(e) {
+            failed = .Some(e.clone())
+        } else {
+            f.table.with { mut t => t.files[i].st.deleted = true }
+            end_read(f, i)
+        }
+        end_read(f, i)
+    }
+    if failed is .Some(e) { fail e.clone() }
+}

@@ -1,7 +1,7 @@
 namespace olly.store
 
 test "ingested rows are visible with contiguous sequence numbers" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
         for i in 0..40 {
             let ack = put(LOGS, i * 5, 5)?
             assert ack.rows == 5 && ack.first_seq == i * 5
@@ -23,12 +23,12 @@ test "ingested rows are visible with contiguous sequence numbers" {
 }
 
 /// Runs `Store` on the same directory again and returns what is visible of both signals.
-priv fn reopen(cfg: olly.engine.Config) -> (Vec<Seen>, Vec<Seen>, olly.engine.Stats) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, olly.seg.SegError } {
+priv fn reopen(cfg: olly.engine.Config) -> (Vec<Seen>, Vec<Seen>, olly.engine.Stats) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     provide { Store.Live(cfg.clone()) } { (dump(LOGS)?, dump(TRACES)?, Store.stats()) }
 }
 
 test "a restart brings every row back once with the same seq" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let cfg = olly.engine.Config { memtable_rows: 30, ..test_config() }
         let logs: Vec<Seen> = []
         let traces: Vec<Seen> = []
@@ -58,7 +58,7 @@ test "a restart brings every row back once with the same seq" {
 }
 
 test "sequence numbers never restart, even when no row is left" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let cfg = test_config()
         provide { Store.Live(cfg.clone()) } {
             let _ = put(LOGS, 0, 100)?
@@ -71,7 +71,7 @@ test "sequence numbers never restart, even when no row is left" {
 }
 
 test "rows stay visible exactly once through freeze and flush" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { memtable_rows: 50, ..test_config() }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { memtable_rows: 50, ..test_config() }) } {
         for i in 0..20 {
             let _ = put(LOGS, i * 10, 10)?
             assert is_range(dump(LOGS)?, 0, (i + 1) * 10)
@@ -95,7 +95,7 @@ test "rows stay visible exactly once through freeze and flush" {
 }
 
 test "a generation that spans hours gets one segment per hour" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
         // 40 rows, 10 minutes apart, across 7 clock hours.
         let _ = Store.ingest(LOGS, rows_of(0, 40, T0 + 1, HOUR / 6))?
         let _ = Store.ingest(TRACES, rows_of(40, 10, T0 + HOUR / 2, HOUR / 10))?
@@ -155,7 +155,7 @@ test "concurrent callers share syncs" {
 }
 
 test "the memory ceiling answers Busy and a tick makes room" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { max_memory_bytes: 20_000, ..test_config() }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { max_memory_bytes: 20_000, ..test_config() }) } {
         let n: u64 = 0
         let busy = false
         while !busy && n < 1000 {
@@ -166,15 +166,14 @@ test "the memory ceiling answers Busy and a tick makes room" {
         }
         assert busy && n > 2
         assert Store.stats().rejected_busy == 1
-        let _ = Store.tick()?
-        assert Store.stats().memtable_rows == 0
+        assert Store.tick()?.flushed_generations == 1
         let _ = put(LOGS, n * 10, 10)?
         assert is_range(dump(LOGS)?, 0, n * 10 + 10)
     }
 }
 
 test "damage in a WAL file and in a segment is counted and set aside" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let cfg = olly.engine.Config { memtable_rows: 40, ..test_config() }
         provide { Store.Live(cfg.clone()) } {
             for i in 0..4 { let _ = put(LOGS, i * 10, 10)? }
@@ -207,7 +206,7 @@ test "damage in a WAL file and in a segment is counted and set aside" {
 }
 
 test "the TTL hides and deletes old segments" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { ttl_ns: HOUR, ..test_config() }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { ttl_ns: HOUR, ..test_config() }) } {
         advance(T0)
         assert Store.retention_cutoff() == T0 - HOUR
         let _ = put(LOGS, 0, 10)?
@@ -234,7 +233,7 @@ test "the TTL hides and deletes old segments" {
 }
 
 test "no TTL keeps everything" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
         assert Store.retention_cutoff() == std.i64.MIN
     }
 }
@@ -249,7 +248,7 @@ priv fn disk_bytes() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "the disk ceiling deletes the oldest segments" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { max_disk_bytes: 15_000, ..test_config() }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { max_disk_bytes: 15_000, ..test_config() }) } {
         for i in 0..60 {
             let _ = put(LOGS, i * 20, 20)?
             let _ = Store.tick()?
@@ -265,7 +264,7 @@ test "the disk ceiling deletes the oldest segments" {
 
 test "the disk ceiling can refuse writes instead" {
     let cfg = olly.engine.Config { max_disk_bytes: 60_000, evict_oldest: false, ttl_ns: HOUR, ..test_config() }
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(cfg) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(cfg) } {
         advance(T0)
         let n: u64 = 0
         let full = false
@@ -287,7 +286,7 @@ test "the disk ceiling can refuse writes instead" {
 }
 
 test "queries can be counted and cancelled" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
         Store.cancel(7)
         Store.query_begin(7)
         Store.query_begin(0)
@@ -312,7 +311,7 @@ priv fn body_query(signal: olly.core.Signal, pattern: str) -> olly.core.Query {
 }
 
 test "a tail gets matching rows in order" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(olly.engine.Config { tail_queue: 8, ..test_config() }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { tail_queue: 8, ..test_config() }) } {
         let _ = put(LOGS, 0, 10)?
         let id = Store.tail_open(body_query(LOGS, "^row [0-9]*5 "))?
         let all = Store.tail_open(olly.core.Query { signal: TRACES })?
@@ -341,7 +340,7 @@ test "a tail gets matching rows in order" {
 }
 
 test "a tail refuses a bad filter" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, Store.Live(test_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
         assert (try Store.tail_open(body_query(LOGS, "("))) is .Err(.BadQuery(_))
         let q = olly.core.Query { filter: olly.core.Filter.Exists(olly.core.Field.Attr(3)) }
         assert (try Store.tail_open(q)) is .Err(.BadQuery(_))

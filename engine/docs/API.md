@@ -83,7 +83,8 @@ SIGTERM and SIGINT start a shutdown:
 2. It closes tail streams.
 3. It lets open requests finish until `--shutdown-timeout` has passed.
 4. It cancels queries that are still running.
-5. It exits.
+5. It waits for the memtable flushes that are running.
+6. It exits.
 
 Shutdown does not move rows from the WAL to segments. Those rows are already durable. The next start reads them back.
 
@@ -152,7 +153,7 @@ The answer uses the format of the request.
 |---|---|
 | 200 | The server decoded the body and stored every accepted record. Some or all records may be rejected. |
 | 400 | The body is not valid protobuf, JSON, gzip or zstd. Nothing is stored. |
-| 413 | The body is too large, before or after decompression. |
+| 413 | The body is too large, before or after decompression, or the decoded rows alone pass `--max-memory-bytes` (see Backpressure in section 6). |
 | 415 | `Content-Type` or `Content-Encoding` is not supported. |
 | 429 | The memory ceiling is reached. The answer carries `Retry-After: 1`. |
 | 503 | A storage error occurred, the server is shutting down, or the worker queue is full. |
@@ -178,7 +179,7 @@ Traces use `rejectedSpans`. The count is a string, as OTLP/JSON requires. In pro
 
 | HTTP status | `code` |
 |---|---|
-| 400, 413 after decompression, 415 | 3 (invalid argument) |
+| 400, 413 after decompression or for too many rows, 415 | 3 (invalid argument) |
 | 429, 507 | 8 (resource exhausted) |
 | 503 | 14 (unavailable) |
 
@@ -262,7 +263,7 @@ The other status codes are those of the OTLP routes. A wrong `Content-Type` neve
 | Status | `code` |
 |---|---|
 | 400 | `bad_payload` |
-| 413 after decompression | `too_large` |
+| 413 after decompression or for too many rows | `too_large` |
 | 415 | `unsupported_encoding` |
 | 429 | `busy` |
 | 503 | `io` or `closed` |
@@ -354,7 +355,7 @@ This route returns the spans and the logs of one trace. `trace_id` is 32 hex dig
  "logs": []}
 ```
 
-Rows have the form of `/query` rows, oldest first. Each list holds at most 10,000 rows. The answer does not say when a list was cut. If a list has 10,000 rows, use `/query` with a cursor instead.
+Rows have the form of `/query` rows, oldest first. Each list holds at most 10,000 rows. If a list has 10,000 rows, the answer also holds `"spans_truncated": true` or `"logs_truncated": true`. More rows may exist then. Use `/query` with a cursor to read them.
 
 An unknown trace id gives 200 with two empty lists. A bad id, `start` or `end` gives 400 `bad_query`. The other errors are those of `/query`. A lookup uses one query slot. Each of its two queries has a deadline of 60 seconds.
 
@@ -393,11 +394,11 @@ Rows arrive in the order in which the engine stored them, not in `ts` order. The
 
 The server drops rows for a stream in these cases:
 
-- More than 4096 matching rows wait for the stream. The newest rows are dropped.
+- 65,536 matching rows wait for the stream, or the waiting rows take 32 MiB of memory. The newest rows are dropped.
 - The JSON of one row is larger than 4 MiB.
 - The HTTP layer cannot queue more events for the client.
 
-One large batch can pass the limit of 4096 rows. The client then loses rows even if it reads quickly.
+One batch can pass these limits. The client then loses rows even if it reads quickly.
 
 If more than 8 MiB of events wait for a client, the server closes the stream. A slow client does not block ingest.
 
@@ -420,11 +421,14 @@ curl -s http://127.0.0.1:4318/healthz
 
 | Status | Text | When |
 |---|---|---|
-| 200 | `ready` | The last write did not fail, or there was no write yet. |
-| 503 | `read only` | The last write failed, or the disk ceiling refused it. |
+| 200 | `ready` | Writes work, as far as the engine knows. |
+| 503 | `read only` | A write failed, or the disk ceiling refused it, and the cause is not gone yet. |
 | 503 | `shutting down` | The server is stopping. |
 
-The `read only` state ends only when a write succeeds. If a load balancer stops sending writes on 503, the state does not end on its own. Do not route writes on this answer alone.
+The `read only` state ends when a write succeeds. It also ends without a write:
+
+- After a failed write, the engine writes and removes a small test file about every 200 ms. The state ends when that works.
+- After a refusal at the disk ceiling, the state ends when there is room below the ceiling again.
 
 ```sh
 curl -s http://127.0.0.1:4318/readyz
@@ -452,7 +456,7 @@ Engine counters:
 | `olly_wal_syncs_total` | Commits synced to the WAL. One commit can hold many batches. |
 | `olly_flushes_total` | Memtables written to segments |
 | `olly_flush_errors_total` | Flushes that failed |
-| `olly_integrity_errors_total` | Damaged files or file parts found at startup |
+| `olly_integrity_errors_total` | Damaged files or file parts found at startup, and queries that failed because of damage |
 | `olly_deleted_segments_total` | Segments deleted by retention or the disk ceiling |
 | `olly_queries_total` | Queries started. A trace lookup counts as two. |
 | `olly_query_errors_total` | Queries that failed in the engine |
@@ -473,7 +477,7 @@ Engine gauges:
 | `olly_tail_subscribers` | Open tail subscriptions in the engine |
 | `olly_min_ts` | Oldest `ts` held, over both signals. 0 when empty. |
 | `olly_max_ts` | Newest `ts` held, over both signals. 0 when empty. |
-| `olly_read_only` | 1 when the last write failed or was refused for lack of disk space, otherwise 0 |
+| `olly_read_only` | 1 while `/readyz` answers `read only`, otherwise 0 |
 
 HTTP server metrics:
 
@@ -485,6 +489,7 @@ HTTP server metrics:
 | `olly_http_ingest_rejected_rows_total` | counter | `signal`, `format` | Records rejected by the decoder |
 | `olly_http_ingest_refused_total` | counter | `status` | Ingest requests answered with `429`, `503` or `507` |
 | `olly_http_queries_refused_total` | counter | | Queries refused because of `--max-queries` |
+| `olly_http_queue_refused_total` | counter | | Requests of any route that got 503 because the worker queue was full |
 | `olly_http_query_errors_total` | counter | `kind` | Queries that failed |
 | `olly_http_query_seconds` | histogram | `kind` | Query time in seconds, from 0.001 to 30 |
 | `olly_http_tail_streams` | gauge | | Open tail streams |
@@ -495,11 +500,11 @@ HTTP server metrics:
 
 `signal` is `logs` or `traces`. `format` is `protobuf`, `json` or `ndjson`. `kind` is `rows`, `groups` or `trace`.
 
-Requests that the HTTP layer answers are not in these metrics. These are 404, 405, 414, 431, an oversized body as sent, and a full worker queue.
+Requests that the HTTP layer answers are not in these metrics. These are 404, 405, 414, 431 and an oversized body as sent. A full worker queue is counted only in `olly_http_queue_refused_total`.
 
 ### GET /stats
 
-The answer holds the engine counters and gauges as one JSON object. The names are the metric names without `olly_` and `_total`. `read_only` is a boolean.
+The answer holds the engine counters and gauges as one JSON object. The names are the metric names without `olly_` and `_total`. `rss_bytes` is `process_resident_memory_bytes`. `read_only` is a boolean.
 
 ```json
 {"ingest_batches": 3, "ingest_rows_logs": 3, "ingest_rows_traces": 1, "ingest_bytes": 306,
@@ -507,7 +512,7 @@ The answer holds the engine counters and gauges as one JSON object. The names ar
  "flushes": 0, "flush_errors": 0, "integrity_errors": 0, "deleted_segments": 0,
  "queries": 4, "query_errors": 0, "tail_dropped": 0, "memtable_rows": 4, "memtable_bytes": 306,
  "frozen_generations": 0, "segments": 0, "segment_rows": 0, "wal_bytes": 568, "segment_bytes": 0,
- "active_queries": 0, "tail_subscribers": 1, "min_ts": 1798682195898842000,
+ "active_queries": 0, "tail_subscribers": 1, "rss_bytes": 14680064, "min_ts": 1798682195898842000,
  "max_ts": 1798682195919533000, "read_only": false}
 ```
 
@@ -564,7 +569,7 @@ The default memory budget is 268,435,456 bytes, or a quarter of `--max-memory-by
 
 Any other name is an attribute key, used exactly as written. Resource attributes start with `resource.`. Scope attributes start with `scope.`.
 
-If an attribute has the same key as a field or alias, a JSON query cannot name the attribute. The name always means the field. The attribute is still in the `attributes` of a row.
+If an attribute has the same key as a field or alias, the plain name means the field. Write `attr:` in front of the key to name the attribute, for example `"attr:name"`. This works wherever a field name is allowed.
 
 ### Filters
 
@@ -736,7 +741,7 @@ Records are visible to queries before the server sends the 200. A query sees the
 
 Each stored row gets a `seq`. Both signals share one sequence. A `seq` is never used twice, also after a restart.
 
-Rows of one request get consecutive numbers in request order. Numbers follow the order of commits, not of timestamps. Gaps are possible after a failed write.
+Rows of one request get consecutive numbers in request order. Numbers follow the order of commits, not of timestamps. Gaps are possible after a failed write. A restart can leave a gap of more than 16 million numbers.
 
 ### Lateness window
 
@@ -750,7 +755,7 @@ If `--retention` is set, queries never return a row older than `now - retention`
 
 The engine deletes files about every 200 ms, one whole segment at a time. It deletes a segment when its newest row has expired. A segment usually covers at most one hour. If one flush spans more than 256 different hours, segments cover more.
 
-Rows still in the memtable are not deleted until the memtable is flushed or all its rows have expired. At a low ingest rate this can take much longer than one hour. Expired rows then stay on disk in the WAL, but no query returns them.
+If `--retention` is set, rows stay in the memtable for at most 15 minutes, or a quarter of the retention if that is shorter. Then the memtable is flushed. So the space of expired rows is freed within the hour also at a low ingest rate.
 
 ### Disk ceiling
 
@@ -765,9 +770,15 @@ Files that recovery set aside as damaged are not counted. The engine never delet
 
 The server answers 429 when row data in memory would pass `--max-memory-bytes`. If the request has a `Content-Length`, the server can refuse it before it reads the body.
 
-A batch whose decoded rows are larger than `--max-memory-bytes` always gets 429. Split such a batch.
+A batch whose decoded rows alone are larger than `--max-memory-bytes` gets 413 `too_large`. A retry cannot work. Split such a batch. If `--max-memory-bytes` is smaller than the largest body, a body with a larger `Content-Length` can still get 429 before it is read.
 
-The memory ceiling covers rows in memory only. Request bodies, query memory and caches come on top. The memory of the process can be higher than the ceiling.
+`--max-memory-bytes` limits one thing: the bytes of rows in the memtables, including batches that wait for a commit. The rows of a memtable count twice while it is flushed, because a flush copies them. It does not limit the memory of the process. These come on top: request bodies and their decoded form, query memory, caches, live-tail queues (up to 32 MiB per stream in the engine), and the buffers of a flush. `process_resident_memory_bytes` shows what the process really uses.
+
+### Open files
+
+The engine keeps at most 128 segment files open, however many segments exist. A read of a file that is not open opens it again and closes the one that was not read for the longest time. Up to 64 of the 128 can be deleted segments that a query still reads. If more deleted segments are being read, their files stay on disk until those queries end. Queries that read at the same time can each open one more file.
+
+Two WAL files and the files of running flushes come on top. A flush writes segments on all cores, so that is one file per core and flush. Each HTTP connection takes one more descriptor. The server accepts up to 1024 connections and does not raise the limit of the system. With a limit of 256 (the macOS default), set a higher one with `ulimit -n` if you expect more than about 80 connections.
 
 ### Full disk
 
@@ -787,7 +798,11 @@ If recovery finds a damaged file, it does this:
 
 Queries then return no error for the lost rows. Watch `olly_integrity_errors_total` after each start.
 
-If a query reads a damaged part of an open segment, it fails with 500 `integrity`. It does not return damaged rows. This case does not change `integrity_errors`.
+A WAL file with fewer bytes than its header is what a crash leaves when it hits the creation of the file. Recovery removes it and does not count it. If such a file is not the newest one, it is damage.
+
+The WAL format has version 2. This version cannot read WAL files of version 1. It counts each one that holds rows as damaged and renames it. Before an upgrade, flush all rows to segments with the old version.
+
+If a query reads a damaged part of an open segment, it fails with 500 `integrity`. It does not return damaged rows. Each such query adds 1 to `integrity_errors`.
 
 ## 7. Blood library API
 
@@ -819,7 +834,7 @@ pub shareable service Engine {
 | `tail_open` | Opens a subscription and returns its id. It uses only `signal` and `filter`. |
 | `tail_take` | Returns up to `max` waiting rows. It never blocks. `TailBatch` holds `rows`, `dropped` and `closed`. |
 | `tail_close` | Ends a subscription. |
-| `tick` | Runs one round of flush, retention and disk ceiling. **The caller must call it a few times per second.** The engine starts no background work itself. |
+| `tick` | Flushes the oldest frozen memtable, then applies retention and the disk ceiling. **The caller must call it a few times per second, and again at once when it returned `flushed_generations` above 0.** Two tasks that call it flush two memtables at the same time. More callers do not flush faster. The engine starts no background work itself. |
 | `flush` | Writes all rows in memory to segments. |
 | `stats` | Returns the counters and gauges of section 3. |
 
@@ -831,14 +846,14 @@ If `Query.timeout_ms` is 0, the library query has no deadline. The default of 60
 |---|---|---|---|
 | `data_dir` | `str` | required | Root of all persistent state |
 | `max_memory_bytes` | `u64` | 1 GiB | Ceiling for row data in memory |
-| `memtable_bytes` | `u64` | 256 MiB | The memtable is flushed at this size |
+| `memtable_bytes` | `u64` | 128 MiB | The memtable is flushed at this size |
 | `memtable_rows` | `u64` | 1,000,000 | The memtable is flushed at this row count |
 | `max_disk_bytes` | `u64` | 0 | Disk ceiling. 0 means none. |
 | `evict_oldest` | `bool` | `true` | `false` rejects writes at the disk ceiling |
 | `ttl_ns` | `i64` | 0 | Retention in nanoseconds. 0 keeps rows forever. |
 | `stable_sync` | `bool` | `true` | `false` is `--sync ordered` |
 | `query_memory_bytes` | `u64` | 256 MiB | Default memory budget of a query. Pass it to `Engine.Live` as well. |
-| `tail_queue` | `u64` | 4096 | Rows that may wait in one subscription |
+| `tail_queue` | `u64` | 65,536 | Rows that may wait in one subscription. 32 MiB of waiting rows is a second limit that cannot be changed. |
 
 The binary lowers `memtable_bytes` and `query_memory_bytes` to a quarter of `--max-memory-bytes` when that is smaller. The library does not.
 
@@ -846,7 +861,7 @@ The binary lowers `memtable_bytes` and `query_memory_bytes` to a quarter of `--m
 
 | Type | Variants |
 |---|---|
-| `olly.engine.IngestError` | `Busy(str)`, `DiskFull(str)`, `Io(str)`, `Closed` |
+| `olly.engine.IngestError` | `Busy(str)`, `DiskFull(str)`, `Io(str)`, `Closed`, `TooLarge(str)` |
 | `olly.core.QueryError` | `Timeout`, `Cancelled`, `MemoryExceeded`, `BadQuery(str)`, `Integrity(str)`, `Io(str)` |
 | `olly.api.BadQuery` | Struct with `msg` |
 | `olly.otlp.BadPayload` | Struct with `msg` |
@@ -878,7 +893,7 @@ provide { std.tasks.PoolTasks } {
 }
 ```
 
-An outer `provide { std.sys.Host }` gives file and clock access. `Store.Live` opens the directory and recovers it. The engine closes when the inner `provide` block ends.
+An outer `provide { std.sys.Host }` gives file and clock access. `Store.Live` needs `std.tasks.Tasks` too, because a flush writes segments on several threads. `Store.Live` opens the directory and recovers it. The engine closes when the inner `provide` block ends.
 
 `Store.Live` does not lock the data directory. `main.blood` takes the lock itself. A program that embeds the engine must make sure that only one process opens the directory.
 
@@ -1019,10 +1034,9 @@ Missing:
 |---|---|
 | 3.1 OTLP/gRPC | Not implemented. Only OTLP/HTTP works. |
 | 3.1 Metrics and profiles | Not implemented. The spec allows this for Phase 1. |
-| 3.2 Deterministic querying of all attributes | An attribute with the name of a field or alias cannot be named in a JSON query. |
 | 4.2 Log pattern grouping (optional) | Not implemented. |
-| 5 Integrity errors | Damage found at startup appears only in `integrity_errors`. Queries over the missing range give no error. Damage found by a query is not counted in `integrity_errors`. |
-| 5 Expired data reclaimed within 1 hour | Holds for segments of at most one hour. It does not hold for expired rows in a memtable that fills slowly. |
+| 5 Integrity errors | Damage found at startup appears only in `integrity_errors`. Queries over the missing range give no error. |
+| 5 Expired data reclaimed within 1 hour | Holds for segments of at most one hour. A flush whose rows span more than 256 different hours makes longer segments. |
 | 5 Disk ceiling | `evict` can pass the ceiling between checks. `.corrupt` files are not counted. |
 | 6 Memory within `--max-memory-bytes` | The ceiling covers rows in memory only, not the whole process. |
 | 7, Gate 5 Versioned contract | `/query`, `/trace`, `/tail` and the operations routes have no version in the path. |
@@ -1032,11 +1046,11 @@ Missing:
 
 | Brief | Code |
 |---|---|
-| `/readyz` is 200 when the engine accepts writes | It reports the result of the last write. After a failed or refused write it stays 503 until a write succeeds. |
+| `/readyz` is 200 when the engine accepts writes | It reports the result of the last write, until a test write or free space shows that the cause is gone. |
 | Lists 400 and 413 for bad bodies | An unsupported `Content-Type` or `Content-Encoding` gives 415. |
 | No default deadline | Queries without `timeout_ms` get 60 seconds. The longest deadline is one day. |
 | `memory_exceeded` comes from the engine | The server also uses it for answers above 256 MiB. |
-| Backpressure rejections by status in the metrics | A 503 from a full worker queue is not counted. |
+| Backpressure rejections by status in the metrics | A 503 from a full worker queue has a counter of its own, without the signal and the format. |
 | `Engine.Live` has no parameter | It takes `query_memory_bytes`. |
 
 ### Other gaps

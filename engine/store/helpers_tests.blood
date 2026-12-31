@@ -68,6 +68,10 @@ priv fn check_row(r: olly.core.Record) -> Option<Seen> {
 
 /// Checked rows of a snapshot in `seq` order. Traps on a damaged row or a repeated `seq`.
 priv fn dump_snapshot(s: Snapshot) -> Vec<Seen> needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    provide { SegmentFs(s.files.share()) } { read_all(s)? }
+}
+
+priv fn read_all(s: Snapshot) -> Vec<Seen> needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
     let out: Vec<Seen> = []
     let bad: u64 = 0
     for b in s.bufs.view_linear() {

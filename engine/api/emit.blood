@@ -127,10 +127,19 @@ priv fn put_result_value(v: olly.core.Value, mut out: std.bytes.Bytes) {
     }
 }
 
+/// Whole numbers below this are written without an exponent.
+priv const PLAIN_WHOLE: i64 = 1_000_000_000_000_000
+
 /// Aggregates are always f64, so a whole number needs no `.0`: `12`, not `12.0`.
 priv fn put_aggregate(v: f64, mut out: std.bytes.Bytes) {
     if !v.is_finite() {
         out.push_str("null")
+        return
+    }
+    let i = v.to_i64()
+    // The integer printer is faster. The bits differ for -0.0, which is written as `-0`.
+    if i > -PLAIN_WHOLE && i < PLAIN_WHOLE && std.f64.to_bits(i.to_f64()) == std.f64.to_bits(v) {
+        out.push_i64(i)
         return
     }
     let s = ""
@@ -166,9 +175,9 @@ priv fn put_cursor(c: olly.core.Cursor, mut out: std.bytes.Bytes) {
 
 // ---- queries ----
 
-/// Writes `q` so that `parse_query` reads an equal query back. JSON cannot express three things:
-/// a NaN value (written as `null`, which does not parse), `Filter.True` below the top level
-/// (written as an empty `and`), and an attribute key that is also a field name.
+/// Writes `q` so that `parse_query` reads an equal query back. JSON cannot express two things:
+/// a NaN value (written as `null`, which does not parse), and `Filter.True` below the top level
+/// (written as an empty `and`).
 pub fn query_to_json(q: olly.core.Query, mut out: std.bytes.Bytes) {
     out.push_str("{\"signal\":\"")
     out.push_str(q.signal.name())
@@ -273,7 +282,15 @@ priv fn put_field(q: olly.core.Query, f: olly.core.Field, mut out: std.bytes.Byt
         .Service => out.push_str("\"service\"")
         .Name => out.push_str("\"name\"")
         .Body => out.push_str("\"body\"")
-        .Attr(k) => std.json.push_str(mut out, q.keys[k.to_u64()])
+        .Attr(k) => put_attr_key(q.signal, q.keys[k.to_u64()], mut out)
+    }
+}
+
+priv fn put_attr_key(signal: olly.core.Signal, key: str, mut out: std.bytes.Bytes) {
+    if key.starts_with(ATTR_PREFIX) || builtin_field(signal, key).is_some() {
+        std.json.push_str(mut out, "$ATTR_PREFIX$key")
+    } else {
+        std.json.push_str(mut out, key)
     }
 }
 

@@ -1,0 +1,35 @@
+namespace olly.engine
+
+test "damage found by a query is counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = Config { data_dir: dir.join("data")?, stable_sync: false }
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            let rb = olly.core.RowBuilder.new()
+            for r in olly.oracle.gen_records(1, 2000, .Logs) { rb.push_record(r) }
+            let _ = Engine.ingest(.Logs, rb.finish())?
+            Engine.flush()?
+            let q = olly.core.Query { limit: 5000 }
+            // The segment is open and its footer was read, so only the column data is damaged now.
+            let seg_dir = std.path.join(cfg.data_dir, "seg")
+            for e in std.sys.Fs.list(seg_dir)? { damage(std.path.join(seg_dir, e.name))? }
+            assert (try Engine.query_rows(q)) is .Err(.Integrity(_))
+            assert Engine.stats().integrity_errors == 1 && Engine.stats().query_errors == 1
+            q.aggs = [olly.core.Agg { func: olly.core.AggFn.CountDistinct, field: .Some(olly.core.Field.Body) }]
+            assert (try Engine.query_groups(q)) is .Err(.Integrity(_))
+            assert Engine.stats().integrity_errors == 2
+            // Another error is not damage.
+            assert (try Engine.query_groups(olly.core.Query {})) is .Err(.BadQuery(_))
+            assert Engine.stats().integrity_errors == 2
+        }
+    }
+}
+
+/// Overwrites the first half of a file in place.
+priv fn damage(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let n = std.sys.Fs.size(fd)? / 2
+    let _ = std.sys.Fs.write_at(fd, 0, Vec.filled(n, 165u8))?
+}

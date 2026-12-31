@@ -177,6 +177,28 @@ test "shared field names work for both signals" {
     }
 }
 
+test "attr: names an attribute that has the name of a field" {
+    let names: [str; 6] = ["name", "body", "kind", "service", "resource.service.name", "attr:x"]
+    for s in ["logs", "traces"] {
+        for n in names {
+            let q = filter_query(s, "{\"eq\":[\"attr:$n\",1]}")?
+            assert q.filter is .Cmp { field: .Attr(0), .. }
+            assert q.keys == [n.clone()]
+            // Written back, it is still the attribute.
+            let back = parse_query(written(q))?
+            assert back.filter is .Cmp { field: .Attr(0), .. } && back.keys == q.keys
+        }
+    }
+    let q = parse_query("{\"signal\":\"logs\",\"group_by\":[\"attr:body\",\"body\"],\"aggs\":[{\"fn\":\"sum\",\"field\":\"attr:duration\"}]}")?
+    assert q.keys == ["body", "duration"]
+    assert q.group_by[0] is .Field(.Attr(0)) && q.group_by[1] is .Field(.Body) && q.aggs[0].field is .Some(.Attr(1))
+    let text = written(q)
+    assert text.contains("[\"attr:body\",\"body\"]") && text.contains("\"attr:duration\"")
+    // The prefix is written only where it is needed.
+    assert written(filter_query("logs", "{\"exists\":\"attr:kind\"}")?).contains("{\"exists\":\"kind\"}")
+    assert written(filter_query("traces", "{\"exists\":\"attr:kind\"}")?).contains("{\"exists\":\"attr:kind\"}")
+}
+
 test "json numbers are typed by their spelling" {
     assert typed("1")? == "i:1"
     assert typed("-9223372036854775808")? == "i:-9223372036854775808"
@@ -387,4 +409,16 @@ test "patterns match raw bytes anywhere in the value" {
     let torn: Vec<u8> = b"\xff\xfeuser_1\xff"
     assert p.matches(0, torn)
     assert (try Patterns.compile(["ok", "("])).is_err()
+}
+
+test "aggregates have the same text whatever prints them" {
+    let vals: Vec<f64> = [0.0, -0.0, 1.0, -7.0, 0.1, -2.5, 123456789.0, 1e14, 999999999999999.0, -999999999999999.0, 1e15, 1e16, 1e18, 1e22, 1e-7, 1e300, 4503599627370497.5]
+    for i in 0..2000 { vals.push((std.hash.mix64(i) % 10_000_000).to_f64() - 5_000_000.0) }
+    for v in vals {
+        let out = std.bytes.Bytes.new()
+        put_aggregate(v, mut out)
+        let want = ""
+        std.text.push_f64_shortest_compact(mut want, v)
+        assert out.to_str()? == want
+    }
 }

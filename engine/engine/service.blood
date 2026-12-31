@@ -9,7 +9,7 @@ pub struct Config {
     /// Ceiling for row data held in memory (active and frozen memtables). Above it, ingest answers `Busy`.
     pub max_memory_bytes: u64 = 1_073_741_824
     /// The active memtable is frozen and queued for flush at this many bytes ...
-    pub memtable_bytes: u64 = 268_435_456
+    pub memtable_bytes: u64 = 134_217_728
     /// ... or at this many rows.
     pub memtable_rows: u64 = 1_000_000
     /// Ceiling for bytes on disk (WAL plus segments). 0 means no ceiling.
@@ -22,8 +22,9 @@ pub struct Config {
     pub stable_sync: bool = true
     /// Default memory budget of one query.
     pub query_memory_bytes: u64 = 268_435_456
-    /// Rows a live-tail subscriber may have waiting before newer rows are dropped.
-    pub tail_queue: u64 = 4096
+    /// Rows a live-tail subscriber may have waiting before newer rows are dropped. Whatever this says,
+    /// newer rows are also dropped while the waiting ones take 32 MiB.
+    pub tail_queue: u64 = 65_536
 }
 
 pub struct IngestAck {
@@ -42,6 +43,8 @@ pub enum IngestError {
     Io(str)
     /// The engine is shutting down (HTTP 503).
     Closed
+    /// The batch alone is larger than the engine can ever hold, so a retry cannot work (HTTP 413).
+    TooLarge(str)
 }
 
 pub struct TailBatch {
@@ -90,6 +93,7 @@ pub struct Stats {
     pub min_ts: i64 = 0
     pub max_ts: i64 = 0
     /// True when writes are being rejected because the disk ceiling was hit or the last write failed.
+    /// A tick clears it once the total is below the ceiling, or once a test write works.
     pub read_only: bool = false
 }
 
@@ -114,8 +118,9 @@ pub shareable service Engine {
 
     fn tail_close(id: u64)
 
-    /// One round of background work: flush frozen memtables, apply TTL and the disk ceiling.
-    /// A background loop calls it a few times per second. Safe to call from tests.
+    /// One round of background work: flush the oldest frozen memtable, apply TTL and the disk ceiling.
+    /// A background loop calls it a few times per second, and again at once after a round that flushed.
+    /// Two loops flush two memtables at the same time. Safe to call from tests.
     fn tick() -> TickReport fails { std.sys.IoError }
 
     /// Freezes the active memtable and flushes everything to segments. For tests, tools and shutdown.

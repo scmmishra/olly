@@ -6,6 +6,8 @@ priv struct Sub {
     query: olly.core.Query
     patterns: olly.api.Patterns
     queue: std.VecDeque<olly.core.Record>
+    /// Memory of the queued rows.
+    bytes: u64
     dropped: u64
 }
 
@@ -14,11 +16,8 @@ priv struct Tails {
     subs: Vec<Sub>
 }
 
-/// Rows that a commit has just made visible: rows `from..` of the batch.
-priv struct Fresh {
-    batch: Batch
-    from: u64
-}
+/// A subscription holds at most this much memory in waiting rows.
+priv const TAIL_QUEUE_BYTES: u64 = 33_554_432
 
 priv fn open_tail(core: Core, move q: olly.core.Query) -> u64 fails { olly.core.QueryError } {
     let patterns = olly.api.Patterns.compile(q.patterns) catch {
@@ -27,13 +26,17 @@ priv fn open_tail(core: Core, move q: olly.core.Query) -> u64 fails { olly.core.
     if !names_known(q.filter, q.keys.len(), q.patterns.len()) {
         fail olly.core.QueryError.BadQuery("the filter names an unknown key or pattern")
     }
+    let dropped: u64 = 0
     let id = core.tails.with { mut t =>
+        // Rows committed before this call are not new to this subscription.
+        dropped = feed_all(core, mut t)
         let id = t.next_id
         t.next_id += 1
-        t.subs.push(Sub { id, query: move q, patterns: move patterns, queue: std.VecDeque.new(), dropped: 0 })
+        t.subs.push(Sub { id, query: move q, patterns: move patterns, queue: std.VecDeque.new(), bytes: 0, dropped: 0 })
         id
     }
     core.tail_count.fetch_add(1, .SeqCst)
+    count_dropped(core, dropped)
     id
 }
 
@@ -68,6 +71,7 @@ priv fn take_tail(core: Core, id: u64, max: u64) -> olly.engine.TailBatch {
                 s.dropped = 0
                 while out.rows.len() < max {
                     let .Some(r) = s.queue.pop_front() else { break }
+                    s.bytes -= record_bytes(r)
                     out.rows.push(move r)
                 }
                 break
@@ -86,32 +90,62 @@ priv fn close_tail(core: Core, id: u64) {
     let _ = core.tail_count.fetch_sub(closed, .SeqCst)
 }
 
-/// Offers new rows to every subscription. A full queue drops the row.
-priv fn feed_tails(core: Core, fresh: Vec<Fresh>) {
-    let max = core.cfg.tail_queue
-    let dropped = core.tails.with { mut t =>
-        let n: u64 = 0
-        for s in mut t.subs {
-            for f in fresh.view_linear() {
-                if f.batch.signal == s.query.signal {
-                    n += f.batch.rows.with { b => feed_one(mut s, b, f.from, max) }
-                }
-            }
-        }
-        n
-    }
-    if dropped > 0 { core.counters.with { mut c => c.tail_dropped += dropped } }
+/// Offers the batches in `fresh` to every subscription. Several callers may do this at once: whoever
+/// has the lock takes all that is there, so every subscription sees the rows in WAL order.
+priv fn feed_tails(core: Core) {
+    if core.fresh.with({ f => f.len_linear() == 0 }) { return }
+    let dropped = core.tails.with { mut t => feed_all(core, mut t) }
+    count_dropped(core, dropped)
 }
 
-/// Queues the matching rows `from..` of `b` and returns how many were dropped.
-priv fn feed_one(mut s: Sub, b: olly.core.RowBuf, from: u64, max: u64) -> u64 {
+priv fn count_dropped(core: Core, n: u64) {
+    if n > 0 { core.counters.with { mut c => c.tail_dropped += n } }
+}
+
+/// Returns how many rows were dropped because a queue was full.
+priv fn feed_all(core: Core, mut t: Tails) -> u64 {
+    let fresh = core.fresh.with { mut f => std.mem.replace(mut f, Vec.new_linear()) }
+    let n: u64 = 0
+    for s in mut t.subs {
+        for b in fresh.view_linear() {
+            if b.signal == s.query.signal { n += b.rows.with { r => feed_one(mut s, r, core.cfg.tail_queue) } }
+        }
+    }
+    batches_release(move fresh)
+    n
+}
+
+/// Queues the matching rows of `b` and returns how many were dropped.
+priv fn feed_one(mut s: Sub, b: olly.core.RowBuf, max: u64) -> u64 {
     let ev = olly.core.RowEval.new(s.query.keys, b)
     let dropped: u64 = 0
-    for i in from..b.len() {
+    for i in 0..b.len() {
         if olly.core.row_matches(ev, s.query.filter, b, i, { re, text => s.patterns.matches(re, text) }) {
-            if s.queue.len() < max { s.queue.push_back(b.record(i)) } else { dropped += 1 }
+            if s.queue.len() >= max || s.bytes >= TAIL_QUEUE_BYTES {
+                dropped += 1
+                continue
+            }
+            let r = b.record(i)
+            let size = record_bytes(r)
+            if s.bytes + size > TAIL_QUEUE_BYTES {
+                dropped += 1
+            } else {
+                s.bytes += size
+                s.queue.push_back(move r)
+            }
         }
     }
     s.dropped += dropped
     dropped
+}
+
+/// About how much memory `r` takes. Short strings live inside the struct and count twice.
+priv fn record_bytes(r: olly.core.Record) -> u64 {
+    let n = std.mem.size_of<olly.core.Record>() + r.trace_id.len() + r.span_id.len() + r.parent_id.len()
+    n += r.service.len() + r.name.len() + r.body.len()
+    for a in r.attrs {
+        n += std.mem.size_of<olly.core.Attr>() + a.key.len()
+        if a.val is .Str(v) { n += v.len() }
+    }
+    n
 }

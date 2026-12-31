@@ -151,37 +151,37 @@ priv fn parse_cursor(text: str) -> olly.core.Cursor fails { BadQuery } {
 
 // ---- fields and ids ----
 
+/// `attr:<key>` always names the attribute `<key>`, also when the key is a field name.
+priv const ATTR_PREFIX: str = "attr:"
+
 /// Resolves a field name. A name that is not a known field or alias is an attribute key.
 priv fn field_named(mut q: olly.core.Query, name: str) -> olly.core.Field {
-    match name {
-        "ts" => return olly.core.Field.Ts
-        "duration" => return olly.core.Field.Dur
-        "num1" => return olly.core.Field.Num1
-        "num2" => return olly.core.Field.Num2
-        "trace_id" => return olly.core.Field.TraceId
-        "span_id" => return olly.core.Field.SpanId
-        "parent_span_id" => return olly.core.Field.ParentId
-        "service" | "resource.service.name" => return olly.core.Field.Service
-        "name" => return olly.core.Field.Name
-        "body" => return olly.core.Field.Body
-        _ => ()
-    }
-    if q.signal is .Logs {
-        match name {
-            "severity_number" => return olly.core.Field.Num1
-            "severity_text" => return olly.core.Field.Name
-            _ => ()
-        }
-    } else {
-        match name {
-            "kind" => return olly.core.Field.Num1
-            "status_code" => return olly.core.Field.Num2
-            "span_name" => return olly.core.Field.Name
-            "status_message" => return olly.core.Field.Body
-            _ => ()
-        }
-    }
+    if name.starts_with(ATTR_PREFIX) { return q.attr(name[ATTR_PREFIX.len()..].clone()) }
+    if builtin_field(q.signal, name) is .Some(f) { return f }
     q.attr(name)
+}
+
+/// The built-in field that `name` stands for in queries of `signal`.
+priv fn builtin_field(signal: olly.core.Signal, name: str) -> Option<olly.core.Field> {
+    match name {
+        "ts" => .Some(olly.core.Field.Ts)
+        "duration" => .Some(olly.core.Field.Dur)
+        "num1" => .Some(olly.core.Field.Num1)
+        "num2" => .Some(olly.core.Field.Num2)
+        "trace_id" => .Some(olly.core.Field.TraceId)
+        "span_id" => .Some(olly.core.Field.SpanId)
+        "parent_span_id" => .Some(olly.core.Field.ParentId)
+        "service" | "resource.service.name" => .Some(olly.core.Field.Service)
+        "name" => .Some(olly.core.Field.Name)
+        "body" => .Some(olly.core.Field.Body)
+        "severity_number" if signal is .Logs => .Some(olly.core.Field.Num1)
+        "severity_text" if signal is .Logs => .Some(olly.core.Field.Name)
+        "kind" if signal is .Traces => .Some(olly.core.Field.Num1)
+        "status_code" if signal is .Traces => .Some(olly.core.Field.Num2)
+        "span_name" if signal is .Traces => .Some(olly.core.Field.Name)
+        "status_message" if signal is .Traces => .Some(olly.core.Field.Body)
+        _ => .None
+    }
 }
 
 /// Byte length of an id field, or 0 for a field that is not an id.

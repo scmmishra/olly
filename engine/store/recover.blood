@@ -14,29 +14,31 @@ priv struct Boot {
     integrity_errors: u64 = 0
 }
 
-priv fn open_core(cfg: olly.engine.Config) -> Core needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn open_core(cfg: olly.engine.Config) -> Core needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let wal_dir = std.path.join(cfg.data_dir, "wal")
     let seg_dir = std.path.join(cfg.data_dir, "seg")
     make_dirs(cfg.data_dir, wal_dir, seg_dir)?
     let boot = Boot { frozen: Vec.new_linear(), segs: Vec.new_linear(), retired: [] }
-    let r = try recover(mut boot, wal_dir, seg_dir)
+    let files = Shared.new(open_files_new())
+    let r = provide { SegmentFs(files.share()) } { try recover(mut boot, wal_dir, seg_dir) }
     let Boot { frozen, segs, retired, max_gen, next_seq, integrity_errors } = move boot
     match move r {
         .Ok(wal) => {
-            let core = core_new(cfg, wal_dir, seg_dir, move wal, next_seq, move frozen, move segs, move retired, integrity_errors)
-            finish_recovery(core)
+            let core = core_new(cfg, wal_dir, seg_dir, move files, move wal, next_seq, move frozen, move segs, move retired, integrity_errors)
+            provide { SegmentFs(core.files.share()) } { finish_recovery(core) }
             core
         }
         .Err(e) => {
             frozen.drain_with { move g => memgen_release(move g) }
-            livesegs_release(move segs)
+            provide { SegmentFs(files.share()) } { livesegs_release(move segs) }
+            release_files(move files)
             fail e
         }
     }
 }
 
 priv fn core_new(
-    cfg: olly.engine.Config, wal_dir: str, seg_dir: str, move wal: olly.wal.Wal, next_seq: u64,
+    cfg: olly.engine.Config, wal_dir: str, seg_dir: str, move files: Shared<OpenFiles>, move wal: olly.wal.Wal, next_seq: u64,
     move frozen: Vec<MemGen>, move segs: Vec<LiveSeg>, move retired: Vec<Retired>, integrity_errors: u64,
 ) -> Core {
     let active = memgen_new(wal.gen)
@@ -47,16 +49,22 @@ priv fn core_new(
     for s in segs.view_linear() { seg_bytes += s.bytes }
     for f in retired { if f.is_wal { wal_bytes += f.bytes } else { seg_bytes += f.bytes } }
     Core {
-        cfg: cfg.clone(), wal_dir: wal_dir.clone(), seg_dir: seg_dir.clone()
-        writer: Mutex.new(Writer { wal: move wal, next_seq, must_rotate: false })
+        cfg: cfg.clone(), wal_dir: wal_dir.clone(), seg_dir: seg_dir.clone(), files: move files
+        writer: Mutex.new(Writer { wal: move wal, next_seq, spare: .None, preparing: false, must_rotate: false })
         pending: Mutex.new(Pending { next_ticket: 1, items: Vec.new_linear(), bytes: 0, led: false, outcomes: Map.new() })
         view: Mutex.new(View { active: move active, frozen: move frozen, segs: move segs, wal_bytes, seg_bytes })
+        lane_a: Mutex.new(())
+        lane_b: Mutex.new(())
         maint: Mutex.new(Maint { retired: move retired })
         tails: Mutex.new(Tails { next_id: 1, subs: [] })
         tail_count: Atomic.new(0u64)
+        fresh: Mutex.new(Vec.new_linear())
+        merging: Atomic.new(false)
         queries: Mutex.new(Queries { active: 0, by_id: Map.new() })
         counters: Mutex.new(olly.engine.Stats { integrity_errors })
         freeze_wanted: Atomic.new(false)
+        needs_room: Atomic.new(0u64)
+        failed_write: Atomic.new(0u64)
     }
 }
 
@@ -73,8 +81,17 @@ priv fn make_dirs(data_dir: str, wal_dir: str, seg_dir: str) needs { std.sys.Fs 
 priv fn recover(mut b: Boot, wal_dir: str, seg_dir: str) -> olly.wal.Wal needs { std.sys.Fs } fails { std.sys.IoError } {
     let gens = list_wals(mut b, wal_dir)?
     recover_segments(mut b, seg_dir, gens)?
-    for i in 0..gens.len() { recover_wal(mut b, wal_dir, gens[i], i + 1 == gens.len())? }
+    let last = last_used(wal_dir, gens)?
+    for i in 0..gens.len() { recover_wal(mut b, wal_dir, gens[i], i >= last)? }
     olly.wal.Wal.create(wal_dir, b.max_gen + 1, b.next_seq)?
+}
+
+/// Index of the last WAL file that is not an unused spare. Only this one can have a torn tail: every
+/// older file was synced before its successor came into use.
+priv fn last_used(wal_dir: str, gens: Vec<u64>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = gens.len()
+    while n > 1 && olly.wal.is_unused_spare(std.path.join(wal_dir, olly.wal.file_name(gens[n - 1])), gens[n - 1])? { n -= 1 }
+    n - std.num.min(n, 1)
 }
 
 /// Generations above this come from a name we did not write.
@@ -179,8 +196,15 @@ priv fn open_segment(path: str, signal: olly.core.Signal, gen: u64) -> LiveSeg n
 priv fn recover_wal(mut b: Boot, wal_dir: str, gen: u64, newest: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(wal_dir, olly.wal.file_name(gen))
     let r = olly.wal.replay(path, gen, newest)?
+    if r.ending == olly.wal.Ending.Torn && r.good_len < olly.wal.HEADER_LEN {
+        // The process died while it made this file, so it never held a row. It has to go before the next
+        // WAL file exists: a file without a header that is not the newest counts as damaged.
+        std.sys.Fs.remove(path)?
+        olly.wal.sync_dir(wal_dir)?
+        return
+    }
     let size = std.sys.Fs.stat(path)?.len
-    if r.ending == olly.wal.Ending.Torn && r.good_len >= olly.wal.HEADER_LEN {
+    if r.ending == olly.wal.Ending.Torn {
         // The next WAL file makes this one "not the newest", so its tail must be clean before that.
         olly.wal.truncate_file(path, r.good_len)?
         size = r.good_len
@@ -191,9 +215,7 @@ priv fn recover_wal(mut b: Boot, wal_dir: str, gen: u64, newest: bool) needs { s
     let g = memgen_new(gen)
     for e in move r.entries {
         let olly.wal.Entry { signal, rows } = move e
-        let min_ts = rows.min_ts
-        let max_ts = rows.max_ts
-        memgen_push(mut g, batch_new(signal, move rows), min_ts, max_ts)
+        memgen_push(mut g, batch_new(signal, move rows))
     }
     if g.rows == 0 {
         memgen_release(move g)
@@ -205,17 +227,16 @@ priv fn recover_wal(mut b: Boot, wal_dir: str, gen: u64, newest: bool) needs { s
     b.frozen.push_linear(move g)
 }
 
-/// Runs once the fresh WAL file is durable. Only now may older WAL files go away.
-priv fn finish_recovery(core: Core) needs { std.sys.Fs } {
-    core.maint.with { mut m =>
-        // The good rows of a damaged file move to segments at once, so that the file can be set aside.
-        // Failures are counted, and the next tick tries again.
-        let damaged = core.view.with { v =>
-            let n: u64 = 0
-            for g in v.frozen.view_linear() { if g.damaged { n += 1 } }
-            n
-        }
-        if damaged > 0 { let _ = try flush_frozen(core, mut m) }
-        remove_retired(core, mut m)
+/// Runs once the fresh WAL file is durable. Only now may older WAL files with a header go away: the
+/// fresh one repeats their next sequence number.
+priv fn finish_recovery(core: Core) needs { std.sys.Fs, std.tasks.Tasks } {
+    // The good rows of a damaged file move to segments at once, so that the file can be set aside.
+    // Failures are counted, and the next tick tries again.
+    let damaged = core.view.with { v =>
+        let n: u64 = 0
+        for g in v.frozen.view_linear() { if g.damaged { n += 1 } }
+        n
     }
+    if damaged > 0 { let _ = try flush_in_free_lane(core, std.u64.MAX) }
+    core.maint.with { mut m => remove_retired(core, mut m) }
 }

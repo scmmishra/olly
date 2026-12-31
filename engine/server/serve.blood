@@ -23,6 +23,8 @@ priv const MAX_REQUEST_HEADERS: u64 = 100
 priv const QUEUE_PER_WORKER: u64 = 4
 
 priv const TICK_MS: i64 = 200
+/// Pause after a tick that flushed. Under fast ingest the next generation is often frozen by then.
+priv const BUSY_TICK_MS: i64 = 1
 priv const PUMP_MS: i64 = 25
 /// Reading the process RSS once a second is enough.
 priv const RSS_EVERY: u64 = 40
@@ -59,7 +61,7 @@ pub layer Api: http.Exchange needs { olly.engine.Engine, State, std.sys.Clock } 
             R_HEALTH => .Reply(http.Response.text(200, "ok\n"))
             R_READY => .Reply(ready())
             R_METRICS => .Reply(metrics())
-            R_STATS => .Reply(json_response(200, stats_json(olly.engine.Engine.stats())))
+            R_STATS => .Reply(json_response(200, stats_json(olly.engine.Engine.stats(), State.counters().rss_bytes)))
             _ => .Reply(work(req))
         }
     }
@@ -71,6 +73,17 @@ pub layer Api: http.Exchange needs { olly.engine.Engine, State, std.sys.Clock } 
 
 pub layer Work: http.WorkerHandler needs { olly.engine.Engine, State, std.sys.Clock } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(work(req)) }
+}
+
+/// Counts the requests that the worker pool turns away. The HTTP layer answers those with 503 itself, so
+/// no handler sees them.
+priv layer CountedLane: http.WorkerLane needs { http.WorkerLane, State } {
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let r = http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+        if r.is_err() { State.count_queue_refusal() }
+        r
+    }
+    ..
 }
 
 priv fn ingest_route(id: u32) -> Option<IngestRoute> {
@@ -105,20 +118,20 @@ priv fn metrics() -> http.Response needs { olly.engine.Engine, State } {
 
 // ---- background loops ----
 
-/// Drives the engine's background work until the scope is cancelled.
-priv fn tick_loop() needs { olly.engine.Engine, State, std.tasks.Tasks, std.sys.Stdio } {
-    let failing = false
+/// Drives the engine's background work until the scope is cancelled. `failing` is shared by all loops.
+priv fn tick_loop(failing: Atomic<bool>) needs { olly.engine.Engine, State, std.tasks.Tasks, std.sys.Stdio } {
+    let pause = TICK_MS
     loop {
-        std.tasks.sleep(std.time.millis(TICK_MS)) catch { std.tasks.Cancelled { .. } => break }
+        std.tasks.sleep(std.time.millis(pause)) catch { std.tasks.Cancelled { .. } => break }
+        pause = TICK_MS
         try {
-            let _ = olly.engine.Engine.tick()?
-            failing = false
+            if olly.engine.Engine.tick()?.flushed_generations > 0 { pause = BUSY_TICK_MS }
+            failing.store(false, .SeqCst)
         } catch {
             std.sys.IoError { path, kind } => {
                 State.count_tick_failure()
                 // A full disk fails every tick. One line per outage is enough.
-                if !failing { std.sys.Stdio.eprintln("background work failed: $path: $kind") }
-                failing = true
+                if !failing.swap(true, .SeqCst) { std.sys.Stdio.eprintln("background work failed: $path: $kind") }
             }
         }
     }
@@ -171,7 +184,7 @@ pub fn serve(s: Settings) needs {
     provide {
         http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: TAIL_PENDING_FRAMES })
         State.Live(s.max_memory_bytes, s.lookback_ns, max_queries)
-        Api, Work, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None
+        Api, Work, http.WorkerLane.FromPool(pool), CountedLane, http.Ticker.None, http.PipeLane.None
     } {
         run(s, pool, signals)?
     }
@@ -190,10 +203,13 @@ priv fn run(s: Settings, pool: http.WorkerPool, signals: std.sys.SignalWatcher) 
     })?
     defer handle.release()
     std.sys.Stdio.eprintln("olly listening on ${address_text(s.addr)}:${handle.port()}")
+    let failing: Atomic<bool> = Atomic.new(false)
     let broke = scope {
         let stop = std.tasks.scope_token()
         let workers = fork { pool.run() }
-        let ticks = fork { tick_loop() }
+        // The store flushes two generations at once when two callers tick.
+        let ticks = fork { tick_loop(failing) }
+        let more_ticks = fork { tick_loop(failing) }
         let pump = fork { pump_loop(handle) }
         let broke: Option<str> = try {
             server.run_on_signals(signals)?
@@ -209,6 +225,7 @@ priv fn run(s: Settings, pool: http.WorkerPool, signals: std.sys.SignalWatcher) 
         stop.cancel()
         workers.join_ok()
         ticks.join_ok()
+        more_ticks.join_ok()
         pump.join_ok()
         broke
     }

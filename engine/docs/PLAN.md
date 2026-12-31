@@ -98,7 +98,7 @@ A query names a signal, a time range, a filter tree, and either a row request (o
 
 Sources: Neon's review, and the scout notes in `docs/notes/`.
 
-1. **WAL entry = an encoded `RowBuf`**, not the raw request. Entry: length, crc32c, signal, `base_seq`, key list, offsets, data. A zero-length entry is invalid (a zero-filled tail must not pass the checksum).
+1. **WAL entry = an encoded `RowBuf`**, not the raw request. Entry: length, crc32, signal, `base_seq`, key list, offsets, data. A zero-length entry is invalid (a zero-filled tail must not pass the checksum).
 2. **Durable before visible.** One writer task takes pending batches, writes them, syncs with `SyncMode.Stable`, then appends them to the memtable in WAL order, then acknowledges. `seq` is assigned by the writer and stored in the WAL.
 3. **Memtable = a list of immutable `RowBuf` batches** behind shared handles. Nothing a reader holds is ever reallocated. Small batches may be merged into one `RowBuf` before they are added.
 4. **Generations.** `wal/<G as 16 hex digits>.wal`. The next WAL file is created and the directory synced before the old one is deleted, so the highest `G` is always on disk. A flush writes every signal's segments for `G`, syncs, renames, syncs the directory, then deletes `wal/G.wal`. Only the highest `G` may have a torn tail. At startup each WAL file is replayed into a frozen memtable and flushed; ingest goes to a fresh `G`.

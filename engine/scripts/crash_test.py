@@ -1,6 +1,6 @@
 """Kills a real olly server again and again and checks that no acknowledged row is lost or damaged.
 
-  blood build -o /tmp/olly && python3 scripts/crash_test.py --server /tmp/olly --data-dir /tmp/crash --iterations 60 --seed 1
+  blood build -o build/olly && python3 scripts/crash_test.py --server build/olly --data-dir build/scratch/crash --iterations 60 --seed 1
 
 First it checks some documented answers once. Then three phases follow, each with its own directory below --data-dir that lives across all its iterations:
   main       SIGKILL or SIGTERM during ingest, flushes, disk-ceiling rejects and recovery itself.
@@ -514,7 +514,7 @@ def check_contract(args, totals, failures):
 
     s, c = start("--max-memory-bytes", 2 * MB)
     status, body = send(c, 3000, 1000)
-    expect("a batch above the memory ceiling gets 429", status == 429, (status, body))
+    expect("a batch that can never fit the memory ceiling gets 413", status == 413 and b'"too_large"' in body, (status, body))
     expect("nothing of it is stored", count(c) == 0, count(c))
     status, body = send(c, 10, 100)
     expect("a small batch is stored after it", status == 200, (status, body))
@@ -557,9 +557,11 @@ def main():
     p.add_argument("--retention-iterations", type=int, help="default: a quarter of --iterations")
     p.add_argument("--evict-iterations", type=int, help="default: an eighth of --iterations")
     p.add_argument("--seed", type=int, required=True)
-    p.add_argument("--evidence", default="/tmp/olly-crash-evidence")
+    p.add_argument("--evidence", help="default: <data-dir>-evidence")
     p.add_argument("--keep", action="store_true", help="keep the data directory")
     args = p.parse_args()
+    if args.evidence is None:
+        args.evidence = args.data_dir.rstrip("/") + "-evidence"
     if os.path.exists(args.data_dir):
         raise SystemExit(f"{args.data_dir} exists")
     plan = {"main": args.iterations,

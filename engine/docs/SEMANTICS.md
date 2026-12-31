@@ -44,6 +44,8 @@ All strings are valid UTF-8. Ingest replaces invalid sequences with U+FFFD.
 
 Any other name is an attribute key, used exactly as written.
 
+`attr:<key>` always means the attribute `<key>`, also when the key is a field name or an alias: `"attr:name"` is the attribute `name`. Only the first `attr:` is removed, so the attribute `attr:x` is written `"attr:attr:x"`.
+
 ## Field values and "missing"
 
 - `ts`, `dur`, `num1`, `num2` are always present, as `Int`.

@@ -8,9 +8,12 @@ priv enum StatValue {
     B(bool)
 }
 
-/// One field of `olly.engine.Stats`. Both `/stats` and `/metrics` are written from this list.
+/// One field of `olly.engine.Stats`, or the memory of the process. Both `/stats` and `/metrics` are
+/// written from this list.
 priv struct StatField {
     name: str
+    /// Name in `/metrics` when it does not follow from `name`.
+    metric: str = ""
     /// True for totals since start, false for current values.
     counter: bool
     value: StatValue
@@ -19,7 +22,7 @@ priv struct StatField {
 priv fn total(name: str, v: u64) -> StatField { StatField { name: name.clone(), counter: true, value: StatValue.U(v) } }
 priv fn gauge(name: str, v: u64) -> StatField { StatField { name: name.clone(), counter: false, value: StatValue.U(v) } }
 
-priv fn stat_fields(s: olly.engine.Stats) -> Vec<StatField> {
+priv fn stat_fields(s: olly.engine.Stats, rss_bytes: u64) -> Vec<StatField> {
     [
         total("ingest_batches", s.ingest_batches),
         total("ingest_rows_logs", s.ingest_rows_logs),
@@ -45,15 +48,16 @@ priv fn stat_fields(s: olly.engine.Stats) -> Vec<StatField> {
         gauge("segment_bytes", s.segment_bytes),
         gauge("active_queries", s.active_queries),
         gauge("tail_subscribers", s.tail_subscribers),
+        StatField { name: "rss_bytes", metric: "process_resident_memory_bytes", counter: false, value: StatValue.U(rss_bytes) },
         StatField { name: "min_ts", counter: false, value: StatValue.I(s.min_ts) },
         StatField { name: "max_ts", counter: false, value: StatValue.I(s.max_ts) },
         StatField { name: "read_only", counter: false, value: StatValue.B(s.read_only) },
     ]
 }
 
-priv fn stats_json(s: olly.engine.Stats) -> std.bytes.Bytes {
+priv fn stats_json(s: olly.engine.Stats, rss_bytes: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    for f in stat_fields(s) {
+    for f in stat_fields(s, rss_bytes) {
         out.push_str(if out.len() == 0 { "{\"" } else { ",\"" })
         out.push_str(f.name)
         out.push_str("\":")
@@ -71,23 +75,23 @@ priv fn stats_json(s: olly.engine.Stats) -> std.bytes.Bytes {
 /// Series of the HTTP server start with `olly_http_`.
 priv fn metrics_text(s: olly.engine.Stats, c: Counters) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    for f in stat_fields(s) {
+    for f in stat_fields(s, c.rss_bytes) {
         let v = match f.value {
             .U(v) => "$v"
             .I(v) => "$v"
             .B(v) => if v { "1" } else { "0" }
         }
-        let name = if f.counter { "olly_${f.name}_total" } else { "olly_${f.name}" }
+        let name = if f.metric.len() > 0 { f.metric.clone() } else if f.counter { "olly_${f.name}_total" } else { "olly_${f.name}" }
         type_line(name, if f.counter { "counter" } else { "gauge" }, mut out)
         sample(name, "", v, mut out)
     }
     put_ingest(c, mut out)
     put_queries(c, mut out)
+    one("olly_http_queue_refused_total", "counter", c.queue_refused, mut out)
     one("olly_http_tail_streams", "gauge", c.tail_streams, mut out)
     one("olly_http_tail_events_total", "counter", c.tail_events, mut out)
     one("olly_http_tail_dropped_rows_total", "counter", c.tail_dropped, mut out)
     one("olly_http_tick_failures_total", "counter", c.tick_failures, mut out)
-    one("process_resident_memory_bytes", "gauge", c.rss_bytes, mut out)
     out
 }
 

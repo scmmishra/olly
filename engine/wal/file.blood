@@ -5,6 +5,8 @@ namespace olly.wal
 pub struct Wal {
     pub gen: u64
     pub path: str
+    /// What the file header says: rows of older generations have smaller sequence numbers.
+    pub first_seq: u64
     fd: std.os.Fd
     /// File length covered by the last good sync. Everything after it may still be lost.
     pub synced: u64
@@ -51,22 +53,41 @@ pub fn parse_hex(name: [u8], from: u64, to: u64) -> Option<u64> {
 }
 
 /// Creates (or empties) the WAL file of `gen` in `dir`. The file and its name are durable on return.
+/// The file before it must not have a torn tail.
 pub fn Wal.create(dir: str, gen: u64, first_seq: u64) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+    create(dir, gen, first_seq, false)?
+}
+
+/// Like `create`, for a file made ahead of time: the file before it may still take entries.
+/// `first_seq` must be at least the next unused sequence number at the time this file gets its first entry.
+pub fn Wal.create_spare(dir: str, gen: u64, first_seq: u64) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+    create(dir, gen, first_seq, true)?
+}
+
+priv fn create(dir: str, gen: u64, first_seq: u64, spare: bool) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, file_name(gen))
     let fd = std.sys.Fs.open(path, .Append)?
-    let r = try write_header(dir, fd, gen, first_seq)
+    let r = try write_header(dir, fd, encode_header(gen, first_seq, spare))
     if r is .Err(e) {
         std.sys.Fs.close_quiet(move fd)
         fail e.with_path(path)
     }
-    Wal { gen, path, fd, synced: HEADER_LEN, len: HEADER_LEN, broken: false, scratch: std.bytes.Bytes.new() }
+    Wal { gen, path, first_seq, fd, synced: HEADER_LEN, len: HEADER_LEN, broken: false, scratch: std.bytes.Bytes.new() }
 }
 
-priv fn write_header(dir: str, fd: std.os.Fd, gen: u64, first_seq: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_header(dir: str, fd: std.os.Fd, header: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.truncate(fd, 0)?
-    std.sys.Fs.write_all(fd, encode_header(gen, first_seq))?
+    std.sys.Fs.write_all(fd, header)?
     std.sys.Fs.sync(fd, .Stable)?
     sync_dir(dir)?
+}
+
+/// True when the file may have been made while the file before it still took entries, and holds no good
+/// entry: an unused spare, or a file whose header is incomplete because the process died.
+pub fn is_unused_spare(path: str, gen: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = std.sys.Fs.read(path)?
+    if decode_header(d, gen).is_some() && !d[0..8].eq(SPARE_MAGIC) { return false }
+    !has_entry(d, gen)
 }
 
 /// Makes created, renamed and removed names in `dir` durable.

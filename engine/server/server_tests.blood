@@ -141,6 +141,36 @@ test "engine refusals map to status codes and error bodies" {
     }
 }
 
+test "a batch that can never fit is 413" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
+        Probe.fail_ingest(.TooLarge("send smaller batches"))
+        let p = call(upload(.Logs, .Proto, encoded(.Logs, .Proto, records())))
+        assert p.status == 413 && p.body[1] == 3 && !p.has_header("Retry-After")
+        let n = call(upload(.Ndjson, .Ndjson, encoded(.Ndjson, .Ndjson, records())))
+        assert n.status == 413 && text(n) == "{\"error\":{\"code\":\"too_large\",\"message\":\"send smaller batches\"}}"
+    }
+}
+
+priv fn wire_request(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0
+    if http.next_request(rx, mut scan, rx.len()) is .Whole { req } { return .Some(http.Request.from_wire(req, move rx)) }
+    .None
+}
+
+test "a 503 from a full worker queue is counted" {
+    // `WorkerLane.None` turns every job away, like a pool with a full queue.
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api, http.WorkerLane.None, CountedLane } {
+        for _ in 0..2 {
+            let .Some(req) = wire_request("GET /trace/1 HTTP/1.1\r\nHost: x\r\n\r\n") else { break }
+            assert http.WorkerLane.try_submit(1, http.ConnId { slot: 1, gen: 1 }, http.RequestMeta {}, move req, http.CompletedBody.Empty) is .Err(_)
+        }
+        assert State.counters().queue_refused == 2
+        assert text(get("/metrics")).contains("\nolly_http_queue_refused_total 2\n")
+    }
+}
+
 test "malformed ingest bodies are client errors" {
     provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 2), std.sys.Clock.Fixed, Api } {
         assert call(upload(.Logs, .Proto, b"\xff\xff\xff\xff")).status == 400
@@ -279,6 +309,23 @@ test "trace returns spans and logs of one trace, oldest first" {
     }
 }
 
+test "trace says when a list was cut" {
+    provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, Api } {
+        let add = [TRACE_LIMIT - 1, 1]
+        for n in add {
+            assert !text(get("/trace/$TRACE_HEX")).contains("truncated")
+            let rb = olly.core.RowBuilder.new()
+            for _ in 0..n { rb.push_record(records()[0]) }
+            let _ = Probe.ingest(.Logs, rb.finish())?
+        }
+        let logs = text(get("/trace/$TRACE_HEX"))
+        assert logs.starts_with("{\"spans\":[],\"logs\":[{") && logs.ends_with("}],\"logs_truncated\":true}")
+        let _ = Probe.ingest(.Traces, Probe.get().batches[0].1.clone())?
+        let _ = Probe.ingest(.Traces, Probe.get().batches[1].1.clone())?
+        assert text(get("/trace/$TRACE_HEX")).ends_with("}],\"spans_truncated\":true,\"logs_truncated\":true}")
+    }
+}
+
 test "tail streams matching rows and reports drops" {
     let key = std.crypto.SipKey.from_bytes([7; 16])
     provide { Probe.Memory, Fake, State.Live(1_000_000, HOUR_NS, 1), std.sys.Clock.Fixed, http.SseHub.MemoryWithKey(key, http.SseHubConfig { max_pending_per_conn: 3 }), Api } {
@@ -356,6 +403,7 @@ test "metrics and stats list every series" {
             std.test.assert_eq(want, lines.contains(want), true)
         }
         let stats = text(get("/stats"))
+        assert stats.contains(",\"rss_bytes\":4096,")
         assert stats.starts_with("{\"ingest_batches\":0,\"ingest_rows_logs\":12,") && stats.ends_with(",\"min_ts\":-5,\"max_ts\":0,\"read_only\":true}")
     }
 }

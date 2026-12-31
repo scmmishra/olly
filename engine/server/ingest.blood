@@ -120,6 +120,7 @@ priv fn engine_refusal(e: olly.engine.IngestError, rejected: u64) -> Refusal {
         .DiskFull(msg) => refuse(507, "disk_full", GRPC_EXHAUSTED, msg)
         .Io(msg) => refuse(503, "io", GRPC_UNAVAILABLE, msg)
         .Closed => closing()
+        .TooLarge(msg) => refuse(413, "too_large", GRPC_INVALID, msg)
     }
     Refusal { rejected, ..r }
 }

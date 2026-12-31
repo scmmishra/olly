@@ -19,6 +19,9 @@ pub shareable service Store {
     /// Asks the running query with this id to stop. Does nothing when no such query runs.
     fn cancel(query_id: u64)
 
+    /// Counts damage that a query found in a segment.
+    fn count_integrity_error()
+
     /// Subscribes to new rows of `q.signal` that pass `q.filter`. Every other part of `q` is ignored.
     fn tail_open(move q: olly.core.Query) -> u64 fails { olly.core.QueryError }
 
@@ -26,7 +29,7 @@ pub shareable service Store {
     fn tail_take(id: u64, max: u64) -> olly.engine.TailBatch
     fn tail_close(id: u64)
 
-    /// One round of background work: flush frozen generations, then apply the TTL and the disk ceiling.
+    /// One round of background work: flush the oldest frozen generation, then apply the TTL and the disk ceiling.
     fn tick() -> olly.engine.TickReport fails { std.sys.IoError }
 
     /// Freezes the active generation and flushes every frozen one.
@@ -36,7 +39,7 @@ pub shareable service Store {
 }
 
 /// Opens (or creates) `cfg.data_dir`, recovers what it holds, and serves it until the provide ends.
-pub layer Store.Live(move cfg: olly.engine.Config): Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+pub layer Store.Live(move cfg: olly.engine.Config): Store needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let core: Core = open_core(cfg)?
     defer close_core(move core)
 
@@ -49,10 +52,11 @@ pub layer Store.Live(move cfg: olly.engine.Config): Store needs { std.sys.Fs, st
     fn query_end(query_id: u64, ok: bool) { end_query(core, query_id, ok) }
     fn is_cancelled(query_id: u64) -> bool { query_cancelled(core, query_id) }
     fn cancel(query_id: u64) { cancel_query(core, query_id) }
+    fn count_integrity_error() { core.counters.with { mut c => c.integrity_errors += 1 } }
     fn tail_open(move q: olly.core.Query) -> u64 fails { olly.core.QueryError } { open_tail(core, move q)? }
     fn tail_take(id: u64, max: u64) -> olly.engine.TailBatch { take_tail(core, id, max) }
     fn tail_close(id: u64) { close_tail(core, id) }
-    fn tick() -> olly.engine.TickReport fails { std.sys.IoError } { run_tick(core)? }
-    fn flush() fails { std.sys.IoError } { flush_all(core)? }
+    fn tick() -> olly.engine.TickReport fails { std.sys.IoError } { provide { SegmentFs(core.files.share()) } { run_tick(core)? } }
+    fn flush() fails { std.sys.IoError } { provide { SegmentFs(core.files.share()) } { flush_all(core)? } }
     fn stats() -> olly.engine.Stats { read_stats(core) }
 }

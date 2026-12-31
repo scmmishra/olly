@@ -1,45 +1,70 @@
 namespace olly.store
 
-// Locks, in the order they may be nested: `maint`, `writer`, then one of the others.
-// No file I/O happens under `view`, `pending`, `tails`, `queries` or `counters`.
+// Locks, in the order they may be nested: `lane_a`, `lane_b`, `maint`, `writer`, then one of the others.
+// Two of those may hold one more: `pending` takes `view`, and `tails` takes `fresh`.
+// No file I/O happens under any lock but the first four.
 // None of these structs is a `linear struct`: that would make the shared state not shareable.
 
 priv struct Core {
     cfg: olly.engine.Config
     wal_dir: str
     seg_dir: str
-    /// The generation that takes new rows. Held for a whole group commit, sync included.
+    /// The descriptors of the live segments and of those that a snapshot still reads.
+    files: Shared<OpenFiles>
+    /// The generation that takes new rows. Held while a group is written, synced and made visible, and
+    /// for nothing else that takes time: every other ingest waits for it.
     writer: Mutex<Writer>
-    /// Batches waiting for a commit, and results waiting for their callers.
+    /// Batches waiting for a commit, and results waiting for their callers. A batch moves from here to
+    /// `view` in one step, so whoever holds this lock counts every batch once.
     pending: Mutex<Pending>
     /// What readers can see.
     view: Mutex<View>
-    /// Held by the one task that flushes or deletes files.
+    /// Whoever writes a frozen generation to segments holds one of these for as long as that takes. So at
+    /// most two generations are written at once, which bounds the copies of rows that a flush makes.
+    lane_a: Mutex<()>
+    lane_b: Mutex<()>
+    /// Held for short rounds of work: freezing, deleting files, making the spare WAL file.
     maint: Mutex<Maint>
     tails: Mutex<Tails>
+    /// Committed batches that the live tails have not seen yet, in WAL order.
+    fresh: Mutex<Vec<Batch>>
+    /// Some caller is merging small batches.
+    merging: Atomic<bool>
     /// Number of open subscriptions, readable without a lock.
     tail_count: Atomic<u64>
     queries: Mutex<Queries>
     counters: Mutex<olly.engine.Stats>
     /// Ingest was refused for lack of space: the next tick freezes the active generation to make room.
     freeze_wanted: Atomic<bool>
+    /// Bytes that have to be free below the disk ceiling before the store calls itself writable again.
+    /// 0 when no batch was refused there.
+    needs_room: Atomic<u64>
+    /// Size of the last group that could not be written, 0 when writes work.
+    failed_write: Atomic<u64>
 }
 
 priv struct Writer {
     wal: olly.wal.Wal
     next_seq: u64
-    /// A newer WAL file may be on disk although `wal` is still in use. Recovery accepts a torn tail
-    /// only in the newest file, so nothing may be written before the rotation is complete.
+    /// The WAL file of the next generation, made ahead of time so that a rotation does no file I/O.
+    /// It holds only a header. Recovery accepts a torn tail in the file before it for that reason.
+    spare: Option<olly.wal.Wal>
+    /// A tick is making the spare right now. Nothing else may touch the next WAL file.
+    preparing: bool
+    /// Making the next WAL file failed and what is left of it is unknown, so nothing may be written
+    /// before a rotation has made that file properly.
     must_rotate: bool
 }
 
-/// An immutable batch of rows in memory. `len`, `bytes` and `base_seq` repeat what `rows` says.
+/// An immutable batch of rows in memory. The other fields repeat what `rows` says.
 priv struct Batch {
     signal: olly.core.Signal
     rows: Shared<olly.core.RowBuf>
     base_seq: u64
     len: u64
     bytes: u64
+    min_ts: i64
+    max_ts: i64
 }
 
 /// The rows of one generation, in WAL order.
@@ -52,8 +77,12 @@ priv struct MemGen {
     min_ts: i64 = std.i64.MAX
     max_ts: i64 = std.i64.MIN
     wal_bytes: u64 = 0
+    /// `Clock.now` of the first append. Meaningless when `rows` is 0 or the generation is recovered.
+    first_at: u64 = 0
     /// Recovery found damage in the WAL file, so it is renamed instead of deleted.
     damaged: bool = false
+    /// Some caller is writing its segments.
+    flushing: bool = false
 }
 
 priv struct LiveSeg {
@@ -100,11 +129,13 @@ priv fn batch_new(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> Batc
     let base_seq = rows.base_seq
     let len = rows.len()
     let bytes = rows.byte_len()
-    Batch { signal, rows: Shared.new(move rows), base_seq, len, bytes }
+    let min_ts = rows.min_ts
+    let max_ts = rows.max_ts
+    Batch { signal, rows: Shared.new(move rows), base_seq, len, bytes, min_ts, max_ts }
 }
 
 priv fn batch_share(b: Batch) -> Batch {
-    Batch { signal: b.signal, rows: b.rows.share(), base_seq: b.base_seq, len: b.len, bytes: b.bytes }
+    Batch { signal: b.signal, rows: b.rows.share(), base_seq: b.base_seq, len: b.len, bytes: b.bytes, min_ts: b.min_ts, max_ts: b.max_ts }
 }
 
 priv fn batch_release(move b: Batch) {
@@ -114,11 +145,11 @@ priv fn batch_release(move b: Batch) {
 
 priv fn batches_release(move v: Vec<Batch>) { v.drain_with { move b => batch_release(move b) } }
 
-priv fn memgen_push(mut g: MemGen, move b: Batch, min_ts: i64, max_ts: i64) {
+priv fn memgen_push(mut g: MemGen, move b: Batch) {
     g.rows += b.len
     g.bytes += b.bytes
-    g.min_ts = std.num.min(g.min_ts, min_ts)
-    g.max_ts = std.num.max(g.max_ts, max_ts)
+    g.min_ts = std.num.min(g.min_ts, b.min_ts)
+    g.max_ts = std.num.max(g.max_ts, b.max_ts)
     g.batches.push_linear(move b)
 }
 
@@ -147,25 +178,35 @@ priv fn view_release(move v: View) needs { std.sys.Fs } {
     livesegs_release(move segs)
 }
 
-/// Row bytes in memory, frozen generations included.
+/// Row bytes in memory: the active and the frozen generations, and the copies that a flush makes.
 priv fn view_mem_bytes(v: View) -> u64 {
     let n = v.active.bytes
-    for g in v.frozen.view_linear() { n += g.bytes }
+    for g in v.frozen.view_linear() { n += if g.flushing { 2 * g.bytes } else { g.bytes } }
     n
 }
 
 priv fn close_core(move core: Core) needs { std.sys.Fs } {
-    let Core { writer, pending, view, maint, tails, queries, counters, .. } = move core
-    let Writer { wal, .. } = writer.into_inner()
+    let Core { files, writer, pending, view, lane_a, lane_b, maint, tails, fresh, queries, counters, .. } = move core
+    let Writer { wal, spare, .. } = writer.into_inner()
+    if move spare is .Some(s) {
+        // Without the spare, the next start continues the sequence numbers without a gap.
+        let path = s.path.clone()
+        s.close()
+        std.sys.Fs.remove(path) ?? ()
+    }
     // Acknowledged rows are already synced. This makes them stable when `stable_sync` is off.
     if !wal.is_broken() { wal.sync(.Stable) ?? () }
     wal.close()
-    view_release(view.into_inner())
+    provide { SegmentFs(files.share()) } { view_release(view.into_inner()) }
+    release_files(move files)
     let Pending { items, .. } = pending.into_inner()
     items.drain_with { move w =>
         let Waiting { turn, .. } = move w
         turn.release()
     }
+    batches_release(fresh.into_inner())
+    lane_a.into_inner()
+    lane_b.into_inner()
     let _ = maint.into_inner()
     let _ = tails.into_inner()
     let _ = queries.into_inner()
@@ -174,7 +215,9 @@ priv fn close_core(move core: Core) needs { std.sys.Fs } {
 
 /// Handles to all rows of one signal at one point in time. Nothing they point to changes or goes
 /// away while the snapshot is held: deleted segments stay readable through their open file.
+/// Read `segs` inside `provide { SegmentFs(s.files.share()) }`.
 pub struct Snapshot {
+    pub files: Shared<OpenFiles>
     /// Memtable batches, ascending by `base_seq`.
     pub bufs: Vec<Shared<olly.core.RowBuf>>
     /// Live segments, in no particular order.
@@ -183,9 +226,10 @@ pub struct Snapshot {
 
 /// Gives the handles back. The last holder of a deleted segment closes its file.
 pub fn Snapshot.release(move s: Snapshot) needs { std.sys.Fs } {
-    let Snapshot { bufs, segs } = move s
+    let Snapshot { files, bufs, segs } = move s
     bufs.drain_with { move b => b.release() }
-    segs.drain_with { move x => seg_release(move x) }
+    provide { SegmentFs(files.share()) } { segs.drain_with { move x => seg_release(move x) } }
+    release_files(move files)
 }
 
 priv fn take_snapshot(core: Core, signal: olly.core.Signal) -> Snapshot {
@@ -197,7 +241,7 @@ priv fn take_snapshot(core: Core, signal: olly.core.Signal) -> Snapshot {
         for s in v.segs.view_linear() {
             if s.signal == signal { segs.push_linear(s.seg.share()) }
         }
-        Snapshot { bufs, segs }
+        Snapshot { files: core.files.share(), bufs, segs }
     }
 }
 
@@ -290,6 +334,7 @@ priv fn read_stats(core: Core) -> olly.engine.Stats {
     }
     s.active_queries = core.queries.with { q => q.active }
     s.tail_subscribers = core.tail_count.load(.Relaxed)
+    s.read_only = core.needs_room.load(.SeqCst) > 0 || core.failed_write.load(.SeqCst) > 0
     s
 }
 

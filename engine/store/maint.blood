@@ -10,32 +10,98 @@ priv struct Flushed {
     segments: u64
 }
 
-priv fn run_tick(core: Core) -> olly.engine.TickReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// Several callers may tick at once. While some of them flush, the others keep retention going.
+priv fn run_tick(core: Core) -> olly.engine.TickReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let limit = cutoff(core)
-    core.maint.with { mut m =>
-        let before = core.counters.with { c => c.deleted_segments }
+    let frozen: Result<(), std.sys.IoError> = .Ok(())
+    let prepared: Result<(), std.sys.IoError> = .Ok(())
+    core.maint.with { mut _ =>
+        check_ceiling(core)
         let expired = core.view.with { v => v.active.rows > 0 && v.active.max_ts < limit }
-        let frozen: Result<(), std.sys.IoError> = .Ok(())
-        if core.freeze_wanted.swap(false, .SeqCst) || expired { frozen = try freeze(core) }
-        let flushed = try flush_frozen(core, mut m)
+        if core.freeze_wanted.swap(false, .SeqCst) || expired || is_old(core) { frozen = try freeze(core) }
+        prepared = try prepare_spare(core)
+    }
+    // One generation, so that a tick ends soon: the other work gets its turn, and a stop does not wait long.
+    let flushed = try flush_in_free_lane(core, 1)
+    let deleted: u64 = 0
+    core.maint.with { mut m =>
         // Space is freed even when the flush failed, because a full disk may be the reason.
-        delete_expired(core, mut m, limit)
-        if core.cfg.evict_oldest { delete_oldest(core, mut m) }
+        deleted = delete_expired(core, mut m, limit)
+        if core.cfg.evict_oldest { deleted += delete_oldest(core, mut m) }
         remove_retired(core, mut m)
-        frozen?
-        let f = flushed?
-        let deleted = core.counters.with { c => c.deleted_segments } - before
-        olly.engine.TickReport { flushed_generations: f.generations, written_segments: f.segments, deleted_segments: deleted }
+        check_failed_write(core)
+    }
+    frozen?
+    prepared?
+    let f = flushed?
+    olly.engine.TickReport { flushed_generations: f.generations, written_segments: f.segments, deleted_segments: deleted }
+}
+
+/// Longest time rows stay in the active generation when a TTL is set.
+priv const MAX_AGE_NS: i64 = 900_000_000_000
+
+/// True when the active generation has held rows for so long that it would keep expired rows on disk.
+/// Retention deletes whole files, so rows must reach a segment well within the TTL.
+priv fn is_old(core: Core) -> bool needs { std.sys.Clock } {
+    if core.cfg.ttl_ns <= 0 { return false }
+    let max = std.num.min(core.cfg.ttl_ns / 4, MAX_AGE_NS).to_u64()
+    let now = std.sys.Clock.now()
+    core.view.with { v => v.active.rows > 0 && now >= v.active.first_at && now - v.active.first_at >= max }
+}
+
+// ---- readiness ----
+
+// These clear the reasons for `Stats.read_only` that are gone, so a client that stopped writing learns
+// that it can start again.
+
+/// Clears the disk ceiling. A tick calls it before it frees anything, so room counts only when it has
+/// lasted since the last round.
+priv fn check_ceiling(core: Core) {
+    let need = core.needs_room.load(.SeqCst)
+    if need == 0 { return }
+    let used = core.view.with { v => v.wal_bytes + v.seg_bytes }
+    if used + need <= core.cfg.max_disk_bytes { core.needs_room.store(0, .SeqCst) }
+}
+
+/// Clears a failed write when a test write works.
+priv fn check_failed_write(core: Core) needs { std.sys.Fs } {
+    let bytes = core.failed_write.load(.SeqCst)
+    if bytes > 0 && (try probe_disk(core, bytes)).is_ok() {
+        // The WAL has to be usable as well.
+        core.writer.with { mut w =>
+            if (try repair_wal(core, mut w)).is_ok() { core.failed_write.store(0, .SeqCst) }
+        }
     }
 }
 
-priv fn flush_all(core: Core) needs { std.sys.Fs } fails { std.sys.IoError } {
-    core.maint.with { mut m =>
-        freeze(core)?
-        let r = try flush_frozen(core, mut m)
-        remove_retired(core, mut m)
-        let _ = r?
-    }
+priv const PROBE_MIN: u64 = 4096
+priv const PROBE_MAX: u64 = 1_048_576
+
+/// Writes, syncs and removes a file about as large as the write that failed. Recovery removes the file
+/// if a crash leaves it behind.
+priv fn probe_disk(core: Core, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(core.seg_dir, "probe$TMP_SUFFIX")
+    let size = std.num.clamp(bytes, PROBE_MIN, PROBE_MAX)
+    let r = try write_probe(path, size)
+    let gone = try std.sys.Fs.remove(path)
+    r?
+    gone?
+}
+
+priv fn write_probe(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, Vec.filled(size, 0u8))?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn flush_all(core: Core) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    core.maint.with { mut _ => freeze(core)? }
+    // With every lane held, no other caller has a generation in work.
+    let r = core.lane_a.with { mut _ => core.lane_b.with { mut _ => try flush_frozen(core, std.u64.MAX) } }
+    // An earlier round may have left a file.
+    core.maint.with { mut m => remove_retired(core, mut m) }
+    let _ = r?
 }
 
 priv fn freeze(core: Core) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -44,11 +110,21 @@ priv fn freeze(core: Core) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 // ---- flush ----
 
-/// Writes every frozen generation to segments, oldest first. Stops at the first failure.
-priv fn flush_frozen(core: Core, mut m: Maint) -> Flushed needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Flushes in a lane that no other caller uses. Does nothing when all lanes are busy.
+priv fn flush_in_free_lane(core: Core, max: u64) -> Flushed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if core.lane_a.try_with({ mut _ => try flush_frozen(core, max) }) is .Some(r) { return r? }
+    if core.lane_b.try_with({ mut _ => try flush_frozen(core, max) }) is .Some(r) { return r? }
+    Flushed { generations: 0, segments: 0 }
+}
+
+/// Writes up to `max` frozen generations to segments, oldest first. The caller holds a lane. The WAL
+/// file of each generation goes away before the next one starts, so the files on disk stay in step with
+/// the rows in memory. Stops at the first failure.
+priv fn flush_frozen(core: Core, max: u64) -> Flushed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let done = Flushed { generations: 0, segments: 0 }
-    while oldest_frozen(core) is .Some(g) {
-        let r = try flush_generation(core, mut m, g)
+    while done.generations < max {
+        let .Some(g) = claim_frozen(core) else { break }
+        let r = try flush_generation(core, g)
         memgen_release(move g)
         match r {
             .Ok(segments) => {
@@ -65,28 +141,42 @@ priv fn flush_frozen(core: Core, mut m: Maint) -> Flushed needs { std.sys.Fs } f
     done
 }
 
-/// A copy of the oldest frozen generation that shares its rows.
-priv fn oldest_frozen(core: Core) -> Option<MemGen> {
-    core.view.with { v =>
-        let all = v.frozen.view_linear()
-        if all.len() == 0 { return Option<MemGen>.None }
-        let g = all[0]
-        let batches: Vec<Batch> = Vec.new_linear()
-        for b in g.batches.view_linear() { batches.push_linear(batch_share(b)) }
-        .Some(MemGen {
-            gen: g.gen, batches: move batches, rows: g.rows, bytes: g.bytes, min_ts: g.min_ts, max_ts: g.max_ts
-            wal_bytes: g.wal_bytes, damaged: g.damaged
-        })
+/// A copy of the oldest frozen generation that nobody flushes yet. It shares the rows.
+priv fn claim_frozen(core: Core) -> Option<MemGen> {
+    core.view.with { mut v =>
+        for i in 0..v.frozen.len_linear() {
+            if v.frozen[i].flushing { continue }
+            v.frozen[i].flushing = true
+            return .Some(memgen_share(v.frozen[i]))
+        }
+        Option<MemGen>.None
     }
 }
 
-/// Writes the segments of `g`, makes them visible in place of its rows, and retires its WAL file.
-priv fn flush_generation(core: Core, mut m: Maint, g: MemGen) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn memgen_share(g: MemGen) -> MemGen {
+    let batches: Vec<Batch> = Vec.new_linear()
+    for b in g.batches.view_linear() { batches.push_linear(batch_share(b)) }
+    MemGen {
+        gen: g.gen, batches: move batches, rows: g.rows, bytes: g.bytes, min_ts: g.min_ts, max_ts: g.max_ts
+        wal_bytes: g.wal_bytes, first_at: g.first_at, damaged: g.damaged, flushing: g.flushing
+    }
+}
+
+/// Index of generation `gen`, which is frozen.
+priv fn frozen_at(v: View, gen: u64) -> u64 {
+    let i: u64 = 0
+    while v.frozen[i].gen != gen { i += 1 }
+    i
+}
+
+/// Writes the segments of `g`, makes them visible in place of its rows, and removes its WAL file.
+priv fn flush_generation(core: Core, g: MemGen) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let segs: Vec<LiveSeg> = Vec.new_linear()
     let r = try write_generation(core, g, mut segs)
     if r is .Err(e) {
         livesegs_release(move segs)
         remove_segments_of(core, g.gen)
+        core.view.with { mut v => v.frozen[frozen_at(v, g.gen)].flushing = false }
         fail e
     }
     let n = segs.len_linear()
@@ -95,44 +185,56 @@ priv fn flush_generation(core: Core, mut m: Maint, g: MemGen) -> u64 needs { std
             v.seg_bytes += s.bytes
             v.segs.push_linear(move s)
         }
-        (try v.frozen.remove(0)).ok()
+        (try v.frozen.remove(frozen_at(v, g.gen))).ok()
     }
     if move old is .Some(x) { memgen_release(move x) }
     // The commit point is the removal of this file. The segments and their names are durable by now.
     let path = std.path.join(core.wal_dir, olly.wal.file_name(g.gen))
-    m.retired.push(Retired { dir: core.wal_dir.clone(), path, bytes: g.wal_bytes, is_wal: true, keep: g.damaged })
+    core.maint.with { mut m =>
+        m.retired.push(Retired { dir: core.wal_dir.clone(), path, bytes: g.wal_bytes, is_wal: true, keep: g.damaged })
+        remove_retired(core, mut m)
+    }
     n
 }
 
-/// Writes and opens all segments of `g`. Their files and names are durable on return.
-priv fn write_generation(core: Core, g: MemGen, mut out: Vec<LiveSeg>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let paths: Vec<(olly.core.Signal, str)> = []
+/// A segment to write: the rows of `bufs[signal]` with `lo <= ts < hi`.
+priv struct SegJob {
+    signal: olly.core.Signal
+    path: str
+    lo: i64
+    hi: i64
+}
+
+/// Writes and opens all segments of `g`, on all cores. Their files and names are durable on return.
+priv fn write_generation(core: Core, g: MemGen, mut out: Vec<LiveSeg>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let bufs: Vec<Vec<olly.core.RowBuf>> = []
+    let jobs: Vec<SegJob> = []
     for i in 0..olly.core.SIGNAL_COUNT {
         let signal = olly.core.Signal.from_index(i)
-        // `write_segment` needs the batches side by side, so this copies the rows of one signal.
-        let bufs: Vec<olly.core.RowBuf> = []
-        let rows: u64 = 0
-        for b in g.batches.view_linear() {
-            if b.signal == signal {
-                bufs.push(b.rows.with { x => x.clone() })
-                rows += b.len
+        // `write_segment` needs the batches side by side, so this copies the rows.
+        let mine: Vec<olly.core.RowBuf> = []
+        for b in g.batches.view_linear() { if b.signal == signal { mine.push(b.rows.with { x => x.clone() }) } }
+        if mine.len() > 0 {
+            for (lo, hi) in split_ranges(mine) {
+                jobs.push(SegJob { signal, path: std.path.join(core.seg_dir, seg_name(signal, g.gen, jobs.len())), lo, hi })
             }
         }
-        if rows == 0 { continue }
-        let written: u64 = 0
-        for (lo, hi) in split_ranges(bufs) {
-            let path = std.path.join(core.seg_dir, seg_name(signal, g.gen, paths.len()))
-            let st = olly.seg.write_segment(path, signal, g.gen, bufs, lo, hi)?
-            written += st.rows
-            if st.rows > 0 { paths.push((signal, path)) }
-        }
-        // The WAL file is deleted after this, so a short count must stop the flush.
-        if written != rows { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: core.seg_dir.clone() } }
+        bufs.push(move mine)
     }
+    let results = std.tasks.par_map_dynamic(jobs, 1) { j => try olly.seg.write_segment(j.path, j.signal, g.gen, bufs[j.signal.index()], j.lo, j.hi) }
+    let written: u64 = 0
+    for r in results {
+        match r {
+            .Ok(st) => written += st.rows
+            .Err(e) => fail e.clone()
+        }
+    }
+    // The WAL file is deleted after this, so a short count must stop the flush.
+    if written != g.rows { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: core.seg_dir.clone() } }
     olly.wal.sync_dir(core.seg_dir)?
-    for p in paths {
-        let s = open_segment(p.1, p.0, g.gen) catch {
-            olly.seg.SegError { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: p.1.clone() }
+    for j in jobs {
+        let s = open_segment(j.path, j.signal, g.gen) catch {
+            olly.seg.SegError { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: j.path.clone() }
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
         }
         out.push_linear(move s)
@@ -202,9 +304,9 @@ priv fn remove_segments_of(core: Core, gen: u64) needs { std.sys.Fs } {
 
 // ---- retention ----
 
-/// Takes segments whose newest row is older than `limit` out of the view.
-priv fn delete_expired(core: Core, mut m: Maint, limit: i64) needs { std.sys.Fs } {
-    if limit == std.i64.MIN { return }
+/// Takes segments whose newest row is older than `limit` out of the view. Returns how many.
+priv fn delete_expired(core: Core, mut m: Maint, limit: i64) -> u64 needs { std.sys.Fs } {
+    if limit == std.i64.MIN { return 0 }
     let gone: Vec<LiveSeg> = Vec.new_linear()
     core.view.with { mut v =>
         let i: u64 = 0
@@ -220,9 +322,10 @@ priv fn delete_expired(core: Core, mut m: Maint, limit: i64) needs { std.sys.Fs 
 }
 
 /// Takes the segments with the oldest newest row out of the view until the disk ceiling holds.
-priv fn delete_oldest(core: Core, mut m: Maint) needs { std.sys.Fs } {
+/// Returns how many.
+priv fn delete_oldest(core: Core, mut m: Maint) -> u64 needs { std.sys.Fs } {
     let max = core.cfg.max_disk_bytes
-    if max == 0 { return }
+    if max == 0 { return 0 }
     let freed: u64 = 0
     for f in m.retired { if !(f.is_wal && f.keep) { freed += f.bytes } }
     let gone: Vec<LiveSeg> = Vec.new_linear()
@@ -238,13 +341,15 @@ priv fn delete_oldest(core: Core, mut m: Maint) needs { std.sys.Fs } {
 }
 
 /// Queues the files of segments that left the view. Snapshots keep reading through their open file.
-priv fn retire_segments(core: Core, mut m: Maint, move gone: Vec<LiveSeg>) needs { std.sys.Fs } {
+/// Returns how many.
+priv fn retire_segments(core: Core, mut m: Maint, move gone: Vec<LiveSeg>) -> u64 needs { std.sys.Fs } {
     let n = gone.len_linear()
     if n > 0 { core.counters.with { mut c => c.deleted_segments += n } }
     gone.drain_with { move s =>
         m.retired.push(Retired { dir: core.seg_dir.clone(), path: s.path.clone(), bytes: s.bytes, is_wal: false, keep: false })
         liveseg_release(move s)
     }
+    n
 }
 
 /// Deletes retired files, or renames the ones to keep. A failure leaves the file for the next round:

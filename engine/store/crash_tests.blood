@@ -84,7 +84,7 @@ priv fn crash_config(stable: bool) -> olly.engine.Config {
 }
 
 /// Ingest, freeze, flush, hour split, retention and a restart, on both signals.
-priv fn workload(ledger: Mutex<Ledger>, cfg: olly.engine.Config) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn workload(ledger: Mutex<Ledger>, cfg: olly.engine.Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     provide { Store.Live(cfg.clone()) } {
         // Expired at once: the first flush after it writes the segment, and retention deletes it.
         send(ledger, LOGS, OLD_IDS, T0 - 3 * HOUR, 1) catch { _ => fail cut_error() }
@@ -104,7 +104,7 @@ priv fn workload(ledger: Mutex<Ledger>, cfg: olly.engine.Config) needs { std.sys
     }
 }
 
-priv layer std.sim.CutSweepTarget.StoreRun(subsector: bool): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sim.Disk } {
+priv layer std.sim.CutSweepTarget.StoreRun(subsector: bool): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sim.Disk, std.tasks.Tasks } {
     let ledger: Mutex<Ledger> = Mutex.new(Ledger { acked: [], sent: 0 })
     fn setup() fails { std.sys.IoError } {
         ledger.with { mut l =>
@@ -127,7 +127,7 @@ priv layer std.sim.CutSweepTarget.StoreRun(subsector: bool): std.sim.CutSweepTar
 }
 
 /// Recovers, checks, flushes, checks again, and proves that the store still takes writes.
-priv fn verify_store(ledger: Mutex<Ledger>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, olly.seg.SegError, olly.engine.IngestError } {
+priv fn verify_store(ledger: Mutex<Ledger>) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError, olly.engine.IngestError } {
     let want = Expect { cutoff: T0 - HOUR, ghosts: true }
     // Starts without a flush leave the recovered WAL files behind newer ones.
     for _ in 0..2 {
@@ -152,12 +152,55 @@ priv fn verify_store(ledger: Mutex<Ledger>) -> bool needs { std.sys.Fs, std.sys.
 
 test "power loss at every write loses no acknowledged row" {
     for subsector in [false, true] {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sim.CutSweepTarget.StoreRun(subsector) } {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sim.CutSweepTarget.StoreRun(subsector) } {
             advance(T0)
             let s = std.sim.sim_fs_cut_sweep()?
             assert s.baseline() && s.edges() > 60
             assert s.first_bad() == (0, false)
             assert s.passed()
+        }
+    }
+}
+
+/// Starts on what a crash inside `Wal.create` leaves: a WAL file with the first `len` bytes of its header.
+priv layer std.sim.CutSweepTarget.LeftoverRun(len: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sim.Disk, std.tasks.Tasks } {
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+        std.sys.Fs.make_dir_all("/data/olly/wal")?
+        for dir in ["/", "/data", "/data/olly"] { olly.wal.sync_dir(dir)? }
+        olly.wal.Wal.create("/data/olly/wal", 1, 0)?.close()
+        olly.wal.truncate_file(WAL_1, len)?
+    }
+    fn run() fails { std.sys.IoError } { provide { Store.Live(crash_config(true)) } {} }
+    fn verify() -> bool fails { std.sys.IoError } {
+        // The second start sees what the first one left.
+        for _ in 0..2 {
+            let errors = provide { Store.Live(crash_config(true)) } { Store.stats().integrity_errors }
+            if errors > 0 { return false }
+        }
+        true
+    }
+}
+
+test "a second crash after one inside the creation of a WAL file is not damage" {
+    for len in [0u64, 11, 27] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sim.CutSweepTarget.LeftoverRun(len) } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.baseline() && s.edges() > 5
+            assert s.passed()
+        }
+    }
+}
+
+test "an older WAL file that lost its header or all its bytes is damage" {
+    for len in [0u64, 11] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+            provide { Store.Live(test_config()) } { let _ = put(LOGS, 0, 10)? }
+            // Another start makes a newer file.
+            provide { Store.Live(test_config()) } {}
+            olly.wal.truncate_file(WAL_1, len)?
+            provide { Store.Live(test_config()) } { assert Store.stats().integrity_errors == 1 }
+            assert std.sys.Fs.exists("$WAL_1.corrupt")?
         }
     }
 }
@@ -198,7 +241,7 @@ test "one failed disk operation loses nothing" {
     for fault in [Fault.Eio, Fault.ShortWrite, Fault.LostPages] {
         let failures: u64 = 0
         for nth in 1..70 {
-            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
                 let ledger: Mutex<Ledger> = Mutex.new(Ledger { acked: [], sent: 0 })
                 defer drop_ledger(move ledger)
                 let cfg = olly.engine.Config { memtable_rows: 10, ..test_config() }
@@ -223,7 +266,7 @@ priv fn drop_ledger(move l: Mutex<Ledger>) { let _ = l.into_inner() }
 test "a full disk refuses writes and recovers when space is back" {
     let refused: u64 = 0
     for space in [900u64, 1500, 2500, 4000, 6000] {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
             let ledger: Mutex<Ledger> = Mutex.new(Ledger { acked: [], sent: 0 })
             defer drop_ledger(move ledger)
             let cfg = olly.engine.Config { memtable_rows: 10, ..test_config() }
@@ -254,7 +297,7 @@ test "a full disk refuses writes and recovers when space is back" {
 
 test "a clean stop makes ordered writes durable" {
     for seed in 0..16 {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
             let cfg = olly.engine.Config { stable_sync: false, memtable_rows: 25, ..test_config() }
             provide { Store.Live(cfg.clone()) } { for i in 0..8 { let _ = put(LOGS, i * 5, 5)? } }
@@ -269,7 +312,7 @@ test "a clean stop makes ordered writes durable" {
 
 test "power loss with ordered writes keeps a prefix" {
     for seed in 0..48 {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
             let cfg = olly.engine.Config { stable_sync: false, memtable_rows: 25, ..test_config() }
             // The crash hits while the store is open, so no clean stop runs before it.
             provide { Store.Live(cfg.clone()) } {
@@ -305,7 +348,7 @@ priv layer std.sys.Fs.FailNames(first: u64, last: u64): std.sys.Fs needs { std.s
 
 test "no row goes to a WAL file that may not be the newest" {
     let cfg = olly.engine.Config { memtable_rows: 10, ..test_config() }
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
         // Opening the store syncs three directories. The rotation after the first batch is the fourth.
         provide { std.sys.Fs.FailNames(4, 5) } {
             provide { Store.Live(cfg.clone()) } {

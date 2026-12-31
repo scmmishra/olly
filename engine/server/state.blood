@@ -84,6 +84,8 @@ pub struct Counters {
     /// Index: `QueryKind.index()`.
     pub queries: Vec<Latency>
     pub queries_refused: u64 = 0
+    /// Requests of any worker route that got 503 because the worker queue was full.
+    pub queue_refused: u64 = 0
     pub tail_streams: u64 = 0
     pub tail_events: u64 = 0
     pub tail_dropped: u64 = 0
@@ -127,6 +129,7 @@ pub shareable service State {
     /// Records one pump round of a stream: events sent, rows lost, and what the client is still owed.
     fn tail_round(sub: u64, sent: u64, lost: u64, owed: u64)
 
+    fn count_queue_refusal()
     fn count_tick_failure()
     fn set_rss(n: u64)
     fn counters() -> Counters
@@ -190,6 +193,7 @@ pub layer State.Live(max_memory_bytes: u64, lookback_ns: i64, max_queries: u64):
         }
     }
 
+    fn count_queue_refusal() { book.with { mut b => b.counters.queue_refused += 1 } }
     fn count_tick_failure() { book.with { mut b => b.counters.tick_failures += 1 } }
     fn set_rss(n: u64) { book.with { mut b => b.counters.rss_bytes = n } }
     fn counters() -> Counters {

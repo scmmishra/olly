@@ -48,3 +48,101 @@ priv fn remap_keys(mut dst: olly.core.RowBuf, src: olly.core.RowBuf, shift: u64)
         }
     }
 }
+
+// ---- memtable ----
+
+/// Neighbouring memtable batches are merged while the result stays within both limits.
+priv const MERGE_ROWS: u64 = 8192
+priv const MERGE_BYTES: u64 = 4_194_304
+/// How far from the newest batch `find_run` looks. Older batches were looked at before.
+priv const MERGE_REACH: u64 = 64
+/// Merges one caller does after its commit.
+priv const MERGE_ROUNDS: u64 = 4
+
+/// Neighbouring batches of one signal in the active generation, oldest first.
+priv struct Run {
+    gen: u64
+    batches: Vec<Batch>
+}
+
+/// Merges neighbouring small batches of the active generation, so that many small commits do not leave
+/// many small batches. One caller at a time does it. No lock is held while rows are copied.
+priv fn merge_small(core: Core) {
+    if core.merging.swap(true, .SeqCst) { return }
+    // Bounded, because this caller still has to answer while others keep committing.
+    for _ in 0..MERGE_ROUNDS {
+        let .Some(run) = find_run(core) else { break }
+        merge_run(core, move run)
+    }
+    core.merging.store(false, .SeqCst)
+}
+
+priv fn find_run(core: Core) -> Option<Run> {
+    core.view.with { v =>
+        let all = v.active.batches.view_linear()
+        let end = all.len()
+        let stop = end - std.num.min(end, MERGE_REACH)
+        while end > stop {
+            let start = run_start(all, end)
+            if end - start > 1 {
+                let batches: Vec<Batch> = Vec.new_linear()
+                for i in start..end { batches.push_linear(batch_share(all[i])) }
+                return .Some(Run { gen: v.active.gen, batches: move batches })
+            }
+            end -= 1
+        }
+        Option<Run>.None
+    }
+}
+
+/// Index of the first batch to merge with `all[end - 1]`. An older batch is taken only when it is at
+/// most twice as large as everything after it, so each row is copied O(log n) times.
+priv fn run_start(all: [Batch], end: u64) -> u64 {
+    let start = end - 1
+    let rows = all[start].len
+    let bytes = all[start].bytes
+    let keys = all[start].rows.with { r => r.keys.len() }
+    while start > 0 {
+        let b = all[start - 1]
+        if b.signal != all[start].signal || b.base_seq + b.len != all[start].base_seq { break }
+        rows += b.len
+        bytes += b.bytes
+        keys += b.rows.with { r => r.keys.len() }
+        if b.len > 2 * (rows - b.len) || rows > MERGE_ROWS || bytes > MERGE_BYTES || keys > MERGE_MAX_KEYS { break }
+        start -= 1
+    }
+    start
+}
+
+priv fn merge_run(core: Core, move run: Run) {
+    let Run { gen, batches } = move run
+    let all = batches.view_linear()
+    let first_seq = all[0].base_seq
+    let signal = all[0].signal
+    let n = all.len()
+    let rows = all[0].rows.with { r => r.clone() }
+    for i in 1..n { all[i].rows.with { r => append_rows(mut rows, r) } }
+    batches_release(move batches)
+    let merged = batch_new(signal, move rows)
+    let old = core.view.with { mut v => replace_run(mut v.active, gen, first_seq, n, move merged) }
+    batches_release(move old)
+}
+
+/// Puts `merged` in place of the `n` batches from `first_seq` on, and returns what is not needed any
+/// more. Other callers only append to the generation or freeze it. Once it is frozen, it is left alone.
+priv fn replace_run(mut g: MemGen, gen: u64, first_seq: u64, n: u64, move merged: Batch) -> Vec<Batch> {
+    let out: Vec<Batch> = Vec.new_linear()
+    let at = g.batches.len_linear()
+    if g.gen == gen {
+        while at > 0 && g.batches[at - 1].base_seq >= first_seq { at -= 1 }
+    }
+    if at == g.batches.len_linear() {
+        out.push_linear(move merged)
+        return out
+    }
+    out.push_linear(std.mem.replace(mut g.batches[at], move merged))
+    for _ in 1..n {
+        if (try g.batches.remove(at + 1)).ok() is .Some(b) { out.push_linear(move b) }
+    }
+    out
+}

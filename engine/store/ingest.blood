@@ -2,16 +2,17 @@ namespace olly.store
 
 /// Largest entry built by merging small batches of one commit group.
 priv const GROUP_ENTRY_BYTES: u64 = 8_388_608
+/// A batch of at least this size gets an entry of its own. Merging would copy it while every other
+/// ingest waits, and saves nothing.
+priv const OWN_ENTRY_BYTES: u64 = 65_536
 /// WAL bytes are handed to the file in writes of about this size.
 priv const WAL_WRITE_BYTES: u64 = 8_388_608
-/// Neighbouring memtable batches are merged while the result stays within both limits.
-priv const MERGE_ROWS: u64 = 8192
-priv const MERGE_BYTES: u64 = 4_194_304
 /// A generation is also frozen at this many batches. It bounds the cost of a snapshot.
 priv const MAX_BATCHES: u64 = 16384
 
 // Group commit. One caller at a time is the leader: it writes and syncs every batch that is waiting,
-// then wakes their callers and passes the lead to the first batch that arrived meanwhile. The others
+// makes them visible, wakes their callers and passes the lead to the first batch that arrived meanwhile.
+// It feeds the live tails and merges small batches only after that, so nobody waits for it. The others
 // sleep on their own flag. Waiting on the writer lock instead would let one busy caller retake it
 // again and again while callers whose batch is already stored sleep on.
 
@@ -61,7 +62,7 @@ priv struct Place {
     offset: u64
 }
 
-priv fn ingest_batch(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck needs { std.sys.Fs } fails { olly.engine.IngestError } {
+priv fn ingest_batch(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck needs { std.sys.Fs, std.sys.Clock } fails { olly.engine.IngestError } {
     let n = rows.len()
     if n == 0 { return olly.engine.IngestAck { rows: 0, first_seq: 0 } }
     let Admitted { ticket, lead, turn } = admit(core, signal, move rows)?
@@ -78,35 +79,38 @@ priv fn ingest_batch(core: Core, signal: olly.core.Signal, move rows: olly.core.
 priv const WAIT_NS: u64 = 1_000_000_000
 
 /// Sleeps until another caller has committed the batch, or commits it when the lead is passed on.
-priv fn follow(core: Core, ticket: u64, turn: Shared<std.sync.WaitFlag>) -> Outcome needs { std.sys.Fs } {
+priv fn follow(core: Core, ticket: u64, turn: Shared<std.sync.WaitFlag>) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
     while !turn.with({ t => t.wait_timeout(WAIT_NS) }) {}
     let o = core.pending.with { mut p => p.outcomes.remove(ticket) } ?? Outcome.Lead
     if o is .Lead { lead_group(core, ticket) } else { o }
 }
 
-priv fn lead_group(core: Core, ticket: u64) -> Outcome needs { std.sys.Fs } {
-    core.writer.with { mut w => commit_group(core, mut w, ticket) }
+priv fn lead_group(core: Core, ticket: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let mine = core.writer.with { mut w => commit_group(core, mut w, ticket) }
+    feed_tails(core)
+    merge_small(core)
+    mine
 }
 
-/// Checks the ceilings and queues the batch.
+/// Checks the ceilings and queues the batch. Both happen under one lock, so batches that arrive
+/// together cannot all pass on the same free space.
 priv fn admit(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> Admitted fails { olly.engine.IngestError } {
     let bytes = rows.byte_len()
-    if bytes > olly.wal.MAX_ENTRY_BYTES / 2 { fail olly.engine.IngestError.Io("the batch is larger than 1 GiB") }
+    let max_disk = if core.cfg.evict_oldest { 0 } else { core.cfg.max_disk_bytes }
+    let largest = std.num.min(core.cfg.max_memory_bytes, olly.wal.MAX_ENTRY_BYTES / 2)
+    if bytes > largest {
+        fail olly.engine.IngestError.TooLarge("the batch holds $bytes bytes of rows and the limit is $largest: send smaller batches")
+    }
     // Segment time ranges are half-open, so this timestamp could not be flushed.
     if rows.max_ts == std.i64.MAX { fail olly.engine.IngestError.Io("a timestamp is out of range") }
-    let (mem, disk) = core.view.with { v => (view_mem_bytes(v), v.wal_bytes + v.seg_bytes) }
-    let max_disk = core.cfg.max_disk_bytes
-    let full = max_disk > 0 && !core.cfg.evict_oldest && disk + bytes > max_disk
-    if full {
-        core.freeze_wanted.store(true, .SeqCst)
-        core.counters.with { mut c =>
-            c.rejected_disk_full += 1
-            c.read_only = true
+    let r: Result<Admitted, olly.engine.IngestError> = core.pending.with { mut p =>
+        let (mem, disk) = core.view.with { v => (view_mem_bytes(v), v.wal_bytes + v.seg_bytes) }
+        if max_disk > 0 && disk + p.bytes + bytes > max_disk {
+            return .Err(olly.engine.IngestError.DiskFull("the disk ceiling is reached"))
         }
-        fail olly.engine.IngestError.DiskFull("the disk ceiling is reached")
-    }
-    let admitted = core.pending.with { mut p =>
-        if mem + p.bytes + bytes > core.cfg.max_memory_bytes { return Option<Admitted>.None }
+        if mem + p.bytes + bytes > core.cfg.max_memory_bytes {
+            return .Err(olly.engine.IngestError.Busy("the memory ceiling is reached"))
+        }
         let ticket = p.next_ticket
         let lead = !p.led
         let turn = Shared.new(std.sync.WaitFlag.new())
@@ -114,16 +118,28 @@ priv fn admit(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf)
         p.led = true
         p.bytes += bytes
         p.items.push_linear(Waiting { ticket, signal, rows: move rows, turn: turn.share() })
-        .Some(Admitted { ticket, lead, turn: move turn })
+        .Ok(Admitted { ticket, lead, turn: move turn })
     }
-    if move admitted is .Some(a) { return a }
+    match move r {
+        .Ok(a) => a
+        .Err(e) => {
+            count_refusal(core, e, bytes)
+            fail e
+        }
+    }
+}
+
+/// Counts a batch of `bytes` that met a ceiling, and asks the next tick to make room.
+priv fn count_refusal(core: Core, e: olly.engine.IngestError, bytes: u64) {
     core.freeze_wanted.store(true, .SeqCst)
-    core.counters.with { mut c => c.rejected_busy += 1 }
-    fail olly.engine.IngestError.Busy("the memory ceiling is reached")
+    let disk = e is .DiskFull(_)
+    // One huge batch must not keep the store read-only while there is room for normal ones.
+    if disk { core.needs_room.store(std.num.clamp(bytes, 1, core.cfg.max_disk_bytes / 16 + 1), .SeqCst) }
+    core.counters.with { mut c => if disk { c.rejected_disk_full += 1 } else { c.rejected_busy += 1 } }
 }
 
 /// Commits every waiting batch and returns the result of `ticket`, which is one of them.
-priv fn commit_group(core: Core, mut w: Writer, ticket: u64) -> Outcome needs { std.sys.Fs } {
+priv fn commit_group(core: Core, mut w: Writer, ticket: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
     let items = core.pending.with { mut p => std.mem.replace(mut p.items, Vec.new_linear()) }
     let bytes: u64 = 0
     let batches = items.len_linear()
@@ -131,18 +147,24 @@ priv fn commit_group(core: Core, mut w: Writer, ticket: u64) -> Outcome needs { 
     let places: Vec<Place> = Vec.new_linear()
     let plan = plan_group(move items, mut places)
     let r = try write_group(core, mut w, mut plan)
+    let why = if r is .Err(e) { Option<olly.engine.IngestError>.Some(count_failure(core, e, batches, bytes)) } else { Option<olly.engine.IngestError>.None }
+    let ok = why.is_none()
+    if ok { count_success(core, plan, batches) }
     let first: Vec<u64> = []
-    for e in plan { first.push(e.rows.base_seq) }
-    let why: Option<olly.engine.IngestError> = .None
-    if r is .Err(e) {
-        why = .Some(count_failure(core, e, batches))
-    } else {
-        count_success(core, plan, batches)
-        publish(core, move plan)
+    let stored: Vec<Batch> = Vec.new_linear()
+    let wal_bytes: u64 = 0
+    for e in move plan {
+        let Planned { signal, rows } = move e
+        first.push(rows.base_seq)
+        if ok {
+            wal_bytes += olly.wal.entry_len(rows)
+            stored.push_linear(batch_new(signal, move rows))
+        }
     }
-    let mine = settle(core, move places, first, why, bytes, ticket)
+    queue_fresh(core, stored)
+    let mine = settle(core, move places, first, why, bytes, ticket, move stored, wal_bytes)
     // The rows are stored either way. A failed rotation is tried again after the next commit.
-    if why is .None && generation_is_full(core) { rotate(core, mut w) ?? () }
+    if ok && generation_is_full(core) { rotate(core, mut w) ?? () }
     mine
 }
 
@@ -154,7 +176,8 @@ priv fn plan_group(move items: Vec<Waiting>, mut places: Vec<Place>) -> Vec<Plan
     items.drain_with { move item =>
         let Waiting { ticket, signal, rows, turn } = move item
         let s = signal.index()
-        if open[s] is .Some(e) {
+        let own = rows.byte_len() >= OWN_ENTRY_BYTES
+        if !own && open[s] is .Some(e) {
             let have = plan[e].rows.len()
             if plan[e].rows.byte_len() + rows.byte_len() <= GROUP_ENTRY_BYTES && keys_fit(plan[e].rows, rows) {
                 append_rows(mut plan[e].rows, rows)
@@ -162,17 +185,23 @@ priv fn plan_group(move items: Vec<Waiting>, mut places: Vec<Place>) -> Vec<Plan
                 return
             }
         }
-        open[s] = .Some(plan.len())
+        // Sequence numbers follow the order of the plan, so rows never move in front of this entry.
+        open[s] = if own { Option<u64>.None } else { Option<u64>.Some(plan.len()) }
         places.push_linear(Place { ticket, turn: move turn, entry: plan.len(), offset: 0 })
         plan.push(Planned { signal, rows: move rows })
     }
     plan
 }
 
-/// Assigns sequence numbers, writes the entries and syncs once. On failure nothing is stored.
-priv fn write_group(core: Core, mut w: Writer, mut plan: Vec<Planned>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Makes the WAL accept entries again after a failed write or a failed rotation.
+priv fn repair_wal(core: Core, mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
     if w.wal.is_broken() { w.wal.rollback()? }
     if w.must_rotate { rotate(core, mut w)? }
+}
+
+/// Assigns sequence numbers, writes the entries and syncs once. On failure nothing is stored.
+priv fn write_group(core: Core, mut w: Writer, mut plan: Vec<Planned>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    repair_wal(core, mut w)?
     // A failed group burns its numbers. Its entries may still be on disk when the rollback fails too,
     // so reusing the numbers could give two rows the same one.
     for e in mut plan {
@@ -208,10 +237,10 @@ priv fn is_disk_full(e: std.sys.IoError) -> bool {
     code == std.os.ENOSPC || code == quota
 }
 
-priv fn count_failure(core: Core, e: std.sys.IoError, batches: u64) -> olly.engine.IngestError {
+priv fn count_failure(core: Core, e: std.sys.IoError, batches: u64, bytes: u64) -> olly.engine.IngestError {
     let full = is_disk_full(e)
+    core.failed_write.store(bytes, .SeqCst)
     core.counters.with { mut c =>
-        c.read_only = true
         if full { c.rejected_disk_full += batches } else { c.ingest_io_errors += batches }
     }
     let why = "${e.path}: ${e.kind.message()}"
@@ -219,8 +248,9 @@ priv fn count_failure(core: Core, e: std.sys.IoError, batches: u64) -> olly.engi
 }
 
 priv fn count_success(core: Core, plan: Vec<Planned>, batches: u64) {
+    core.failed_write.store(0, .SeqCst)
+    core.needs_room.store(0, .SeqCst)
     core.counters.with { mut c =>
-        c.read_only = false
         c.wal_syncs += 1
         c.ingest_batches += batches
         for e in plan {
@@ -233,10 +263,16 @@ priv fn count_success(core: Core, plan: Vec<Planned>, batches: u64) {
     }
 }
 
-/// Gives every caller of the group its result, passes the lead on, and returns the result of `ticket`.
-priv fn settle(core: Core, move places: Vec<Place>, first: Vec<u64>, why: Option<olly.engine.IngestError>, bytes: u64, ticket: u64) -> Outcome {
+/// Makes `stored` visible, gives every caller of the group its result, passes the lead on, and returns
+/// the result of `ticket`. `stored` is empty when the group failed.
+priv fn settle(
+    core: Core, move places: Vec<Place>, first: Vec<u64>, why: Option<olly.engine.IngestError>, bytes: u64, ticket: u64,
+    move stored: Vec<Batch>, wal_bytes: u64,
+) -> Outcome needs { std.sys.Clock } {
     let mine = Outcome.Lead
+    let now = std.sys.Clock.now()
     let next = core.pending.with { mut p =>
+        core.view.with { mut v => append_batches(mut v, move stored, wal_bytes, now) }
         p.bytes -= bytes
         for x in places.view_linear() {
             let o = if why is .Some(e) {
@@ -260,91 +296,23 @@ priv fn settle(core: Core, move places: Vec<Place>, first: Vec<u64>, why: Option
     mine
 }
 
+/// `now` is `Clock.now`.
+priv fn append_batches(mut v: View, move stored: Vec<Batch>, wal_bytes: u64, now: u64) {
+    if stored.len_linear() > 0 && v.active.rows == 0 { v.active.first_at = now }
+    stored.drain_with { move b => memgen_push(mut v.active, move b) }
+    v.active.wal_bytes += wal_bytes
+    v.wal_bytes += wal_bytes
+}
+
 priv fn wake(move turn: Shared<std.sync.WaitFlag>) {
     turn.with { t => t.notify_all() }
     turn.release()
 }
 
-/// Makes stored entries visible, then offers their rows to the live tails.
-priv fn publish(core: Core, move plan: Vec<Planned>) {
-    let tailing = core.tail_count.load(.SeqCst) > 0
-    let fresh: Vec<Fresh> = Vec.new_linear()
-    for e in move plan {
-        let Planned { signal, rows } = move e
-        let wal_bytes = olly.wal.entry_len(rows)
-        let new_rows = rows.len()
-        let (merged, absorbed) = absorb_neighbours(core, signal, move rows)
-        let from = merged.len() - new_rows
-        let min_ts = merged.min_ts
-        let max_ts = merged.max_ts
-        let b = batch_new(signal, move merged)
-        if tailing { fresh.push_linear(Fresh { batch: batch_share(b), from }) }
-        let old = core.view.with { mut v =>
-            let gone = pop_batches(mut v.active, absorbed)
-            memgen_push(mut v.active, move b, min_ts, max_ts)
-            v.active.wal_bytes += wal_bytes
-            v.wal_bytes += wal_bytes
-            gone
-        }
-        batches_release(move old)
-    }
-    if tailing { feed_tails(core, fresh) }
-    fresh.drain_with { move f =>
-        let Fresh { batch, .. } = move f
-        batch_release(move batch)
-    }
-}
-
-/// Merges `rows` with the batches just before it in the memtable, so that many small commits do not
-/// leave many small batches. Returns the merged rows and how many batches they replace. A batch is
-/// taken only when it is at most twice as large, so each row is copied O(log n) times.
-priv fn absorb_neighbours(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> (olly.core.RowBuf, u64) {
-    let cur = move rows
-    let taken: u64 = 0
-    // Only the holder of the writer lock changes the active generation, so the batches found here
-    // are still the last ones when `publish` replaces them.
-    while neighbour(core, signal, cur, taken) is .Some(prev) {
-        let merged = prev.rows.with { p =>
-            if keys_fit(p, cur) {
-                let m = p.clone()
-                append_rows(mut m, cur)
-                Option<olly.core.RowBuf>.Some(m)
-            } else {
-                Option<olly.core.RowBuf>.None
-            }
-        }
-        batch_release(move prev)
-        let .Some(m) = merged else { break }
-        cur = m
-        taken += 1
-    }
-    (cur, taken)
-}
-
-priv fn neighbour(core: Core, signal: olly.core.Signal, cur: olly.core.RowBuf, taken: u64) -> Option<Batch> {
-    let len = cur.len()
-    let bytes = cur.byte_len()
-    core.view.with { v =>
-        let all = v.active.batches.view_linear()
-        if taken >= all.len() { return Option<Batch>.None }
-        let b = all[all.len() - 1 - taken]
-        let fits = b.len <= 2 * len && b.len + len <= MERGE_ROWS && b.bytes + bytes <= MERGE_BYTES
-        if fits && b.signal == signal && b.base_seq + b.len == cur.base_seq { .Some(batch_share(b)) } else { .None }
-    }
-}
-
-/// Takes the last `n` batches out of `g`. Their rows come back in the batch that replaces them, so the
-/// time range stays right.
-priv fn pop_batches(mut g: MemGen, n: u64) -> Vec<Batch> {
-    let out: Vec<Batch> = Vec.new_linear()
-    for _ in 0..n {
-        if (try g.batches.pop_linear()).ok() is .Some(b) {
-            g.rows -= b.len
-            g.bytes -= b.bytes
-            out.push_linear(move b)
-        }
-    }
-    out
+/// Remembers stored batches for the live tails. The writer lock is held, so they stay in WAL order.
+priv fn queue_fresh(core: Core, stored: Vec<Batch>) {
+    if core.tail_count.load(.SeqCst) == 0 { return }
+    core.fresh.with { mut f => for b in stored.view_linear() { f.push_linear(batch_share(b)) } }
 }
 
 // ---- rotation ----
@@ -359,35 +327,85 @@ priv fn generation_is_full(core: Core) -> bool {
     }
 }
 
-/// Freezes the active generation and starts the next one. Does nothing when no row is waiting.
+/// Freezes the active generation and starts the next one. Does nothing when no row is waiting, or when
+/// a tick is making the next WAL file: the commit after that rotates.
 priv fn rotate(core: Core, mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if core.view.with({ v => v.active.rows == 0 }) { return }
+    if w.preparing || core.view.with({ v => v.active.rows == 0 }) { return }
     if w.wal.is_broken() { w.wal.rollback()? }
-    // The file must have no torn tail once it is not the newest one any more.
+    // The file must have no torn tail once a newer one has entries.
     if !core.cfg.stable_sync { w.wal.sync(.Stable)? }
+    let next = next_wal(core, mut w)?
+    let gen = next.gen
+    let old = std.mem.replace(mut w.wal, move next)
+    old.close()
+    w.must_rotate = false
+    core.view.with { mut v =>
+        let next = memgen_new(gen)
+        next.wal_bytes = olly.wal.HEADER_LEN
+        let old = std.mem.replace(mut v.active, move next)
+        v.frozen.push_linear(move old)
+    }
+}
+
+/// The WAL file of the next generation, counted in `wal_bytes`: the spare, or a new file.
+priv fn next_wal(core: Core, mut w: Writer) -> olly.wal.Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+    if move std.mem.replace(mut w.spare, .None) is .Some(s) {
+        if s.first_seq >= w.next_seq { return s }
+        // More rows arrived than the spare has room for, so its header is wrong. The file is made again.
+        s.close()
+        core.view.with { mut v => v.wal_bytes -= olly.wal.HEADER_LEN }
+    }
     let gen = w.wal.gen + 1
     let r = try olly.wal.Wal.create(core.wal_dir, gen, w.next_seq)
     match move r {
         .Ok(next) => {
-            let old = std.mem.replace(mut w.wal, move next)
-            old.close()
+            core.view.with { mut v => v.wal_bytes += olly.wal.HEADER_LEN }
+            next
         }
         .Err(e) => {
             w.must_rotate = !remove_new_wal(core, gen)
             fail e
         }
     }
-    w.must_rotate = false
-    core.view.with { mut v =>
-        let next = memgen_new(gen)
-        next.wal_bytes = olly.wal.HEADER_LEN
-        v.wal_bytes += olly.wal.HEADER_LEN
-        let old = std.mem.replace(mut v.active, move next)
-        v.frozen.push_linear(move old)
+}
+
+/// Sequence numbers that the header of a spare leaves free for rows that arrive before it is used. A
+/// restart continues after them, so it can leave a gap of this size.
+priv const SPARE_SEQS: u64 = 16_777_216
+
+/// Makes the spare WAL file when the active generation has rows and there is none. Only the holder of
+/// `maint` calls this.
+priv fn prepare_spare(core: Core) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan: Option<(u64, u64)> = core.writer.with { mut w =>
+        let idle = core.view.with { v => v.active.rows == 0 }
+        if idle || w.spare.is_some() || w.must_rotate || w.next_seq > std.u64.MAX - SPARE_SEQS { return .None }
+        w.preparing = true
+        .Some((w.wal.gen + 1, w.next_seq + SPARE_SEQS))
+    }
+    let .Some((gen, first_seq)) = plan else { return }
+    let r = try olly.wal.Wal.create_spare(core.wal_dir, gen, first_seq)
+    match move r {
+        .Ok(s) => {
+            let old = core.writer.with { mut w =>
+                w.preparing = false
+                std.mem.replace(mut w.spare, .Some(move s))
+            }
+            // There was none, but its file handle has to go somewhere.
+            if move old is .Some(x) { x.close() }
+            core.view.with { mut v => v.wal_bytes += olly.wal.HEADER_LEN }
+        }
+        .Err(e) => {
+            let gone = remove_new_wal(core, gen)
+            core.writer.with { mut w =>
+                w.preparing = false
+                w.must_rotate = !gone
+            }
+            fail e
+        }
     }
 }
 
-/// Removes what a failed rotation left behind. True when it is certain that no newer file remains.
+/// Removes what a failed `Wal.create` left behind. True when it is certain that no newer file remains.
 priv fn remove_new_wal(core: Core, gen: u64) -> bool needs { std.sys.Fs } {
     let path = std.path.join(core.wal_dir, olly.wal.file_name(gen))
     let r = try std.sys.Fs.remove(path)

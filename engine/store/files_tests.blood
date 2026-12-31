@@ -1,0 +1,87 @@
+namespace olly.store
+
+// The bound on open files. `Limited` is a system with a small limit of descriptors.
+
+priv const LIMIT: u64 = 160
+
+priv layer std.sys.Fs.Limited(max: u64): std.sys.Fs needs { std.sys.Fs } {
+    let used: Atomic<u64> = Atomic.new(0u64)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if used.fetch_add(1, .SeqCst) >= max {
+            used.fetch_sub(1, .SeqCst)
+            fail std.sys.io_of(std.os.EMFILE, path)
+        }
+        let r = try std.sys.Fs.open(path, how)
+        if r is .Err(_) { used.fetch_sub(1, .SeqCst) }
+        r?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        used.fetch_sub(1, .SeqCst)
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}
+
+/// Writes `n` rows of `n` different hours, and flushes them to `n` segments.
+priv fn put_hours(id0: u64, n: u64) needs { Store } fails { olly.engine.IngestError, std.sys.IoError } {
+    let _ = Store.ingest(LOGS, rows_of(id0, n, T0, HOUR))?
+    Store.flush()?
+}
+
+test "more segments than the system lets a process open" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Fs.Limited(LIMIT) } {
+        provide { Store.Live(test_config()) } {
+            for i in 0..5 { put_hours(i * 100, 100)? }
+            assert Store.stats().segments == 500 && Store.stats().flush_errors == 0
+            for _ in 0..2 { assert is_range(dump(LOGS)?, 0, 500) }
+        }
+        provide { Store.Live(test_config()) } {
+            assert Store.stats().segments == 500 && Store.stats().integrity_errors == 0
+            assert is_range(dump(LOGS)?, 0, 500)
+        }
+    }
+}
+
+test "tasks that read more segments than may be open see every row" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Fs.Limited(LIMIT), Store.Live(test_config()) } {
+        for i in 0..3 { put_hours(i * 100, 100)? }
+        let who: Vec<u64> = [c for c in 0..12]
+        let good = std.tasks.par_map_dynamic(who, 1) { _ =>
+            try { is_range(dump(LOGS)?, 0, 300) } catch { _ => false }
+        }
+        for ok in good { assert ok }
+    }
+}
+
+test "deleted segments stay readable and cannot use up the open files" {
+    let cfg = olly.engine.Config { ttl_ns: 1000 * HOUR, ..test_config() }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Fs.Limited(LIMIT), Store.Live(cfg) } {
+        advance(T0)
+        for i in 0..3 { put_hours(i * 100, 100)? }
+        let old = Store.snapshot(LOGS)
+        defer old.release()
+        advance(2000 * HOUR)
+        assert Store.tick()?.deleted_segments == 300
+        // Only so many deleted files can be held open. The others wait for the reader.
+        assert std.sys.Fs.list("/data/olly/seg")?.len() == 300 - MAX_DELETED
+        assert Store.stats().segment_bytes > 0
+        assert is_range(dump_snapshot(old)?, 0, 300)
+    }
+}
+
+test "files that waited for a reader go away after it" {
+    let cfg = olly.engine.Config { ttl_ns: 1000 * HOUR, ..test_config() }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Fs.Limited(LIMIT), Store.Live(cfg) } {
+        advance(T0)
+        put_hours(0, 100)?
+        let old = Store.snapshot(LOGS)
+        advance(2000 * HOUR)
+        let ticked = (try Store.tick()).is_ok()
+        let left = (std.sys.Fs.list("/data/olly/seg") ?? []).len()
+        old.release()
+        assert ticked
+        let _ = Store.tick()?
+        assert left == 100 - MAX_DELETED
+        assert std.sys.Fs.list("/data/olly/seg")?.len() == 0 && Store.stats().segment_bytes == 0
+    }
+}

@@ -1,6 +1,6 @@
 # Brief: body search index and slot dictionaries (`seg/` body encoding and `query/text.blood`)
 
-Agent name: `text-index`. You own the body encoding in `seg/` (`body.blood`, the body parts of `writer.blood`, `reader.blood`, `format.blood`, `materialize.blood`) and the body search in `query/` (`text.blood` and its callers). Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `/tmp/olly-work/text-index`). Read `docs/SEMANTICS.md` (filters: `Contains`, `Prefix`, `Token`, `Regex`), `docs/PLAN.md` section 8 items 8 and 9, all of `seg/body.blood`, `query/text.blood`, `query/text_tests.blood`, and the benchmark corpus generator in `bench/gen_text.blood` / `bench/gen_logs.blood` (this is the corpus that matters; `seg/bench` has a mode that builds it and prints bytes per row per column).
+Agent name: `text-index`. You own the body encoding in `seg/` (`body.blood`, the body parts of `writer.blood`, `reader.blood`, `format.blood`, `materialize.blood`) and the body search in `query/` (`text.blood` and its callers). Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `/Users/shivammishra/scmmishra/olly/.work/text-index`). Read `docs/SEMANTICS.md` (filters: `Contains`, `Prefix`, `Token`, `Regex`), `docs/PLAN.md` section 8 items 8 and 9, all of `seg/body.blood`, `query/text.blood`, `query/text_tests.blood`, and the benchmark corpus generator in `bench/gen_text.blood` / `bench/gen_logs.blood` (this is the corpus that matters; `seg/bench` has a mode that builds it and prints bytes per row per column).
 
 ## Why
 

@@ -1,7 +1,7 @@
 """A short Gate 4: ingest, queries, tails and retention together for some minutes. SPEC.md asks for 24 hours.
 
-  blood build -o /tmp/olly && blood build olly.bench.main -o /tmp/ollybench
-  python3 scripts/soak.py --server /tmp/olly --tool /tmp/ollybench --data-dir /tmp/soak --minutes 20
+  blood build -o build/olly && blood build olly.bench.main -o build/ollybench
+  python3 scripts/soak.py --server build/olly --tool build/ollybench --data-dir build/scratch/soak --minutes 20
 
 `ollybench load` sends OTLP logs and traces at a fixed rate. Its time range starts now and has the
 length of the run, so its rows carry current timestamps. The tool reports latency only at its end, so

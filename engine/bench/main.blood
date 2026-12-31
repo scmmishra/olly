@@ -1,6 +1,6 @@
 namespace olly.bench
 
-// The `ollybench` binary: `blood build olly.bench.main -o /tmp/ollybench`.
+// The `ollybench` binary: `blood build olly.bench.main -o build/ollybench`.
 
 priv const USAGE: str = """
 ollybench: load generator and query driver for Olly Engine

@@ -1,6 +1,6 @@
 # Brief: smaller segments (`seg/`)
 
-Agent name: `tune-seg`. Folder: `seg/`. Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `/tmp/olly-work/tune-seg`, copy `seg/` back when green). Read all of `seg/` (start with the layout comment in `format.blood`, then `writer.blood`, `ints.blood`, `cols.blood`, `reader.blood`) and `seg/bench/bench.blood`. Other agents are changing `query/` and `store/` at the same time; they call the reader API, so the public reader and writer signatures must not change. Bump the format version; old files need not be readable.
+Agent name: `tune-seg`. Folder: `seg/`. Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `/Users/shivammishra/scmmishra/olly/.work/tune-seg`, copy `seg/` back when green). Read all of `seg/` (start with the layout comment in `format.blood`, then `writer.blood`, `ints.blood`, `cols.blood`, `reader.blood`) and `seg/bench/bench.blood`. Other agents are changing `query/` and `store/` at the same time; they call the reader API, so the public reader and writer signatures must not change. Bump the format version; old files need not be readable.
 
 Baseline, measured by the previous agent on 1M synthetic log rows (`blood build olly.seg.bench.main -o /tmp/segbench && /tmp/segbench`): 29.8 bytes per row. Shares: body 7.31 B/row (variables 22.8%), trace_id 4.67, ts 4.00, a float attribute `duration_ms` 3.60, `user.id` 3.50, span_id 2.79, the rest small. The standard zstd has no levels.
 

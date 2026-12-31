@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Smoke test of the real binary: ingest, query, tail, metrics, shutdown, restart, kill -9.
 #
-#   blood build -o /tmp/olly && scripts/smoke.sh [binary] [port]
+#   blood build -o build/olly && scripts/smoke.sh [binary] [port]
 #
-# Needs curl and python3. It works in a temporary directory and stops only the servers it started.
+# Needs curl and python3. It works in a new directory below build/scratch and stops only the servers it started.
 set -euo pipefail
 
-BIN=${1:-/tmp/olly}
+BIN=${1:-build/olly}
 PORT=${2:-14318}
 URL=http://127.0.0.1:$PORT
-WORK=$(mktemp -d)
+mkdir -p build/scratch
+WORK=$(mktemp -d build/scratch/smoke.XXXXXX)
 DATA=$WORK/data
 BURSTS=3
 PID=

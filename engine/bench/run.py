@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs one full benchmark of Olly Engine and writes <results>/<name>.json and <name>.md.
 
-    bench/run.py --server /tmp/olly --tool /tmp/ollybench --data-dir /tmp/olly-bench \
+    bench/run.py --server build/olly --tool build/ollybench --data-dir build/scratch/bench \
         --name m1-100m --log-rows 100000000 --span-rows 20000000 --days 3
 
 Steps: load spans, load logs, settle and measure the disk, restart, every query once (cold), every

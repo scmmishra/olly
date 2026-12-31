@@ -31,7 +31,7 @@ Rules that save time:
 
 Other agents are editing other folders of the same package at the same time. A syntax error in any file blocks every `blood` command in that checkout, so do not develop in the main checkout.
 
-1. Make a private copy: `mkdir -p /tmp/olly-work && rm -rf /tmp/olly-work/<your-name> && cp -R /Users/shivammishra/scmmishra/olly/engine /tmp/olly-work/<your-name>`.
+1. Make a private copy: `rm -rf /Users/shivammishra/scmmishra/olly/.work/<your-name> && cp -R /Users/shivammishra/scmmishra/olly/engine /Users/shivammishra/scmmishra/olly/.work/<your-name>`.
 2. Work only in your own folder(s) inside the copy. Do not change `core/`, `package.blood` or another agent's folder. If you need a change in `core/` or a new package dependency, stop and say so in your final report; do not work around it silently.
 3. Test with `blood test <your folder>` and `blood check <your folder>` in the copy. Use `blood test --release <folder>` for slow tests.
 4. When your tests pass, copy your folder(s) into the main checkout (`cp -R`), then run `blood test <your folder>` there once. If it fails because of a syntax error in a file that is not yours, wait a minute and retry, up to five times.

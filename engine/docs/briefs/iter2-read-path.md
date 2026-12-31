@@ -49,13 +49,13 @@ If a target cannot be reached, say what you measured and what blocks it. Do not 
 
 ## How to work
 
-- Working copy: `/Users/shivammishra/scmmishra/olly/.work/iter2`. Create it with `cp -R /Users/shivammishra/scmmishra/olly/engine /Users/shivammishra/scmmishra/olly/.work/iter2`. Work only there. Do not edit the main checkout. Do not run `git` commands that change anything. The orchestrator merges and commits.
+- Working copy: `.work/iter2`. Create it with `cp -R engine .work/iter2` from the repository root. Work only there. Do not edit the main checkout. Do not run `git` commands that change anything. The orchestrator merges and commits.
 - You own every folder in the copy. `core/` may change if a phase needs it, but keep such changes small and list them in the report.
 - Scratch data and binaries go under `build/` in your copy. Never use `/tmp`.
 - One format version bump for the whole iteration: segment format 3. Old files need not be readable.
-- After each phase: run `blood test --release --timeout 600` (all 288 tests and your new ones must pass), run the benchmark, then save a snapshot: `tar -czf /Users/shivammishra/scmmishra/olly/.work/iter2-snapshots/phase<N>.tgz --exclude .blood --exclude build -C /Users/shivammishra/scmmishra/olly/.work iter2`. If you are cut off, the snapshot is what survives.
+- After each phase: run `blood test --release --timeout 600` (all 288 tests and your new ones must pass), run the benchmark, then save a snapshot: `tar -czf .work/iter2-snapshots/phase<N>.tgz --exclude .blood --exclude build -C .work iter2`. If you are cut off, the snapshot is what survives.
 - Benchmark: `blood build -o build/olly && blood build olly.bench.main -o build/ollybench`, then `python3 bench/run.py --server build/olly --tool build/ollybench --data-dir build/scratch/bench --name iter2-phase<N> --log-rows 10000000 --span-rows 2000000 --days 3 --seed 1`. It takes about two minutes. The data directory must be empty first. Use `seg/bench` and `query/bench` for the inner loops.
-- A profiling pass left prototypes you may read: `/Users/shivammishra/scmmishra/olly/.work/neon/engine/bench/proto.blood` and `profile.blood` (Bloom filters over real segments, a row group sort, a dense grid aggregation, integer distinct counts). They are experiments, not finished code. Do not copy them without tests.
+- A profiling pass left prototypes you may read: `.work/neon/engine/bench/proto.blood` and `profile.blood` (Bloom filters over real segments, a row group sort, a dense grid aggregation, integer distinct counts). They are experiments, not finished code. Do not copy them without tests.
 - Keep the code small. When a new path replaces an old one, delete the old one, its tests, its comments and its constants in the same phase. Update `docs/PLAN.md` section 8 and the layout comment in `seg/format.blood` so they describe what the code does.
 
 ## Phase 1: fetch only the rows asked for

@@ -1,6 +1,6 @@
 # Brief: hardening of the write path and the server (`store/`, `server/`, `api/`)
 
-Agent name: `harden`. Folders: `store/`, `wal/`, `server/`, `api/`, `engine/live.blood`. Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `/Users/shivammishra/scmmishra/olly/.work/harden`, copy your folders back when green). Other agents are changing `seg/` and `query/` at the same time; do not touch those. Read `SPEC.md` sections 3.3, 5 and 6, `docs/API.md` (sections 6 and 9 list the known gaps), `store/` (all of it, `state.blood` first for the lock order) and `server/`.
+Agent name: `harden`. Folders: `store/`, `wal/`, `server/`, `api/`, `engine/live.blood`. Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `.work/harden`, copy your folders back when green). Other agents are changing `seg/` and `query/` at the same time; do not touch those. Read `SPEC.md` sections 3.3, 5 and 6, `docs/API.md` (sections 6 and 9 list the known gaps), `store/` (all of it, `state.blood` first for the lock order) and `server/`.
 
 Each item below was found by review or by live testing. Fix them in this order. Every fix needs a test that fails without it. All existing tests must keep passing, including the crash sweeps (`blood test store --timeout 300`, and in a release build with many seeds for seeded tests).
 

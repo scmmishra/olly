@@ -1,6 +1,6 @@
 # Brief: query scaling and hardening (`query/`)
 
-Agent name: `tune-query`. Folder: `query/`. Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `/Users/shivammishra/scmmishra/olly/.work/tune-query`, copy `query/` back when green). Read all of `query/` and its tests, `docs/SEMANTICS.md`, and `engine/live.blood` (how the engine calls you). Another agent is changing encodings inside `seg/` at the same time; the reader API you call stays the same. The public entry points of `query/` must keep their signatures.
+Agent name: `tune-query`. Folder: `query/`. Read `docs/AGENT_BRIEF.md` first and follow it (private copy at `.work/tune-query`, copy `query/` back when green). Read all of `query/` and its tests, `docs/SEMANTICS.md`, and `engine/live.blood` (how the engine calls you). Another agent is changing encodings inside `seg/` at the same time; the reader API you call stays the same. The public entry points of `query/` must keep their signatures.
 
 The engine is correct against the oracle today. The goal now is that it stays fast at 100M rows (about 6100 row groups in about 100 segments) and that no query can exhaust memory. Keep every differential test passing; run them with many seeds in a release build before you copy back.
 

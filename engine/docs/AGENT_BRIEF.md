@@ -6,13 +6,13 @@ Read this whole file before you start. Then read the files it names.
 
 Olly Engine is a single-node telemetry (logs and traces) storage and query engine, written in Blood. The spec is `SPEC.md`. The architecture is `docs/PLAN.md` (section 8 overrides earlier sections). The exact query meaning is `docs/SEMANTICS.md`. The shared types are in `core/` (namespace `olly.core`): read `core/types.blood`, `core/rowbuf.blood`, `core/query.blood`, `core/eval.blood` and `core/core_tests.blood` first. They compile and pass, and they show working Blood style.
 
-The main checkout is `/Users/shivammishra/scmmishra/olly/engine`. It is one Blood package named `olly`. Each area has its own folder and namespace: `core/` = `olly.core`, `otlp/` = `olly.otlp`, `seg/` = `olly.seg`, `oracle/` = `olly.oracle`, and so on.
+The main checkout is the `engine/` folder of the repository. It is one Blood package named `olly`. A path that starts with `.work/` is relative to the repository root. Each area has its own folder and namespace: `core/` = `olly.core`, `otlp/` = `olly.otlp`, `seg/` = `olly.seg`, `oracle/` = `olly.oracle`, and so on.
 
 ## Blood
 
 Blood is pre-alpha (0.0.28) and you have not used it before. Do not guess syntax. Before you write code:
 
-1. Read the skill: `/Users/shivammishra/.local/share/mise/installs/github-anomalyco-blood/0.0.28/share/skill/SKILL.md`, then `references/language.md` and `references/traps.md` beside it. `references/errors.md` explains compiler error codes.
+1. Read the skill: `share/skill/SKILL.md` in the folder of your Blood install, then `references/language.md` and `references/traps.md` beside it. `references/errors.md` explains compiler error codes.
 2. Read the scout notes that match your task. They hold verified snippets, measured numbers and pitfalls: `docs/notes/storage.md` (files, sync, checksums, zstd, crash simulator), `docs/notes/codec.md` (protobuf, JSON, search, regex, maps, sorting, property tests), `docs/notes/server.md` (http server, shared state, tasks, signals; may not exist yet).
 3. Look things up with `blood guide <topic>`, `blood map --sig '<glob>'`, `blood show --docs <symbol>`.
 
@@ -31,7 +31,7 @@ Rules that save time:
 
 The main checkout must always compile, so do not develop in it.
 
-1. Make a private copy under `/Users/shivammishra/scmmishra/olly/.work/`. Your task's spec names the folder.
+1. Make a private copy under `.work/`. Your task's spec names the folder.
 2. Work only in the copy. Your spec says which folders you own. Do not add a package dependency without saying so in your final report.
 3. Test with `blood check` and `blood test <folder>` in the copy. Use `blood test --release <folder>` for slow tests.
 4. Leave the finished work in the copy. The orchestrator merges it into the main checkout and commits. Do not run `git` commands that change anything.

@@ -2,7 +2,7 @@ namespace olly.bench
 
 priv fn corpus(rows: u64) -> Corpus {
     let c = GenConfig { rows, start_ts: 1_767_139_200_000_000_000, span_ns: 3 * 86_400 * SECOND_NS, span_rows: rows }
-    Corpus { logs: Gen.new(1, c), spans: Gen.new(1, c), timeout_ms: 60_000, extra_ns: 0 }
+    Corpus { logs: Gen.new(1, c), spans: Gen.new(1, c), timeout_ms: 60_000 }
 }
 
 test "every query the driver makes parses" {
@@ -38,17 +38,6 @@ test "runs of one query differ" {
         }
         assert seen.len() >= 19
     }
-}
-
-test "extra time moves the end of whole-range queries only" {
-    let c = corpus(1_000_000)
-    let wide = Corpus { extra_ns: 5 * SECOND_NS, ..corpus(1_000_000) }
-    let (a, _) = c.query(QueryKind.ServiceNewest, 3)
-    let (b, _) = wide.query(QueryKind.ServiceNewest, 3)
-    assert b.start == a.start && b.end == a.end + 5 * SECOND_NS
-    let (x, _) = c.query(QueryKind.ServiceWindow, 3)
-    let (y, _) = wide.query(QueryKind.ServiceWindow, 3)
-    assert y.start == x.start && y.end == x.end && x.end - x.start == 30 * MINUTE_NS
 }
 
 /// How many of the first `n` rows of a stream match a query.

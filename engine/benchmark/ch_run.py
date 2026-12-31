@@ -4,8 +4,9 @@
     benchmark/ch_run.py --tool build/ollybench --name ch-10m --log-rows 10000000 --span-rows 2000000
 
 Steps: a sample through the OpenTelemetry Collector, direct insert of all spans and logs, wait for merges, measure
-the disk, restart with an empty page cache, every query once (cold), every query many times (hot), and the same while
-logs arrive at half the measured peak rate. It needs root, clickhouse-server under systemd, otelcol-contrib, and
+the disk, every query once after a restart with an empty page cache (cold, several rounds), every query many times
+(hot), and the same while logs arrive at a fixed rate (under load). Those logs are later than the time range of the
+queries, so every query reads the same rows in every step. It needs root, clickhouse-server under systemd, otelcol-contrib, and
 clickhouse-config.xml in /etc/clickhouse-server/config.d. It drops the databases `otel`, `otel_collector` and `stage`.
 """
 
@@ -25,9 +26,10 @@ import chlib
 from chlib import COLLECTOR_DB, DB, TABLES, Failed, say
 
 DAY = 86_400
-# As in bench/run.py: the data end this long before the load, and queries under load look this far past the data.
+# As in bench/run.py: the data end this long before the load.
 MARGIN_SECONDS = 600
-BACKGROUND_SECONDS = 4 * 3600
+# A form of a query that timed out this often in a phase is not run again in that phase.
+MAX_TIMEOUTS = 3
 # The background load repeats this many seconds of logs, moved in time, so that staging them stays short.
 BACKGROUND_LOOP = 60
 
@@ -45,15 +47,14 @@ def latencies(ms):
 class Background(threading.Thread):
     """Inserts staged log files at a fixed rate until it is stopped. Every pass moves the timestamps one loop on."""
 
-    def __init__(self, files, file_rows, base_ts, rate, conns):
+    def __init__(self, files, file_rows, shift, rate, conns):
         super().__init__(daemon=True)
         self.files, self.file_rows, self.rate, self.conns = files, file_rows, rate, conns
-        self.shift = int(time.time()) * 10**9 - base_ts
+        self.shift = shift
         self.statement = chlib.insert_statement(DB, "logs", shifted=True)
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.next = 0
-        self.rows = 0
         self.error = None
 
     def run(self):
@@ -78,8 +79,6 @@ class Background(threading.Thread):
                 client = chlib.Client(DB, {"param_shift": self.shift + loop * BACKGROUND_LOOP * 10**9})
                 client.insert_file(self.statement, self.files[i])
                 client.close()
-                with self.lock:
-                    self.rows += self.file_rows
         except Exception as e:  # noqa: BLE001 - reported by finish()
             self.error = e
             self.stopped.set()
@@ -89,7 +88,7 @@ class Background(threading.Thread):
         self.join(600)
         if self.error:
             raise Failed(f"the background load failed: {self.error}")
-        return {"rows_acked": self.rows, "seconds": round(self.seconds, 3), "rows_per_sec": round(self.rows / self.seconds, 1)}
+        return {"seconds": round(self.seconds, 3)}
 
 
 class Benchmark:
@@ -99,6 +98,8 @@ class Benchmark:
         self.base = os.path.join(opts.results_dir, opts.name)
         self.results = {}
         self.problems = []
+        # What the reader must know, but what is not a fault of the run.
+        self.notes = []
         span_seconds = int(opts.days * DAY)
         start = opts.start_ts or (int(time.time()) - MARGIN_SECONDS - span_seconds) * 10**9
         self.corpus = chlib.Corpus(opts.tool, opts.seed, opts.log_rows, opts.span_rows, start, span_seconds)
@@ -190,7 +191,7 @@ class Benchmark:
     def stage_background(self):
         """Logs of another seed for the load under the queries. Staged before the restart, so that it does not disturb a measurement."""
         o = self.opts
-        self.rate = int(self.results["load_logs"]["client"]["rows_per_sec"] * o.background_fraction)
+        self.rate = o.background_rate or int(self.results["load_logs"]["client"]["rows_per_sec"] * o.background_fraction)
         n = max(1, round(self.rate * BACKGROUND_LOOP / o.background_file_rows)) * o.background_file_rows
         say(f"staging {n:,} logs for the background load at {self.rate:,} rows/s")
         c = self.corpus
@@ -207,9 +208,20 @@ class Benchmark:
                             "secondary_index_bytes": int(index)}
         return found
 
+    def held(self):
+        """The rows in the tables, and those in the time range of the queries, which must not change."""
+        c = self.corpus
+        where = f"Timestamp >= {chlib.time_bound(c.start_ts)} AND Timestamp < {chlib.time_bound(c.start_ts + c.span_seconds * 10**9)}"
+        found = {}
+        for signal, name in TABLES.items():
+            in_range = chlib.value(f"SELECT count() FROM {DB}.{name} WHERE {where}")
+            found[signal] = {"rows": chlib.value(f"SELECT count() FROM {DB}.{name}"), "rows_in_range": in_range}
+            if in_range != c.size(signal):
+                self.problem(f"the queried range holds {in_range:,} {signal} rows instead of {c.size(signal):,}")
+        return found
+
     def restart(self):
-        say("restart with an empty page cache")
-        tables = self.disk()
+        """Restarts the server with an empty page cache. Returns the times."""
         started = time.monotonic()
         chlib.systemctl("stop", "clickhouse-server")
         stop = round(time.monotonic() - started, 3)
@@ -217,58 +229,107 @@ class Benchmark:
         started = time.monotonic()
         chlib.systemctl("start", "clickhouse-server")
         chlib.wait_ready()
-        ready = round(time.monotonic() - started, 3)
+        return {"stop": {"ok": True, "seconds": stop}, "seconds_until_ready": round(time.monotonic() - started, 3), "page_cache_dropped": True}
+
+    def cold(self):
+        """Several rounds. Each one restarts for every form, so that no form finds the pages another one has read."""
+        tables = self.disk()
+        rounds = []
+        for k in range(self.opts.cold_rounds):
+            say(f"every query once, cold, round {k + 1}")
+            restarted = self.restart()
+            if k == 0:
+                self.save_disk(tables, restarted)
+            found = self.queries(1, 0, lambda name: chlib.forms(name)[:1])
+            self.restart()
+            others = self.queries(1, 0, lambda name: chlib.forms(name)[-1:])
+            found["client"]["queries"] += [q for q in others["client"]["queries"] if len(chlib.forms(q["name"])) > 1]
+            rounds.append(found)
+        self.save("cold", {**chlib.merge_cold(rounds), "rows_held": self.held()})
+
+    def save_disk(self, tables, restarted):
         sizes = {"logs": (self.opts.log_rows, tables["otel_logs"]["bytes"]),
                  "traces": (self.opts.span_rows, tables["otel_traces"]["bytes"] + tables["otel_traces_trace_id_ts"]["bytes"])}
         total, count = sum(b for _, b in sizes.values()), sum(n for n, _ in sizes.values())
         self.save("restart", {
-            "stop": {"ok": True, "seconds": stop}, "seconds_until_ready": ready, "page_cache_dropped": True, "disk_bytes": total, "rows": count,
+            **restarted, "disk_bytes": total, "rows": count,
             "disk_bytes_per_row": round(total / count, 2), "tables": tables,
             "signals": {s: {"rows": n, "segment_bytes": b, "segment_bytes_per_row": round(b / n, 2)} for s, (n, b) in sizes.items()},
         })
 
-    def queries(self, what, runs, first_run, extra_seconds=0):
-        say(what)
-        asked = chlib.ask(self.corpus, runs, first_run, extra_seconds)
-        found = {}
-        client = chlib.Client(DB)
+    def queries(self, runs, first_run, chosen_forms):
+        """Runs every query `runs` times in each of its chosen forms."""
+        by_name = {}
+        for a in chlib.ask(self.corpus, runs, first_run):
+            by_name.setdefault(a.name, []).append(a)
+        found = []
+        client = chlib.QueryClient()
         client.value("SELECT 1")
         started = time.monotonic()
         with chlib.Sampler(chlib.server_pid()) as sampler:
-            for a in asked:
-                one = found.setdefault(a.name, {"suite": a.suite, "name": a.name, "runs": 0, "errors": 0, "ms": [], "results": []})
-                body = chlib.to_sql(a).encode()
-                one["runs"] += 1
-                sent = time.perf_counter()
-                try:
-                    reply = client.post(client.path, body)
-                except Failed as e:
-                    one["errors"] += 1
-                    self.problem(f"{a.name}, run {a.run}: {e}")
-                    continue
-                one["ms"].append((time.perf_counter() - sent) * 1e3)
-                one["results"].append(reply.count(b"\n"))
+            for name, asked in by_name.items():
+                found += [self.measure(client, asked, form) for form in chosen_forms(name)]
         client.close()
-        for one in found.values():
-            results = one.pop("results")
-            one["mean_results"] = round(sum(results) / len(results), 3) if results else 0
-            # Every one of these queries has an answer in this corpus, except the rare text in a small one.
-            one["empty_results"] = results.count(0)
-            one["ms"] = [round(x, 3) for x in one["ms"]]
-            one.update(latencies(one["ms"]))
-        return {"client": {"concurrency": 1, "seconds": round(time.monotonic() - started, 3), "queries": list(found.values())}, "server": sampler.report()}
+        return {"client": {"concurrency": 1, "seconds": round(time.monotonic() - started, 3), "queries": found}, "server": sampler.report()}
+
+    def measure(self, client, asked, form):
+        """All runs of one query in one form. A timeout is an error, and its latency is the time until the query was stopped."""
+        one = {"suite": asked[0].suite, "name": asked[0].name, "form": form, "runs": 0, "errors": 0, "timeouts": 0, "skipped": 0}
+        what = one["name"] + (f" ({form})" if form else "")
+        ms, results = [], []
+        for a in asked:
+            if one["timeouts"] == MAX_TIMEOUTS:
+                one["skipped"] = len(asked) - one["runs"]
+                self.notes.append(f"{what}: {one['skipped']} runs left out after {MAX_TIMEOUTS} timeouts")
+                break
+            body = chlib.to_sql(a, form).encode()
+            one["runs"] += 1
+            sent = time.perf_counter()
+            try:
+                reply = client.ask(body)
+            except chlib.TimedOut:
+                # Without the time that the cancellation took.
+                ms.append(chlib.QUERY_SECONDS * 1e3)
+                one["errors"] += 1
+                one["timeouts"] += 1
+                say(f"{what}, run {a.run}: stopped at the limit of {chlib.QUERY_SECONDS} s")
+            except Failed as e:
+                one["errors"] += 1
+                self.problem(f"{what}, run {a.run}: {e}")
+            else:
+                ms.append((time.perf_counter() - sent) * 1e3)
+                results.append(reply.count(b"\n"))
+        one["mean_results"] = round(sum(results) / len(results), 3) if results else 0
+        # Every one of these queries has an answer in this corpus, except the rare text in a small one.
+        one["empty_results"] = results.count(0)
+        return {**one, "ms": [round(x, 3) for x in ms], **latencies(ms)}
+
+    def hot(self):
+        o = self.opts
+        say(f"every query {o.runs} times, hot")
+        # One round to warm up, with the parameters of the cold run.
+        self.queries(1, 0, chlib.forms)
+        self.save("hot", {**self.queries(o.runs, 1, chlib.forms), "rows_held": self.held()})
 
     def under_load(self):
         o = self.opts
         say(f"background load at {self.rate:,} rows/s")
-        background = Background(self.background_files, o.background_file_rows, self.background.start_ts, self.rate, o.conns)
+        # The staged rows move to the present, which is after the queried range.
+        shift = chlib.background_start(self.results["config"]) * 10**9 - self.background.start_ts
+        background = Background(self.background_files, o.background_file_rows, shift, self.rate, o.conns)
         background.start()
         try:
             time.sleep(o.background_warmup)
-            found = self.queries(f"every query {o.load_runs} times, under load", o.load_runs, 1 + o.runs, BACKGROUND_SECONDS)
+            say(f"every query {o.load_runs} times, under load")
+            found = self.queries(o.load_runs, 1 + o.runs, chlib.forms)
         finally:
             report = background.finish()
         found["background"], found["background_target_rows_per_sec"] = report, self.rate
+        chlib.wait_for_merges(DB)
+        found["rows_held"] = self.held()
+        # A staged file holds one time slice, so only about `background_file_rows` rows.
+        report["rows_acked"] = found["rows_held"]["logs"]["rows"] - o.log_rows
+        report["rows_per_sec"] = round(report["rows_acked"] / report["seconds"], 1)
         if report["rows_per_sec"] < 0.9 * self.rate:
             self.problem(f"the background load reached only {report['rows_per_sec']:,.0f} of {self.rate:,} rows/s")
         self.save("under_load", found)
@@ -292,10 +353,8 @@ class Benchmark:
             self.load("logs")
             if not o.skip_under_load:
                 self.stage_background()
-            self.restart()
-            self.save("cold", self.queries("every query once, cold", 1, 0))
-            self.queries("warm up", 1, 0)
-            self.save("hot", self.queries(f"every query {o.runs} times, hot", o.runs, 1))
+            self.cold()
+            self.hot()
             if not o.skip_under_load:
                 self.under_load()
             if not o.keep_data:
@@ -304,6 +363,7 @@ class Benchmark:
             self.problems.append(f"the run stopped early: {e}")
             raise
         finally:
+            self.save("notes", self.notes)
             self.save("problems", self.problems)
 
 
@@ -336,6 +396,8 @@ def summary(r):
            "- `clickhouse-config.xml` lowers the log level and turns off trace_log, text_log and processors_profile_log. The query cache is off, which is the default.\n"]
     if r.get("problems"):
         out += ["## Problems\n"] + [f"- {p}" for p in r["problems"]] + [""]
+    if r.get("notes"):
+        out += ["## Notes\n"] + [f"- {n}" for n in r["notes"]] + [""]
     loads = [(s, r["load_" + s]) for s in ("traces", "logs") if "load_" + s in r]
     if loads:
         out += ["## Ingest, direct insert\n",
@@ -363,21 +425,30 @@ def summary(r):
         out += ["## Server during each phase\n",
                 table(["phase", "peak RSS MB", "mean RSS MB", "CPU seconds", "machine load, start and end"],
                       [[p, mb(u["peak_rss_bytes"]), mb(u["mean_rss_bytes"]), u["server_cpu_seconds"], " and ".join(map(str, u["machine_load_start_end"]))] for p, u in phases])]
-    steps = [{q["name"]: q for q in r.get(s, {}).get("client", {}).get("queries", [])} for s in ("cold", "hot", "under_load")]
+    steps = [{(q["name"], q["form"]): q for q in r.get(p, {}).get("client", {}).get("queries", [])} for p in ("cold", "hot", "under_load")]
     if any(steps):
         counts = [max((q["runs"] for q in d.values()), default=0) for d in steps]
         body = []
-        for name in dict.fromkeys(n for d in steps for n in d):
-            ones = [d.get(name, {}) for d in steps]
-            ms = [f"{q[k]:,.1f}" if k in q else "-" for q, keys in zip(ones, (["p50_ms"], ["p50_ms", "p95_ms", "p99_ms"], ["p50_ms", "p95_ms", "p99_ms"])) for k in keys]
+        for name, form in sorted(dict.fromkeys(k for d in steps for k in d), key=lambda k: list(dict.fromkeys(n for d in steps for n, _ in d)).index(k[0])):
+            ones = [d.get((name, form), {}) for d in steps]
+            first = (ones[0].get("rounds_ms") or [None])[0]
+            ms = [f"{first:,.1f}" if first is not None else "-"]
+            ms += [f"{q[k]:,.1f}" if k in q else "-" for q, keys in zip(ones, (["p50_ms"], ["p50_ms", "p95_ms", "p99_ms"], ["p50_ms", "p95_ms", "p99_ms"])) for k in keys]
             shown = next(q for q in (ones[1], ones[0], ones[2]) if q)
-            body.append([name] + ms + [f"{shown['mean_results']:,.0f}", sum(q.get("errors", 0) for q in ones), sum(q.get("empty_results", 0) for q in ones)])
-        out += ["## Query latency in ms\n", f"Runs per query: {counts[0]} cold, {counts[1]} hot, {counts[2]} under load. With fewer than 100 runs, p99 is the slowest run.\n",
-                table(["query", "cold", "hot p50", "hot p95", "hot p99", "load p50", "load p95", "load p99", "mean results", "errors", "empty"], body)]
+            body.append([name + (f", {form}" if form else "")] + ms + [f"{shown['mean_results']:,.0f}"]
+                        + [sum(q.get(k, 0) for q in ones) for k in ("errors", "timeouts", "empty_results")])
+        out += ["## Query latency in ms\n", f"Runs per query: {counts[0]} cold, each after its own restart, {counts[1]} hot, {counts[2]} under load. "
+                f"With fewer than 100 runs, p99 is the slowest run. A query is stopped after {chlib.QUERY_SECONDS} s and counts with that time.\n",
+                table(["query", "cold, first round", "cold median", "hot p50", "hot p95", "hot p99", "load p50", "load p95", "load p99", "mean results", "errors", "timeouts", "empty"], body)]
     if "under_load" in r:
         u = r["under_load"]
         out.append(f"Background load: {u['background']['rows_per_sec']:,.0f} rows/s reached, {u['background_target_rows_per_sec']:,} wanted. "
-                   f"It added {u['background']['rows_acked']:,} log lines by the end of the phase, so those queries read more data.\n")
+                   f"It added {u['background']['rows_acked']:,} log lines by the end of the phase. They are later than the range of the queries.\n")
+    held = [(p, r[p]["rows_held"]) for p in ("cold", "hot", "under_load") if p in r]
+    if held:
+        out += ["## Rows held at the end of each phase\n",
+                table(["phase", "logs", "logs in the queried range", "spans", "spans in the queried range"],
+                      [[p] + [f"{h[x][k]:,}" for x in ("logs", "traces") for k in ("rows", "rows_in_range")] for p, h in held])]
     return "\n".join(out)
 
 
@@ -396,8 +467,10 @@ def parse_args():
     p.add_argument("--conns", type=int, default=4, help="inserts at the same time")
     p.add_argument("--collector-fraction", type=float, default=0.05, help="part of the rows to send through the collector. 0 leaves it out")
     p.add_argument("--runs", type=int, default=30, help="runs of each query, hot")
+    p.add_argument("--cold-rounds", type=int, default=3, help="cold rounds. Each one runs every query once in each form, after a restart")
     p.add_argument("--load-runs", type=int, default=10, help="runs of each query under load")
     p.add_argument("--background-fraction", type=float, default=0.5, help="background load, as a part of the measured log insert rate")
+    p.add_argument("--background-rate", type=int, default=0, help="background load in rows per second. 0 means --background-fraction")
     p.add_argument("--background-file-rows", type=int, default=100_000, help="rows per insert of the background load")
     p.add_argument("--background-warmup", type=float, default=10)
     p.add_argument("--skip-under-load", action="store_true")
@@ -406,8 +479,8 @@ def parse_args():
     o = p.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", o.name):
         p.error("--name may hold letters, digits, dots, dashes and underscores")
-    if min(o.log_rows, o.span_rows, o.file_rows, o.background_file_rows) < 1 or o.days <= 0:
-        p.error("the numbers of rows and days must be more than 0")
+    if min(o.log_rows, o.span_rows, o.file_rows, o.background_file_rows, o.cold_rounds) < 1 or o.days <= 0 or o.background_rate < 0:
+        p.error("the numbers of rows, days and cold rounds must be more than 0")
     o.tool = os.path.abspath(o.tool)
     return o
 

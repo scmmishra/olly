@@ -115,8 +115,6 @@ pub struct QueryOpts {
     span_seconds: u64
     @cli.Command(help: "Time limit sent with each query", default: "60000")
     timeout_ms: u64
-    @cli.Command(help: "Extend whole-range queries this far past the time range, to cover rows of a running load", default: "0")
-    extra_seconds: u64
 }
 
 @derive(cli.Command)
@@ -240,12 +238,10 @@ priv fn run_query_command(o: QueryOpts) -> u8 needs { std.sys.Net, std.sys.Stdio
     in_range("--concurrency", o.concurrency, MAX_CONNS)?
     let span_rows = if o.span_rows == 0 { o.rows } else { o.span_rows }
     in_range("--span-rows", span_rows, MAX_ROWS)?
-    if o.extra_seconds > MAX_SPAN_SECONDS { fail ToolError { msg: "--extra-seconds must be at most $MAX_SPAN_SECONDS" } }
     let corpus = Corpus {
         logs: Gen.new(o.seed, stream_config(o.rows, span_rows, o.start_ts, o.span_seconds)?)
         spans: Gen.new(o.seed, stream_config(span_rows, span_rows, o.start_ts, o.span_seconds)?)
         timeout_ms: o.timeout_ms
-        extra_ns: o.extra_seconds.to_i64() * SECOND_NS
     }
     let plan = QueryPlan { target: Target.parse(o.url)?, runs: o.runs, first_run: o.first_run % MAX_ROWS, concurrency: o.concurrency }
     let report = run_queries(corpus, o.suite, plan)

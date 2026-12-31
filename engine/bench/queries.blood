@@ -59,8 +59,6 @@ pub struct Corpus {
     pub logs: Gen
     pub spans: Gen
     pub timeout_ms: u64
-    /// Queries over the whole range also cover this much after its end, to see rows of a load that is running.
-    pub extra_ns: i64
 }
 
 /// One request, ready to send.
@@ -189,7 +187,7 @@ pub fn Corpus.query(c: Corpus, kind: QueryKind, run: u64) -> (olly.core.Query, R
             if whole { req.spans = .Some(trace_len(c.spans.seed, t)) }
             if kind is .TraceEndpoint {
                 req.method = "GET"
-                req.path = "/trace/${std.enc.hex_str(id)}?start=${q.start}&end=${end + c.extra_ns}"
+                req.path = "/trace/${std.enc.hex_str(id)}?start=${q.start}&end=$end"
             }
             q.filter = olly.core.Filter.IdEq { field: olly.core.Field.TraceId, id }
         }
@@ -220,8 +218,6 @@ pub fn Corpus.query(c: Corpus, kind: QueryKind, run: u64) -> (olly.core.Query, R
             q.aggs.push(count())
         }
     }
-    // Windows were cut from the loaded range, and keep their ends.
-    if !(kind is .ServiceWindow || kind is .ServicePerMinuteHour) { q.end += c.extra_ns }
     if !(kind is .TraceEndpoint) { olly.api.query_to_json(q, mut req.body) }
     (q, req)
 }

@@ -9,9 +9,11 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CH_HOST, CH_PORT = "127.0.0.1", 8123
@@ -38,8 +40,19 @@ TYPES = {"Timestamp": "DateTime64(9)", "TraceFlags": "UInt8", "SeverityNumber": 
          "SpanKind": "LowCardinality(String)", "StatusCode": "LowCardinality(String)"}
 
 
+sys.path.insert(0, os.path.join(HERE, "..", "bench"))
+from run import background_start, measured, merge_cold  # noqa: E402,F401 - the rules that both runners share
+
+# The time limit of a query, the same that ollybench gives Olly.
+QUERY_SECONDS = 60
+
+
 class Failed(Exception):
     """A step could not be done. The message is for the user."""
+
+
+class TimedOut(Failed):
+    """A query passed its time limit."""
 
 
 def say(text):
@@ -51,10 +64,10 @@ def say(text):
 class Client:
     """One keep-alive connection."""
 
-    def __init__(self, database="default", settings=None):
+    def __init__(self, database="default", settings=None, timeout=3600):
         self.params = {"database": database, **(settings or {})}
         self.path = "/?" + urllib.parse.urlencode(self.params)
-        self.conn = http.client.HTTPConnection(CH_HOST, CH_PORT, timeout=3600, blocksize=1 << 20)
+        self.conn = http.client.HTTPConnection(CH_HOST, CH_PORT, timeout=timeout, blocksize=1 << 20)
 
     def close(self):
         self.conn.close()
@@ -64,10 +77,15 @@ class Client:
             self.conn.request("POST", path, body, headers or {})
             reply = self.conn.getresponse()
             data = reply.read()
+        except TimeoutError:
+            self.conn.close()
+            raise TimedOut(f"no answer within {self.conn.timeout} s") from None
         except (OSError, http.client.HTTPException) as e:
             self.conn.close()
             raise Failed(f"ClickHouse did not answer: {e!r}") from None
         # An error after the first bytes of the answer comes with status 200 and the message at the end.
+        if b"TIMEOUT_EXCEEDED" in data[-4000:]:
+            raise TimedOut("ClickHouse stopped the query at its time limit")
         if reply.status != 200 or b"DB::Exception" in data[-4000:]:
             raise Failed(f"ClickHouse: HTTP {reply.status}: {data[-1500:].decode(errors='replace').strip()}")
         return data
@@ -107,6 +125,40 @@ def rows(text):
 
 def value(text):
     return rows(text)[0][0]
+
+
+class QueryClient(Client):
+    """A connection for measured queries. Each one has a time limit, and does not run on after it."""
+
+    # The server gets some time to stop a query itself before the client gives up on it.
+    GRACE_SECONDS = 5
+    # Some work, such as reading a text index, may not notice that it was cancelled.
+    CANCEL_SECONDS = 600
+
+    def __init__(self):
+        super().__init__(DB, {"max_execution_time": QUERY_SECONDS}, QUERY_SECONDS + self.GRACE_SECONDS)
+
+    def ask(self, text):
+        query_id = str(uuid.uuid4())
+        try:
+            return self.post(f"{self.path}&query_id={query_id}", text)
+        except TimedOut:
+            self.cancel(query_id)
+            raise
+
+    def cancel(self, query_id):
+        """Stops a query and waits until it is gone, so that it does not slow down the next one."""
+        started = time.monotonic()
+        while value(f"SELECT count() FROM system.processes WHERE query_id = '{query_id}'") > 0:
+            if time.monotonic() - started > self.CANCEL_SECONDS:
+                raise Failed(f"a query still runs {self.CANCEL_SECONDS} s after it was cancelled")
+            try:
+                sql(f"KILL QUERY WHERE query_id = '{query_id}' ASYNC")
+            except Failed as e:
+                # It ended between the two statements.
+                if "NOTHING_TO_KILL" not in str(e):
+                    raise
+            time.sleep(0.2)
 
 
 def literal(s):
@@ -398,7 +450,7 @@ class Asked:
         self.suite, self.name, self.run, self.method, self.path, self.body = suite, name, run, method, path, body
 
 
-def ask(corpus, runs, first_run, extra_seconds=0):
+def ask(corpus, runs, first_run):
     """The exact requests `ollybench query` makes, in its order. It runs against a server that only takes notes."""
     seen = []
 
@@ -421,7 +473,7 @@ def ask(corpus, runs, first_run, extra_seconds=0):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     args = [corpus.tool, "query", "--url", f"http://127.0.0.1:{server.server_port}", "--runs", runs, "--first-run", first_run,
-            "--rows", corpus.log_rows, "--extra-seconds", extra_seconds] + corpus.stream_args()
+            "--rows", corpus.log_rows] + corpus.stream_args()
     # The tool exits with 1, because the empty answers lack rows it expects.
     out = subprocess.run([str(a) for a in args], capture_output=True, text=True)
     server.shutdown()
@@ -489,8 +541,8 @@ def condition(signal, f, newest):
     if arg[0] == "body":
         # The exporter indexes lower(Body). A condition must name that expression for the index to help.
         if op == "icontains" and newest:
-            # A scan from the newest row stops at the limit. At 10M rows it was 5 times faster than the index, but slower at p95 under load.
-            return f"Body ILIKE {like(wanted)}"
+            # A scan from the newest row stops at the limit. At 10M rows it was 5 times faster than the index. FORMS has the other way.
+            return f"Body ILIKE {like(wanted.lower())}"
         if op == "icontains":
             return f"lower(Body) LIKE {like(wanted.lower())}"
         if op == "contains":
@@ -535,9 +587,23 @@ def aggregate(signal, agg):
     raise Failed(f"no SQL for the aggregate {agg}")
 
 
-def to_sql(asked):
+# Queries with two reasonable forms that differ a lot in speed. The first form is the SQL that `question` gives.
+# The runner measures all forms, and compare.py uses the faster one of each phase.
+FORMS = {
+    "count_common_substring": {"text index": lambda q: q, "plain scan": lambda q: q + " SETTINGS use_skip_indexes = 0"},
+    "substring_in_token_newest_100": {"scan from the newest row": lambda q: q, "text index": lambda q: q.replace("Body ILIKE", "lower(Body) LIKE")},
+}
+ONLY_FORM = {None: lambda q: q}
+
+
+def forms(name):
+    """The names of the forms of a query. None when it has only one."""
+    return list(FORMS.get(name, ONLY_FORM))
+
+
+def to_sql(asked, form):
     """The same question as SQL. Answers are JSONCompactEachRow."""
-    return question(asked) + "\nFORMAT JSONCompactEachRow"
+    return FORMS.get(asked.name, ONLY_FORM)[form](question(asked)) + "\nFORMAT JSONCompactEachRow"
 
 
 def question(asked):

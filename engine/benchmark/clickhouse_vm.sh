@@ -5,7 +5,8 @@
 #
 #   engine/benchmark/clickhouse_vm.sh
 #
-# or, without a checkout:
+# It uses the engine folder it lies in, with or without git. So a copy of `engine/` on the machine is enough.
+# Without a checkout it clones OLLY_REF:
 #   curl -fsSL https://raw.githubusercontent.com/scmmishra/olly/main/engine/benchmark/clickhouse_vm.sh | bash
 #
 # It drops the ClickHouse databases `otel`, `otel_collector` and `stage`. Use a machine that has no other job.
@@ -21,6 +22,8 @@
 #   START_TS    start of the data, unix nanoseconds. Take config.start_ts of the Olly result to get
 #               exactly the same rows                  default: the data end 10 minutes ago
 #   MACHINE     description of the machine for the report
+#   BACKGROUND_ROWS_PER_SEC  logs per second that arrive during the queries under load. Use one value for both
+#               engines                                default: half of the measured direct insert rate
 #   CLICKHOUSE_VERSION, OTELCOL_VERSION                default 26.12.13.5 and 0.167.0
 #   ONLY_INSTALL=1   install and build, then stop
 #   EQUIVALENCE=1    first check on 1M logs and 200k spans that ClickHouse and Olly answer alike
@@ -36,6 +39,7 @@ OLLY_WORK=${OLLY_WORK:-$HOME/olly-bench}
 OLLY_REPO=${OLLY_REPO:-https://github.com/scmmishra/olly.git}
 OLLY_REF=${OLLY_REF:-main}
 START_TS=${START_TS:-0}
+BACKGROUND_ROWS_PER_SEC=${BACKGROUND_ROWS_PER_SEC:-0}
 export BLOOD_VERSION=${BLOOD_VERSION:-0.0.28}
 CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:-26.12.13.5}
 OTELCOL_VERSION=${OTELCOL_VERSION:-0.167.0}
@@ -77,16 +81,18 @@ if ! command -v blood >/dev/null; then
     curl -fsSL https://blood-lang.org/install.sh | sh
 fi
 
-CLONE=$OLLY_WORK/olly
-if [ -d "$CLONE/.git" ]; then git -C "$CLONE" fetch --quiet origin; else git clone --quiet "$OLLY_REPO" "$CLONE"; fi
-git -C "$CLONE" checkout --quiet --detach "$(git -C "$CLONE" rev-parse --verify --quiet "origin/$OLLY_REF" || echo "$OLLY_REF")"
-ENGINE=$CLONE/engine
-# The scripts next to this one, or those of the clone when it was piped into bash.
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
-[ -f "$HERE/ch_run.py" ] || HERE=$ENGINE/benchmark
-[ -f "$HERE/ch_run.py" ] || die "there is no ch_run.py next to this script or in the clone"
+if [ -n "$HERE" ] && [ -f "$HERE/ch_run.py" ] && [ -f "$HERE/../package.blood" ]; then
+    ENGINE=$(cd "$HERE/.." && pwd)
+else
+    CLONE=$OLLY_WORK/olly
+    if [ -d "$CLONE/.git" ]; then git -C "$CLONE" fetch --quiet origin; else git clone --quiet "$OLLY_REPO" "$CLONE"; fi
+    git -C "$CLONE" checkout --quiet --detach "$(git -C "$CLONE" rev-parse --verify --quiet "origin/$OLLY_REF" || echo "$OLLY_REF")"
+    ENGINE=$CLONE/engine
+    HERE=$ENGINE/benchmark
+fi
 
-say "building ollybench at $(git -C "$CLONE" rev-parse --short HEAD)"
+say "building ollybench in $ENGINE at $(git -C "$ENGINE" rev-parse --short HEAD 2>/dev/null || echo 'an unknown commit')"
 (cd "$ENGINE" && blood build olly.bench.main -o build/ollybench)
 
 say "starting ClickHouse"
@@ -112,7 +118,8 @@ status=0
 # RUN_ARGS holds several arguments, so it is split on purpose.
 # shellcheck disable=SC2086
 python3 "$HERE/ch_run.py" --tool "$ENGINE/build/ollybench" --results-dir "$OLLY_WORK/results" --name "$NAME" --machine "$MACHINE" \
-    --log-rows "$LOG_ROWS" --span-rows "$SPAN_ROWS" --days "$DAYS" --seed "$SEED" --start-ts "$START_TS" ${RUN_ARGS:-} || status=$?
+    --log-rows "$LOG_ROWS" --span-rows "$SPAN_ROWS" --days "$DAYS" --seed "$SEED" --start-ts "$START_TS" \
+    --background-rate "$BACKGROUND_ROWS_PER_SEC" ${RUN_ARGS:-} || status=$?
 
 if [ -f "$OLLY_WORK/results/$NAME.md" ]; then say "report"; cat "$OLLY_WORK/results/$NAME.md"; fi
 [ "$status" = 0 ] || die "the benchmark reported problems, see above"

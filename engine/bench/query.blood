@@ -19,11 +19,15 @@ priv struct Sample {
     /// Replies of 503 or 429 before the final one.
     busy: u64 = 0
     failed: bool = false
+    /// The server stopped the query at its time limit. Also counted as failed.
+    timed_out: bool = false
     /// The answer lacks rows that must be there.
     wrong: bool = false
 }
 
 priv const MAX_BUSY: u64 = 60
+/// The status of a query that passed its deadline.
+priv const HTTP_TIMEOUT: u16 = 408
 
 pub struct QueryReport {
     pub json: str
@@ -65,12 +69,18 @@ priv fn query_json(q: u64, samples: [Sample]) -> str {
     let ns: Vec<u64> = []
     let results: u64 = 0
     let failed: u64 = 0
+    let timeouts: u64 = 0
     let wrong: u64 = 0
     let busy: u64 = 0
     for s in samples {
         busy += s.busy
         if s.failed {
             failed += 1
+            if s.timed_out {
+                timeouts += 1
+                // The query took at least this long, so leaving it out would make the latencies look better.
+                ns.push(s.ns)
+            }
             continue
         }
         ns.push(s.ns)
@@ -82,9 +92,10 @@ priv fn query_json(q: u64, samples: [Sample]) -> str {
     o.text("name", QUERIES[q].name)
     o.int("runs", samples.len())
     o.int("errors", failed)
+    o.int("timeouts", timeouts)
     o.int("wrong_results", wrong)
     o.int("busy_retries", busy)
-    o.num("mean_results", per(results, ns.len()))
+    o.num("mean_results", per(results, samples.len() - failed))
     put_latency(mut o, mut ns)
     o.finish()
 }
@@ -140,6 +151,7 @@ priv fn run_one(q: u64, req: Request, mut conn: Conn, printed: std.sync.Atomic<b
             continue
         }
         if reply.status != 200 {
+            s.timed_out = reply.status == HTTP_TIMEOUT
             print_first(printed, "$name: HTTP ${reply.status}: ${excerpt(reply.body)}")
             return s
         }

@@ -211,8 +211,11 @@ def run(o):
         client = chlib.Client(chlib.DB)
         results = {}
         for asked in chlib.ask(corpus, o.runs, 0):
-            found = [json.loads(line) for line in client.run(chlib.to_sql(asked)).splitlines()]
-            results.setdefault(asked.name, []).append(compare(asked, olly.answer(asked), found))
+            answer = olly.answer(asked)
+            for form in chlib.forms(asked.name):
+                found = [json.loads(line) for line in client.run(chlib.to_sql(asked, form)).splitlines()]
+                name = asked.name + (f", {form}" if form else "")
+                results.setdefault(name, []).append(compare(asked, answer, found))
     for name, checks in results.items():
         wrong = [c[0] for c in checks if c[0]]
         problems += bool(wrong)

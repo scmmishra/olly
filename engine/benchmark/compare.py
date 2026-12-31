@@ -12,8 +12,18 @@ import math
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-STEPS = {"cold": "cold", "hot": "hot", "under_load": "under load"}
+from chlib import HERE, QUERY_SECONDS, measured
+
+STATES = {"cold": "cold", "hot": "hot", "under_load": "under load"}
+# The latency that a state is judged by. A cold query has one run per round, so there it is the median of the rounds.
+JUDGED = {"cold": "p50_ms", "hot": "p95_ms", "under_load": "p95_ms"}
+ITEMS = [
+    # item, suite, the times Olly must be faster, the most ms Olly may take
+    ("3C recent triage", "triage", 10, None),
+    ("3D full-text search", "search", 3, None),
+    ("3E trace lookup", "trace", 5, 20),
+    ("3F aggregation", "agg", 0.85, None),
+]
 
 
 def table(head, rows):
@@ -25,57 +35,230 @@ def verdict(ok):
     return "pass" if ok else "**FAIL**"
 
 
-def queries(result, step):
-    return {q["name"]: q for q in result.get(step, {}).get("client", {}).get("queries", [])}
-
-
 def usable(q):
-    return q is not None and q["runs"] > q["errors"] and not q.get("wrong_results")
+    return q is not None and measured(q) and not q.get("wrong_results")
 
 
-def pairs(olly, ch, step, suite):
-    """(name, Olly's query, ClickHouse's query) of a suite, for the queries that both engines answered."""
-    ours, theirs = queries(olly, step), queries(ch, step)
-    return [(n, q, theirs[n]) for n, q in ours.items() if q["suite"] == suite and usable(q) and usable(theirs.get(n))]
+def all_forms(result, state):
+    return result.get(state, {}).get("client", {}).get("queries", [])
+
+
+def queries(result, state):
+    """The queries of a state by name. Of a query with several forms, the one with the best judged latency."""
+    found = {}
+    for q in all_forms(result, state):
+        best = found.get(q["name"])
+        if best is None or (usable(q) and (not usable(best) or q[JUDGED[state]] < best[JUDGED[state]])):
+            found[q["name"]] = q
+    return found
 
 
 def times(x):
     return f"{x:,.2f}x" if x < 10 else f"{x:,.0f}x"
 
 
-def latency_gate(olly, ch, suite, steps, target, keep=lambda q: True):
-    """One row per query and step: how many times faster Olly is at p95. Returns the rows and the ratios."""
-    rows, ratios = [], []
-    for step in steps:
-        for name, a, b in pairs(olly, ch, step, suite):
-            ratio = b["p95_ms"] / max(a["p95_ms"], 0.001)
+def ms(q, key):
+    if not usable(q) or q.get(key) is None:
+        return "-"
+    return f"over {QUERY_SECONDS} s" if q[key] >= QUERY_SECONDS * 1e3 else f"{q[key]:,.1f}"
+
+
+def geometric_mean(ratios):
+    return math.exp(sum(map(math.log, ratios)) / len(ratios))
+
+
+def latency_item(olly, ch, item, suite, target, most_ms):
+    """The rows of the Gate 3 table and the detail section of one item."""
+    goal = f"{target}x faster" if target > 1 else f"at least {target}x the speed"
+    goal += f", and Olly below {most_ms} ms" if most_ms else ""
+    gate, detail, everything = [], [], []
+    for state, label in STATES.items():
+        ours, theirs = queries(olly, state), queries(ch, state)
+        # A state that only one engine ran has nothing to compare.
+        names = [n for n, q in {**theirs, **ours}.items() if q["suite"] == suite] if ours and theirs else []
+        ratios, passed = [], 0
+        for name in names:
+            a, b = ours.get(name), theirs.get(name)
+            if not (usable(a) and usable(b)):
+                detail.append([name, label, ms(a, JUDGED[state]), ms(b, JUDGED[state]), "-", "**no valid answer**"])
+                continue
+            ratio = b[JUDGED[state]] / max(a[JUDGED[state]], 0.001)
+            good = ratio >= target and (most_ms is None or a[JUDGED[state]] < most_ms)
             ratios.append(ratio)
-            rows.append([name, STEPS[step], f"{a['p95_ms']:,.1f}", f"{b['p95_ms']:,.1f}", times(ratio), verdict(ratio >= target and keep(a))])
-    return rows, ratios
+            passed += good
+            detail.append([name, label, ms(a, JUDGED[state]), ms(b, JUDGED[state]), times(ratio), verdict(good)])
+        everything.append((len(names), passed, ratios))
+        gate.append(gate_row(item, label, goal, *everything[-1]))
+    total = (sum(n for n, _, _ in everything), sum(p for _, p, _ in everything), [r for _, _, rs in everything for r in rs])
+    gate.append(gate_row(item, "all states", goal, *total))
+    if total[0] == total[1] and not all(n for n, _, _ in everything):
+        gate[-1][-1] = "incomplete"
+    return gate, [f"## {item}\n", f"Target: {goal}. Cold is the median of the rounds. Hot and under load are the p95.\n",
+                  table(["query", "state", "Olly ms", "ClickHouse ms", "ClickHouse / Olly", "result"], detail)]
 
 
-def section(title, target, rows, ratios, want):
-    out = [f"## {title}\n", f"Target: {target}\n"]
+def gate_row(item, state, goal, count, passed, ratios):
     if not ratios:
-        return out + ["No data.\n"], None
-    mean = math.exp(sum(map(math.log, ratios)) / len(ratios))
-    good = sum(r[-1] == "pass" for r in rows)
-    out += [table(["query", "state", "Olly p95 ms", "ClickHouse p95 ms", "ClickHouse / Olly", "result"], rows),
-            f"{good} of {len(rows)} rows pass. Geometric mean of the ratios: {times(mean)}, lowest {times(min(ratios))}. The item passes when every row passes.\n"]
-    return out, [f"{want}, every query and state", f"geometric mean {times(mean)}, lowest {times(min(ratios))}", verdict(good == len(rows))]
+        return [item, state, goal, "no data", "-", "-", "-"]
+    return [item, state, goal, times(geometric_mean(ratios)), times(min(ratios)), f"{passed} of {count}", verdict(passed == count)]
 
 
 def corpus_differences(a, b):
     return [f"{k}: Olly {a.get(k)}, ClickHouse {b.get(k)}" for k in ("seed", "log_rows", "span_rows", "span_seconds") if a.get(k) != b.get(k)]
 
 
-def added_rows(olly, ch):
-    """The queries under load read the rows that the background load has added, so a slow engine reads more of them."""
-    if not ("under_load" in olly and "under_load" in ch):
-        return ""
-    ours, theirs = (r["under_load"]["background"]["rows_acked"] for r in (olly, ch))
-    return (f" The phase lasts as long as the queries take. It added {ours:,} logs to Olly and {theirs:,} to ClickHouse, so the slower engine read more rows."
-            " For a comparison on equal data, use the hot times.")
+def background(olly, ch):
+    """What arrived during the phase under load, and the rows that each engine held after each phase."""
+    out = []
+    if "under_load" in olly and "under_load" in ch:
+        a, b = olly["under_load"], ch["under_load"]
+        out += ["## Background load\n",
+                table(["engine", "rows/s wanted", "rows/s reached", "rows added", "seconds"],
+                      [[n, f"{x['background_target_rows_per_sec']:,}", f"{x['background']['rows_per_sec']:,.0f}", f"{x['background']['rows_acked']:,}",
+                        f"{x['background']['seconds']:,.0f}"] for n, x in (("Olly", a), ("ClickHouse", b))])]
+        if a["background_target_rows_per_sec"] != b["background_target_rows_per_sec"]:
+            out.append("**The two background rates differ.**\n")
+    rows = []
+    for state, label in STATES.items():
+        for engine, result in (("Olly", olly), ("ClickHouse", ch)):
+            held = result.get(state, {}).get("rows_held")
+            if held:
+                rows.append([label, engine] + [f"{held[s][k]:,}" for s in ("logs", "traces") for k in ("rows", "rows_in_range")])
+    if rows:
+        out += ["## Rows held at the end of each phase\n", table(["phase", "engine", "logs", "logs in the queried range", "spans", "spans in the queried range"], rows)]
+    return out
+
+
+def answers(olly, ch):
+    """Compares the mean number of results. The two engines ran the same queries with the same parameters."""
+    same_start = olly["config"].get("start_ts") == ch["config"].get("start_ts")
+    different, count = [], 0
+    for state, label in STATES.items():
+        ours = queries(olly, state)
+        for name, q in queries(ch, state).items():
+            a = ours.get(name)
+            # After an error the means are over other runs.
+            if a and not a["errors"] and not q["errors"] and a["runs"] == q["runs"]:
+                count += 1
+                if abs(a["mean_results"] - q["mean_results"]) > 0.0011:
+                    different.append(f"- {name}, {label}: Olly {a['mean_results']:,}, ClickHouse {q['mean_results']:,}")
+    out = ["## Number of results\n", f"The mean number of results per query is equal for {count - len(different)} of {count} pairs of query and state.\n"]
+    if different:
+        out += different + ["" if same_start else "\nThe start times differ, so the number of minute groups can differ.\n"]
+    return out
+
+
+def left_out(olly, ch):
+    out = []
+    for engine, result in (("Olly", olly), ("ClickHouse", ch)):
+        for state, label in STATES.items():
+            for q in all_forms(result, state):
+                bad = {k: q.get(k, 0) for k in ("timeouts", "errors", "wrong_results", "skipped")}
+                if any(bad.values()):
+                    out.append([engine, q["name"], q.get("form") or "-", label, q["runs"], bad["timeouts"], bad["errors"] - bad["timeouts"], bad["wrong_results"], bad["skipped"]])
+    if not out:
+        return ["## Timeouts and errors\n", "None.\n"]
+    return ["## Timeouts and errors\n", f"A query is stopped after {QUERY_SECONDS} s. It counts with that time in the latencies.\n",
+            table(["engine", "query", "form", "state", "runs", "timeouts", "other errors", "wrong results", "runs left out"], out)]
+
+
+def forms_section(ch):
+    rows = []
+    for state, label in STATES.items():
+        best = queries(ch, state)
+        for q in all_forms(ch, state):
+            if q.get("form"):
+                rows.append([q["name"], label, q["form"], ms(q, "p50_ms"), ms(q, "p95_ms"), "yes" if best[q["name"]] is q else ""])
+    if not rows:
+        return []
+    rows.sort(key=lambda r: r[0])
+    return ["## Forms of the ClickHouse queries\n", "Two queries have two reasonable forms in SQL. ClickHouse ran both. This comparison uses the faster one of each state.\n",
+            table(["query", "state", "form", "p50 ms", "p95 ms", "used"], rows)]
+
+
+def every_query(olly, ch):
+    rows = []
+    ours, theirs = ({s: queries(r, s) for s in STATES} for r in (olly, ch))
+    for name in dict.fromkeys(n for side in (ours, theirs) for s in STATES for n in side[s]):
+        row = [name]
+        for state, keys in (("cold", ("p50_ms",)), ("hot", ("p50_ms", "p95_ms")), ("under_load", ("p50_ms", "p95_ms"))):
+            p, q = ours[state].get(name), theirs[state].get(name)
+            for key in keys:
+                row += [ms(p, key), ms(q, key)]
+        for state in STATES:
+            p, q = ours[state].get(name), theirs[state].get(name)
+            row.append(times(q["p50_ms"] / max(p["p50_ms"], 0.001)) if usable(p) and usable(q) else "-")
+        rows.append(row)
+    first = []
+    for name in ours["cold"]:
+        p, q = ours["cold"][name], theirs["cold"].get(name)
+        if q and "rounds_ms" in p and "rounds_ms" in q:
+            first.append([name] + [" / ".join("-" if v is None else f"{v:,.1f}" for v in x["rounds_ms"]) for x in (p, q)])
+    out = ["## Every query, in ms\n", "O is Olly and C is ClickHouse. Cold is the median of the rounds.\n",
+           table(["query", "cold O", "cold C", "hot p50 O", "hot p50 C", "hot p95 O", "hot p95 C", "load p50 O", "load p50 C", "load p95 O", "load p95 C",
+                  "cold C / O", "hot p50 C / O", "load p50 C / O"], rows)]
+    if first:
+        out += ["## Every cold round, in ms\n", "The first value is the first round. The first query after a start also pays the one-off costs of the start.\n",
+                table(["query", "Olly", "ClickHouse"], first)]
+    return out
+
+
+def ingest(olly, ch):
+    rows = []
+    for signal in ("logs", "traces"):
+        ours = olly.get("load_" + signal)
+        if not ours:
+            continue
+        rate, cpu = ours["client"]["rows_per_sec"], ours["server_cpu_us_per_row"]
+        through = ch.get("collector", {}).get(signal)
+        if through:
+            faster, share = rate / through["rows_per_sec"], cpu / through["cpu_us_per_row"]
+            rows.append([signal, "OTLP through the collector", f"{rate:,.0f}", f"{through['rows_per_sec']:,.0f}", faster, cpu, through["cpu_us_per_row"],
+                         f"{share:.0%}", "2.5x rows/s, or 40% of the CPU per row", faster >= 2.5 or share <= 0.4])
+        direct = ch.get("load_" + signal)
+        if direct:
+            faster = rate / direct["client"]["rows_per_sec"]
+            rows.append([signal, "direct Native insert", f"{rate:,.0f}", f"{direct['client']['rows_per_sec']:,.0f}", faster, cpu, direct["server_cpu_us_per_row"],
+                         f"{cpu / direct['server_cpu_us_per_row']:.0%}", "1.2x rows/s", faster >= 1.2])
+    if not rows:
+        return [], []
+    gate = [gate_row("3A ingest", "load", "2.5x the collector path (or 40% of its CPU), 1.2x direct insert", len(rows), sum(r[-1] for r in rows), [r[4] for r in rows])]
+    return gate, ["## 3A ingest\n",
+                  table(["signal", "ClickHouse path", "Olly rows/s", "ClickHouse rows/s", "Olly / ClickHouse", "Olly CPU us/row", "ClickHouse CPU us/row", "Olly CPU share", "target", "result"],
+                        [r[:4] + [times(r[4])] + r[5:9] + [verdict(r[9])] for r in rows]),
+                  "Olly takes OTLP itself in every row. CPU per row includes the work after the load, and the collector where there is one. "
+                  "The CPU of the load generator is in neither number, but it shares the cores.\n"]
+
+
+def disk(olly, ch):
+    if "restart" not in olly or "restart" not in ch:
+        return [], []
+    x, y = olly["restart"], ch["restart"]
+    rows = [["everything", x["disk_bytes"], y["disk_bytes"], x["disk_bytes_per_row"], y["disk_bytes_per_row"]]]
+    for signal in ("logs", "traces"):
+        p, q = x["signals"][signal], y["signals"][signal]
+        rows.append([signal, p["segment_bytes"], q["segment_bytes"], p["segment_bytes_per_row"], q["segment_bytes_per_row"]])
+    plain = sum(t["bytes"] - t["secondary_index_bytes"] for t in y["tables"].values())
+    share = rows[0][1] / rows[0][2]
+    gate = [["3B disk", "after the load", "at most 50% of ClickHouse", f"{share:.0%}", "-", "-", verdict(share <= 0.5)]]
+    return gate, ["## 3B disk\n", "Target: at most 50% of ClickHouse.\n",
+                  table(["data", "Olly MB", "ClickHouse MB", "Olly bytes/row", "ClickHouse bytes/row", "Olly / ClickHouse", "result"],
+                        [[n, f"{a / 1e6:,.0f}", f"{b / 1e6:,.0f}", c, d, f"{a / b:.0%}", verdict(a / b <= 0.5)] for n, a, b, c, d in rows]),
+                  f"Olly: the whole data folder. ClickHouse: active parts of the data tables, without its system tables. Without its secondary indexes ClickHouse uses {plain / 1e6:,.0f} MB.\n"]
+
+
+def memory(olly, ch):
+    gate, rows = [], []
+    for phase in ("load_traces", "load_logs", *STATES):
+        if phase in olly and phase in ch:
+            p, q = olly[phase]["server"], ch[phase]["server"]
+            share = p["peak_rss_bytes"] / q["peak_rss_bytes"]
+            rows.append([STATES.get(phase, phase), f"{p['peak_rss_bytes'] / 1e6:,.0f}", f"{q['peak_rss_bytes'] / 1e6:,.0f}", f"{p['mean_rss_bytes'] / 1e6:,.0f}",
+                         f"{q['mean_rss_bytes'] / 1e6:,.0f}", f"{share:.0%}", verdict(share <= 0.5)])
+            if phase in STATES:
+                gate.append(["3G memory", STATES[phase], "at most 50% of the peak RSS", f"{share:.0%}", "-", "-", verdict(share <= 0.5)])
+    return gate, ["## 3G memory\n", "Target: peak RSS at most 50% of ClickHouse. The spec asks for it during ingest with queries, which is the state under load.\n",
+                  table(["phase", "Olly peak RSS MB", "ClickHouse peak RSS MB", "Olly mean RSS MB", "ClickHouse mean RSS MB", "Olly / ClickHouse, peak", "result"], rows)]
 
 
 def compare(olly, ch, o):
@@ -92,101 +275,16 @@ def compare(olly, ch, o):
             f"- {o.machines}",
             "- " + ("Both runs used the same start time, so the rows are identical." if a.get("start_ts") == b.get("start_ts") else
                     "The start times differ, so the same rows lie at other wall clock times. The number of minute groups can differ a little."),
-            "- Under load, each engine takes half of its own measured peak insert rate, so the background rates differ." + added_rows(olly, ch),
             "- See README.md for the known differences in fairness.\n"]
     for name, result in (("Olly", olly), ("ClickHouse", ch)):
         out += [f"- Problem in the {name} run: {p}" for p in result.get("problems", [])]
-    gates, body = [], []
-
-    # 3A
-    rows, results = [], []
-    for signal in ("logs", "traces"):
-        ours = olly.get("load_" + signal)
-        if not ours:
-            continue
-        rate, cpu = ours["client"]["rows_per_sec"], ours["server_cpu_us_per_row"]
-        through = ch.get("collector", {}).get(signal)
-        if through:
-            faster, share = rate / through["rows_per_sec"], cpu / through["cpu_us_per_row"]
-            results.append(faster >= 2.5 or share <= 0.4)
-            rows.append([signal, "OTLP through the collector", f"{rate:,.0f}", f"{through['rows_per_sec']:,.0f}", times(faster), cpu, through["cpu_us_per_row"],
-                         f"{share:.0%}", "2.5x rows/s, or 40% of the CPU per row", verdict(results[-1])])
-        direct = ch.get("load_" + signal)
-        if direct:
-            faster = rate / direct["client"]["rows_per_sec"]
-            results.append(faster >= 1.2)
-            rows.append([signal, "direct Native insert", f"{rate:,.0f}", f"{direct['client']['rows_per_sec']:,.0f}", times(faster), cpu, direct["server_cpu_us_per_row"],
-                         f"{cpu / direct['server_cpu_us_per_row']:.0%}", "1.2x rows/s", verdict(results[-1])])
-    if rows:
-        body += ["## 3A. Ingest\n", table(["signal", "ClickHouse path", "Olly rows/s", "ClickHouse rows/s", "Olly / ClickHouse", "Olly CPU us/row", "ClickHouse CPU us/row",
-                                             "Olly CPU share", "target", "result"], rows),
-                 "Olly takes OTLP itself in every row. CPU per row includes the work after the load, and the collector where there is one. "
-                 "The CPU of the load generator is in neither number, but it shares the 4 cores.\n"]
-        gates.append(["3A ingest", "2.5x the collector path (or 40% of its CPU) and 1.2x direct insert", ", ".join(r[4] for r in rows), verdict(all(results))])
-
-    # 3B
-    if "restart" in olly and "restart" in ch:
-        x, y = olly["restart"], ch["restart"]
-        rows = [["everything", f"{x['disk_bytes'] / 1e6:,.0f}", f"{y['disk_bytes'] / 1e6:,.0f}", x["disk_bytes_per_row"], y["disk_bytes_per_row"], x["disk_bytes"] / y["disk_bytes"]]]
-        for signal in ("logs", "traces"):
-            p, q = x["signals"][signal], y["signals"][signal]
-            rows.append([signal, f"{p['segment_bytes'] / 1e6:,.0f}", f"{q['segment_bytes'] / 1e6:,.0f}", p["segment_bytes_per_row"], q["segment_bytes_per_row"], p["segment_bytes"] / q["segment_bytes"]])
-        plain = sum(t["bytes"] - t["secondary_index_bytes"] for t in y["tables"].values())
-        body += ["## 3B. Disk\n", "Target: at most 50% of ClickHouse.\n",
-                 table(["data", "Olly MB", "ClickHouse MB", "Olly bytes/row", "ClickHouse bytes/row", "Olly / ClickHouse", "result"], [r[:-1] + [f"{r[-1]:.0%}", verdict(r[-1] <= 0.5)] for r in rows]),
-                 f"Olly: the whole data folder. ClickHouse: active parts of the data tables, without its system tables. Without its secondary indexes ClickHouse uses {plain / 1e6:,.0f} MB.\n"]
-        gates.append(["3B disk", "at most 50%", f"{rows[0][-1]:.0%}", verdict(rows[0][-1] <= 0.5)])
-
-    # 3C to 3F
-    for title, target, want, suite, steps, ratio, keep in (
-            ("3C. Recent triage", "p95 at least 10x faster.", "10x faster p95", "triage", ("hot", "under_load"), 10, lambda q: True),
-            ("3D. Full-text search", "p95 at least 3x faster, on uncached data and under load. Cold is one run per query. The hot times are in the last table.", "3x faster p95",
-             "search", ("cold", "under_load"), 3, lambda q: True),
-            ("3E. Trace lookup", "p95 at least 5x faster, and Olly below 20 ms.", "5x faster p95 and below 20 ms", "trace", ("hot", "under_load"), 5, lambda q: q["p95_ms"] < 20),
-            ("3F. Aggregation", "at least 0.85x the speed of ClickHouse at p95. Faster than the 1.2x of the spec also passes.", "0.85x p95 or better", "agg", ("hot", "under_load"), 0.85, lambda q: True)):
-        rows, ratios = latency_gate(olly, ch, suite, steps, ratio, keep)
-        text, gate = section(title, target, rows, ratios, want)
-        body += text
-        gates.append([title.replace(". ", " ").lower().replace(title[:2].lower(), title[:2], 1)] + gate if gate else [title, want, "no data", "-"])
-
-    # 3G
-    rows = []
-    for phase in ("load_traces", "load_logs", "cold", "hot", "under_load"):
-        if phase in olly and phase in ch:
-            p, q = olly[phase]["server"], ch[phase]["server"]
-            rows.append([phase, f"{p['peak_rss_bytes'] / 1e6:,.0f}", f"{q['peak_rss_bytes'] / 1e6:,.0f}", f"{p['mean_rss_bytes'] / 1e6:,.0f}", f"{q['mean_rss_bytes'] / 1e6:,.0f}",
-                         f"{p['peak_rss_bytes'] / q['peak_rss_bytes']:.0%}"])
-    if rows:
-        body += ["## 3G. Memory\n", "Target: peak RSS during ingest with queries (`under_load`) at most 50% of ClickHouse.\n",
-                 table(["phase", "Olly peak RSS MB", "ClickHouse peak RSS MB", "Olly mean RSS MB", "ClickHouse mean RSS MB", "Olly / ClickHouse, peak"], rows)]
-    if "under_load" in olly and "under_load" in ch:
-        share = olly["under_load"]["server"]["peak_rss_bytes"] / ch["under_load"]["server"]["peak_rss_bytes"]
-        body.append(f"Background load: Olly {olly['under_load']['background']['rows_per_sec']:,.0f} rows/s, ClickHouse {ch['under_load']['background']['rows_per_sec']:,.0f} rows/s.\n")
-        gates.append(["3G memory", "at most 50% of peak RSS under load", f"{share:.0%}", verdict(share <= 0.5)])
-
-    # every query
-    rows, skipped = [], []
-    ours, theirs = ({s: queries(r, s) for s in STEPS} for r in (olly, ch))
-    for name in dict.fromkeys(n for side in (ours, theirs) for s in STEPS for n in side[s]):
-        row = [name]
-        for step, keys in (("cold", ("p50_ms",)), ("hot", ("p50_ms", "p95_ms")), ("under_load", ("p50_ms", "p95_ms"))):
-            p, q = ours[step].get(name), theirs[step].get(name)
-            for key in keys:
-                row += [f"{p[key]:,.1f}" if usable(p) else "-", f"{q[key]:,.1f}" if usable(q) else "-"]
-            if not (usable(p) and usable(q)):
-                skipped.append(f"{name}, {STEPS[step]}: " + ("Olly" if not usable(p) else "ClickHouse") + " has no valid answer")
-        p, q = ours["hot"].get(name), theirs["hot"].get(name)
-        if p and q:
-            row += [f"{q['p50_ms'] / max(p['p50_ms'], 0.001):,.1f}x", f"{p['mean_results']:,.1f}", f"{q['mean_results']:,.1f}"]
-        else:
-            row += ["-"] * 3
-        rows.append(row)
-    body += ["## Every query, in ms\n", "O is Olly and C is ClickHouse. The mean number of results of the hot runs is a check that both engines answered the same question.\n",
-             table(["query", "cold O", "cold C", "hot p50 O", "hot p50 C", "hot p95 O", "hot p95 C", "load p50 O", "load p50 C", "load p95 O", "load p95 C",
-                    "hot p50, C / O", "results O", "results C"], rows)]
-    if skipped:
-        body += ["Queries left out:\n"] + [f"- {s}" for s in skipped] + [""]
-    out += ["## Gate 3\n", table(["item", "target", "measured", "result"], gates)] + body
+    parts = [ingest(olly, ch), disk(olly, ch)] + [latency_item(olly, ch, *item) for item in ITEMS] + [memory(olly, ch)]
+    out += ["", "## Gate 3\n",
+            table(["item", "state", "target", "measured (geometric mean)", "lowest", "passed", "result"], [row for gate, _ in parts for row in gate]),
+            "The rule is strict: every query must reach the target. The ratios say how many times faster Olly is. The disk and memory rows show Olly's share of ClickHouse.\n"]
+    out += background(olly, ch) + left_out(olly, ch) + every_query(olly, ch) + forms_section(ch) + answers(olly, ch)
+    for _, detail in parts:
+        out += detail
     return "\n".join(out), bool(different)
 
 

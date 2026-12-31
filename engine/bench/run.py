@@ -5,14 +5,16 @@
         --name m1-100m --log-rows 100000000 --span-rows 20000000 --days 3
 
 Steps: load spans, load logs, settle and measure the disk, restart, every query once (cold), every
-query many times (hot), and the same again while logs arrive at half the measured peak rate.
+query many times (hot), and the same again while logs arrive at a fixed rate (under load). The cold step has
+several rounds, each with its own restart. The rows that arrive under load are later than the time range of the
+queries, so every query reads the same rows in every step.
 
 Each step saves its results at once. A `--skip-*` flag leaves a step out and keeps what an earlier run
 with the same --name saved for it. With --skip-load the data in --data-dir is used, together with the
 seed, the sizes and the time range in the results file.
 
 Try it without the server: --server bench/fake_server.py. Its canned answers have the wrong number of
-spans, so the trace queries are reported as wrong.
+spans and rows, so the trace queries and the row counts are reported as wrong.
 """
 
 import argparse
@@ -40,6 +42,10 @@ MARGIN_SECONDS = 600
 GAUGES = ["memtable_rows", "memtable_bytes", "frozen_generations", "segments", "segment_bytes", "wal_bytes", "active_queries"]
 
 
+# The counters of a query that add up over the rounds of the cold step.
+COUNTERS = ["runs", "errors", "timeouts", "wrong_results", "empty_results", "busy_retries", "skipped"]
+
+
 class Failed(Exception):
     """A step could not be done. The message is for the user."""
 
@@ -61,6 +67,31 @@ def cpu_seconds(text):
     for part in clock.split(":"):
         total = total * 60 + float(part)
     return total + int(days or 0) * DAY
+
+
+def measured(q):
+    """Whether a query has a latency. A timeout has one: the time until it was stopped."""
+    return q["runs"] > q["errors"] - q.get("timeouts", 0)
+
+
+def merge_cold(rounds):
+    """One result from the cold rounds. Each round holds the same queries in the same order, with one run of each."""
+    queries = []
+    for same in zip(*(r["client"]["queries"] for r in rounds), strict=True):
+        one = {k: v for k, v in same[0].items() if not k.endswith("_ms") and k != "ms"}
+        one.update({k: sum(q[k] for q in same) for k in COUNTERS if k in one})
+        one["rounds_ms"] = [q["p50_ms"] if measured(q) else None for q in same]
+        ms = sorted(v for v in one["rounds_ms"] if v is not None)
+        if ms:
+            one["p50_ms"] = ms[(len(ms) - 1) // 2]
+        queries.append(one)
+    # The usage is that of the round with the highest peak.
+    return {"client": {"rounds": len(rounds), "queries": queries}, "server": max((r["server"] for r in rounds), key=lambda u: u.get("peak_rss_bytes", 0))}
+
+
+def background_start(config):
+    """Start of the background rows in unix seconds: now, but never inside the time range of the queries."""
+    return max(int(time.time()), config["start_ts"] // 10**9 + config["span_seconds"] + 60)
 
 
 def segment_bytes(data_dir, sig):
@@ -159,12 +190,14 @@ class Server:
         self.log_path = log_path
         self.proc = None
         self.url = None
+        # Start of the data. The server must accept rows this old.
+        self.start_ts = None
 
     def start(self):
         """Starts the server and returns the seconds until it is ready."""
         port = free_port()
         self.url = f"http://127.0.0.1:{port}"
-        lookback = int((self.opts.days + 2) * DAY)
+        lookback = int(time.time() - self.start_ts / 1e9) + 2 * DAY
         cmd = [self.opts.server, "--data-dir", self.opts.data_dir, "--listen", f"127.0.0.1:{port}", "--lookback", str(lookback)]
         cmd += ["--shutdown-timeout", str(self.opts.shutdown_timeout)] + self.opts.server_arg
         say("start " + " ".join(cmd))
@@ -186,6 +219,12 @@ class Server:
     def stats(self):
         with urllib.request.urlopen(self.url + "/stats", timeout=30) as reply:
             return json.load(reply)
+
+    def count(self, sig, start, end):
+        body = json.dumps({"signal": sig, "start": start, "end": end, "aggs": [{"fn": "count"}]}).encode()
+        req = urllib.request.Request(self.url + "/query", body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as reply:
+            return int(json.load(reply)["groups"][0]["values"][0])
 
     def settle(self):
         """Waits until nothing is waiting for a flush or a merge. Returns the last stats."""
@@ -310,6 +349,7 @@ class Benchmark:
                 raise Failed(f"--skip-load needs the results of the load in {self.path}")
             say("using the seed, the sizes and the time range of the earlier load")
             self.config = self.results["config"]
+            self.server.start_ts = self.config["start_ts"]
             opts.days = self.config["days"]
             return
         if os.path.isdir(opts.data_dir) and os.listdir(opts.data_dir):
@@ -322,10 +362,11 @@ class Benchmark:
         self.results = {}
         self.config = {
             "name": opts.name, "seed": opts.seed, "log_rows": opts.log_rows, "span_rows": opts.span_rows, "days": opts.days,
-            "span_seconds": span_seconds, "start_ts": (int(time.time()) - MARGIN_SECONDS - span_seconds) * 10**9,
+            "span_seconds": span_seconds, "start_ts": opts.start_ts or (int(time.time()) - MARGIN_SECONDS - span_seconds) * 10**9,
             "server_args": opts.server_arg, "batch": opts.batch, "conns": opts.conns, "format": opts.format, "encoding": opts.encoding,
             "machine": {"platform": platform.platform(), "cpus": os.cpu_count()}, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
+        self.server.start_ts = self.config["start_ts"]
         self.save("config", self.config)
 
     def stream_args(self):
@@ -349,12 +390,24 @@ class Benchmark:
             "settle": sampler.report(), "server_cpu_us_per_row": round(cpu * 1e6 / acked, 3),
         })
 
+    def held(self):
+        """The rows in the server, and those in the time range of the queries, which must not change."""
+        c = self.config
+        start, end = c["start_ts"], c["start_ts"] + c["span_seconds"] * 10**9
+        found = {}
+        for sig, loaded in (("logs", c["log_rows"]), ("traces", c["span_rows"])):
+            in_range = self.server.count(sig, start, end)
+            found[sig] = {"rows": self.server.count(sig, 0, end + 10**9 * 365 * DAY), "rows_in_range": in_range}
+            if in_range != loaded:
+                self.problem(f"the queried range holds {in_range:,} {sig} rows instead of {loaded:,}")
+        return found
+
     def describe(self):
         out = subprocess.run(self.tool("describe", "--rows", 100_000, "--total-rows", self.config["log_rows"]), capture_output=True, text=True)
         self.save("corpus", self.read_tool("describe", out.returncode, out.stdout, out.stderr))
 
     def restart(self):
-        """Stops and starts the server, drops the page cache when allowed, and measures the disk."""
+        """Stops and starts the server and drops the page cache when allowed. Returns what it saw."""
         stopped = self.server.stop()
         if not stopped["ok"]:
             self.problem(f"the server did not stop cleanly: {stopped}")
@@ -362,17 +415,20 @@ class Benchmark:
         purged = self.purge()
         ready = self.server.start()
         stats = self.server.settle()
+        return {"stop": stopped, "seconds_until_ready": ready, "page_cache_dropped": purged, "disk_bytes_while_stopped": bytes_stopped, "stats": stats}
+
+    def measure_disk(self, restarted):
+        """The disk size after a restart, when nothing waits for a flush."""
         size = disk_bytes(self.opts.data_dir)
         acked = {sig: self.results["load_" + sig]["client"]["rows_acked"] for sig in ("traces", "logs") if "load_" + sig in self.results}
         rows = sum(acked.values())
         signals = {sig: {"rows": n, "segment_bytes": segment_bytes(self.opts.data_dir, sig)} for sig, n in acked.items()}
         for one in signals.values():
             one["segment_bytes_per_row"] = round(one["segment_bytes"] / max(one["rows"], 1), 2)
-        if stats["memtable_rows"] > 0:
-            self.problem(f"{stats['memtable_rows']} rows are still in memory after the restart, so the segment sizes leave them out")
+        if restarted["stats"]["memtable_rows"] > 0:
+            self.problem(f"{restarted['stats']['memtable_rows']} rows are still in memory after the restart, so the segment sizes leave them out")
         self.save("restart", {
-            "stop": stopped, "seconds_until_ready": ready, "page_cache_dropped": purged, "disk_bytes_while_stopped": bytes_stopped,
-            "disk_bytes": size, "rows": rows, "disk_bytes_per_row": round(size / rows, 2) if rows else None, "signals": signals, "stats": stats,
+            **restarted, "disk_bytes": size, "rows": rows, "disk_bytes_per_row": round(size / rows, 2) if rows else None, "signals": signals,
         })
 
     def purge(self):
@@ -386,38 +442,45 @@ class Benchmark:
         say("the page cache was dropped" if ok else "the page cache was NOT dropped (needs root), so cold means a cold process only")
         return ok
 
-    def query(self, what, runs, first_run, extra_seconds=0):
+    def query(self, what, runs, first_run):
         c = self.config
         args = ["query", "--url", self.server.url, "--suite", self.opts.suite, "--runs", runs, "--first-run", first_run]
-        args += ["--concurrency", self.opts.concurrency, "--rows", c["log_rows"], "--extra-seconds", extra_seconds] + self.stream_args()
+        args += ["--concurrency", self.opts.concurrency, "--rows", c["log_rows"]] + self.stream_args()
         report, usage = self.run_tool(what, args)
         return {"client": report, "server": usage}
 
     def cold(self):
-        self.restart()
-        self.save("cold", self.query("every query once, cold", 1, 0))
+        rounds = []
+        for k in range(self.opts.cold_rounds):
+            restarted = self.restart()
+            if k == 0:
+                self.measure_disk(restarted)
+            # The same parameters in every round, so that the rounds can be compared.
+            rounds.append(self.query(f"every query once, cold, round {k + 1}", 1, 0))
+        self.save("cold", {**merge_cold(rounds), "rows_held": self.held()})
 
     def hot(self):
         # One round to warm up, with the parameters of the cold run.
         self.query("warm up", 1, 0)
-        self.save("hot", self.query(f"every query {self.opts.runs} times, hot", self.opts.runs, 1))
+        found = self.query(f"every query {self.opts.runs} times, hot", self.opts.runs, 1)
+        self.save("hot", {**found, "rows_held": self.held()})
 
     def under_load(self):
-        if "load_logs" not in self.results:
-            raise Failed("the queries under load need the ingest rate of an earlier load step")
-        rate = max(1, int(self.results["load_logs"]["client"]["rows_per_sec"] * self.opts.background_fraction))
         o = self.opts
-        # Rows with the current time, as a live system would send them, from another seed.
+        if not o.background_rate and "load_logs" not in self.results:
+            raise Failed("without --background-rate, the queries under load need the ingest rate of an earlier load step")
+        rate = o.background_rate or max(1, int(self.results["load_logs"]["client"]["rows_per_sec"] * o.background_fraction))
+        # Rows with the current time, as a live system would send them, from another seed. They lie after the queried range.
         args = ["load", "--url", self.server.url, "--signal", "logs", "--rows", rate * BACKGROUND_SECONDS, "--rate", rate, "--batch", o.batch,
                 "--conns", o.conns, "--format", o.format, "--encoding", o.encoding, "--seed", self.config["seed"] + 1,
-                "--start-ts", int(time.time()) * 10**9, "--span-seconds", BACKGROUND_SECONDS]
+                "--start-ts", background_start(self.config) * 10**9, "--span-seconds", BACKGROUND_SECONDS]
         say(f"background load at {rate:,} rows/s")
         background = subprocess.Popen(self.tool(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             time.sleep(o.background_warmup)
             if background.poll() is not None:
                 raise Failed(f"the background load ended early: {background.stderr.read().strip()}")
-            found = self.query(f"every query {o.load_runs} times, under load", o.load_runs, 1 + o.runs, BACKGROUND_SECONDS)
+            found = self.query(f"every query {o.load_runs} times, under load", o.load_runs, 1 + o.runs)
             if background.poll() is not None:
                 self.problem("the background load ended before the queries did")
             else:
@@ -432,6 +495,8 @@ class Benchmark:
         reached = found["background"]["rows_per_sec"]
         if reached < 0.9 * rate:
             self.problem(f"the background load reached only {reached:,.0f} of {rate:,} rows/s")
+        self.server.settle()
+        found["rows_held"] = self.held()
         self.save("under_load", found)
 
     def run(self):
@@ -478,7 +543,7 @@ def queries_of(results, step):
 
 def latency(q, *keys):
     """Latencies in ms. A dash when no run succeeded."""
-    if q is None or q["runs"] == q["errors"]:
+    if q is None or not measured(q):
         return ["-"] * len(keys)
     return [f"{q[k]:,.1f}" for k in keys]
 
@@ -527,20 +592,27 @@ def summary(results):
     cold, hot, load = (queries_of(results, s) for s in ("cold", "hot", "under_load"))
     if cold or hot or load:
         out.append("## Query latency in ms\n")
-        head = ["query", "cold", "hot p50", "hot p95", "hot p99", "load p50", "load p95", "load p99", "mean results", "errors", "wrong"]
+        head = ["query", "cold, first round", "cold median", "hot p50", "hot p95", "hot p99", "load p50", "load p95", "load p99", "mean results", "errors", "timeouts", "wrong"]
         counts = [str(max((q["runs"] for q in d.values()), default=0)) for d in (cold, hot, load)]
-        out.append(f"Runs per query: {counts[0]} cold, {counts[1]} hot, {counts[2]} under load. With fewer than 100 runs, p99 is the slowest run.\n")
+        out.append(f"Runs per query: {counts[0]} cold, each after its own restart, {counts[1]} hot, {counts[2]} under load. With fewer than 100 runs, p99 is the slowest run. "
+                   "A query that timed out counts with the time until it was stopped.\n")
         rows = []
         for name in dict.fromkeys([*cold, *hot, *load]):
             all_of = [d[name] for d in (cold, hot, load) if name in d]
-            rows.append([name] + latency(cold.get(name), "p50_ms") + latency(hot.get(name), "p50_ms", "p95_ms", "p99_ms")
+            first = (cold.get(name) or {}).get("rounds_ms", [None])[0]
+            rows.append([name, f"{first:,.1f}" if first is not None else "-"] + latency(cold.get(name), "p50_ms") + latency(hot.get(name), "p50_ms", "p95_ms", "p99_ms")
                         + latency(load.get(name), "p50_ms", "p95_ms", "p99_ms")
-                        + [f"{(hot.get(name) or all_of[0])['mean_results']:,.0f}", sum(q["errors"] for q in all_of), sum(q["wrong_results"] for q in all_of)])
+                        + [f"{(hot.get(name) or all_of[0])['mean_results']:,.0f}", sum(q["errors"] for q in all_of), sum(q.get("timeouts", 0) for q in all_of), sum(q["wrong_results"] for q in all_of)])
         out.append(table(head, rows))
     if "under_load" in results:
         u = results["under_load"]
         out.append(f"Background load: {u['background']['rows_per_sec']:,.0f} rows/s reached, {u['background_target_rows_per_sec']:,} wanted. "
-                   f"It added {u['background']['rows_acked']:,} log lines by the end of the phase, so those queries read more data.\n")
+                   f"It added {u['background']['rows_acked']:,} log lines by the end of the phase. They are later than the range of the queries.\n")
+    held = [(p, results[p]["rows_held"]) for p in ("cold", "hot", "under_load") if "rows_held" in results.get(p, {})]
+    if held:
+        out.append("## Rows held at the end of each phase\n")
+        out.append(table(["phase", "logs", "logs in the queried range", "spans", "spans in the queried range"],
+                         [[p] + [f"{h[s][k]:,}" for s in ("logs", "traces") for k in ("rows", "rows_in_range")] for p, h in held]))
     return "\n".join(out)
 
 
@@ -555,13 +627,16 @@ def parse_args():
     p.add_argument("--span-rows", type=int, default=10_000_000)
     p.add_argument("--days", type=float, default=3)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--start-ts", type=int, default=0, help="start of the data in unix nanoseconds. 0 means that the data end shortly before now")
     p.add_argument("--batch", type=int, default=5000)
     p.add_argument("--conns", type=int, default=8)
     p.add_argument("--format", default="proto", choices=["proto", "json"])
     p.add_argument("--encoding", default="none", choices=["none", "gzip", "zstd"])
     p.add_argument("--suite", default="all", choices=["triage", "search", "trace", "agg", "all"])
     p.add_argument("--runs", type=int, default=30, help="runs of each query, hot")
-    p.add_argument("--load-runs", type=int, default=10, help="runs of each query under load. The data grow all the time, so a long phase measures a larger store")
+    p.add_argument("--cold-rounds", type=int, default=3, help="cold rounds. Each one restarts the server and runs every query once")
+    p.add_argument("--load-runs", type=int, default=10, help="runs of each query under load")
+    p.add_argument("--background-rate", type=int, default=0, help="background load in rows per second. 0 means --background-fraction")
     p.add_argument("--concurrency", type=int, default=1, help="queries at the same time")
     p.add_argument("--background-fraction", type=float, default=0.5, help="background load, as a part of the measured log ingest rate")
     p.add_argument("--background-warmup", type=float, default=10, help="seconds of background load before the queries start")
@@ -579,6 +654,8 @@ def parse_args():
     opts = p.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", opts.name):
         p.error("--name may hold letters, digits, dots, dashes and underscores")
+    if opts.cold_rounds < 1 or opts.background_rate < 0:
+        p.error("--cold-rounds must be at least 1 and --background-rate at least 0")
     opts.server = os.path.abspath(opts.server)
     opts.tool = os.path.abspath(opts.tool)
     return opts

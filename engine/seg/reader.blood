@@ -15,10 +15,27 @@ pub struct Scratch {
     priv stored: std.bytes.Bytes
     priv raw: Vec<u8>
     priv zs: std.compress.zstd.DecompressScratch
+    priv plan: SlotPlan
+    priv by_stream: StrList
+    /// The column that was last read as the source of a derived one. Several columns often share one.
+    priv source: StrCol
+    priv source_key: Option<SourceKey>
+}
+
+/// What identifies a source: the checksum, the length and the value count of its chunk.
+@derive(Copy, Eq)
+priv struct SourceKey {
+    sum: u64
+    len: u32
+    present: u32
+    rows: u64
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { stored: std.bytes.Bytes.new(), raw: [], zs: std.compress.zstd.DecompressScratch.new() }
+    Scratch {
+        stored: std.bytes.Bytes.new(), raw: [], zs: std.compress.zstd.DecompressScratch.new()
+        plan: plan_new(), by_stream: StrList.new(), source: StrCol.new(), source_key: .None
+    }
 }
 
 /// Opens a segment: reads and checks the trailer and the footer. Keeps the file open.
@@ -132,7 +149,7 @@ pub fn Segment.read_ts(s: Segment, rg: u64, mut sc: Scratch, mut out: Vec<i64>) 
     let rows = rows_of(s, rg)?
     let .Some(c) = s.chunk(rg, C_TS) else { fail damaged(s, rg, C_TS, "chunk is missing") }
     if c.enc != Enc.Delta { fail damaged(s, rg, C_TS, "wrong encoding") }
-    decode_deltas(load(s, c, mut sc)?, rows, mut out, 0i64, { x => x.to_i64() }, { x => x.to_u64() })?
+    decode_deltas(load(s, c, mut sc)?, rows, mut out) { x => x.to_u64() }?
 }
 
 /// `seq` of every row.
@@ -140,7 +157,7 @@ pub fn Segment.read_seq(s: Segment, rg: u64, mut sc: Scratch, mut out: Vec<u64>)
     let rows = rows_of(s, rg)?
     let .Some(c) = s.chunk(rg, C_SEQ) else { fail damaged(s, rg, C_SEQ, "chunk is missing") }
     if c.enc != Enc.Delta { fail damaged(s, rg, C_SEQ, "wrong encoding") }
-    decode_deltas(load(s, c, mut sc)?, rows, mut out, 0u64, { x => x }, { x => x })?
+    decode_deltas(load(s, c, mut sc)?, rows, mut out) { x => x }?
 }
 
 /// `C_NUM1` or `C_NUM2` of every row.
@@ -149,6 +166,13 @@ pub fn Segment.read_u8(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out: 
     let .Some(c) = s.chunk(rg, col) else { fail damaged(s, rg, col, "chunk is missing") }
     if c.enc == Enc.Const && c.value.len() == 1 {
         fill_all(mut out, rows, c.value[0])
+        return
+    }
+    if c.enc == Enc.DerivedBytes {
+        let d = load(s, c, mut sc)?.to_vec()
+        let at: u64 = 0
+        read_source(s, rg, take_u32(d, mut at)?.to_u32(), mut sc)?
+        map_bytes(sc.source, d[at..d.len()], mut out)?
         return
     }
     if c.enc != Enc.Bytes { fail damaged(s, rg, col, "not a byte column") }
@@ -192,8 +216,11 @@ pub fn Segment.read_float(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut ou
         out.n_present = rows
         return
     }
-    if c.enc != Enc.Float { fail damaged(s, rg, col, "not a float column") }
-    decode_floats(load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
+    match c.enc {
+        .Float => decode_floats(load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
+        .Decimal => decode_decimals(load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
+        _ => fail damaged(s, rg, col, "not a float column")
+    }
 }
 
 /// A bool attribute.
@@ -228,9 +255,33 @@ pub fn Segment.read_str(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out:
     match c.enc {
         .Const => const_str(c.value, rows, mut out)
         .Dict => decode_dict(load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
-        .Plain => decode_plain(load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
+        .Derived => read_derived(s, rg, c, mut sc, mut out)?
+        .Plain | .Prefixed | .Numbered | .Split => decode_flat(c.enc, load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
         _ => fail damaged(s, rg, col, "not a string column")
     }
+}
+
+priv fn read_derived(s: Segment, rg: u64, c: Chunk, mut sc: Scratch, mut out: StrCol) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    let map: Vec<u32> = []
+    let col = decode_derived(load(s, c, mut sc)?, rows, mut out.list, mut map)?
+    read_source(s, rg, col, mut sc)?
+    map_ids(sc.source, map, c.present.to_u64(), mut out)?
+}
+
+/// Reads the column that another one is derived from into `sc.source`. It is never derived itself.
+priv fn read_source(s: Segment, rg: u64, col: u32, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    let .Some(c) = s.chunk(rg, col) else { fail damaged(s, rg, col, "chunk is missing") }
+    if c.enc != Enc.Dict { fail damaged(s, rg, col, "not a dictionary column") }
+    let key = SourceKey { sum: c.sum, len: c.stored_len, present: c.present, rows }
+    if sc.source_key == .Some(key) { return }
+    sc.source_key = .None
+    // Taken out of `sc`, which also lends the chunk bytes.
+    let source = std.mem.replace(mut sc.source, StrCol.new())
+    decode_dict(load(s, c, mut sc)?, rows, c.present.to_u64(), mut source)?
+    sc.source = source
+    sc.source_key = .Some(key)
 }
 
 /// Trace id of every row, as a dictionary plus ids.
@@ -252,6 +303,12 @@ pub fn Segment.read_id(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out: 
         fill_all(mut out.data, rows * 8, 0u8)
         fill_all(mut out.present, words_for(rows), 0u64)
         out.n_present = 0
+        return
+    }
+    if c.enc == Enc.Parents && col == C_PARENT {
+        let spans = IdCol {}
+        s.read_id(rg, C_SPAN, mut sc, mut spans)?
+        decode_parents(load(s, c, mut sc)?, rows, c.present.to_u64(), spans, mut out)?
         return
     }
     if c.enc != Enc.Fixed8 { fail damaged(s, rg, col, "not an id column") }
@@ -285,16 +342,63 @@ pub fn Segment.read_template_ids(s: Segment, rg: u64, mut sc: Scratch, mut out: 
     done(d, at)?
 }
 
-/// The variables of all rows alone, in row order and then in body order. `first_vars` maps rows to them.
+/// The variables of all rows, in row order and then in body order. `first_vars` maps rows to them.
+/// It has to read the templates and their ids too. A caller that has them uses `read_body_vars_of`.
 pub fn Segment.read_body_vars(s: Segment, rg: u64, mut sc: Scratch, mut out: StrList) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let _ = rows_of(s, rg)?
+    if s.chunk(rg, C_BODY_VARS) is .None {
+        list_clear(mut out)
+        return
+    }
+    let templates = StrList.new()
+    s.read_templates(rg, mut sc, mut templates)?
+    let ids: Vec<u32> = []
+    s.read_template_ids(rg, mut sc, mut ids)?
+    s.read_body_vars_of(rg, templates, ids, mut sc, mut out)?
+}
+
+/// `read_body_vars` for a caller that has read the templates and the template ids of this row group.
+pub fn Segment.read_body_vars_of(s: Segment, rg: u64, templates: StrList, ids: [u32], mut sc: Scratch, mut out: StrList) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let _ = rows_of(s, rg)?
     let .Some(c) = s.chunk(rg, C_BODY_VARS) else {
         list_clear(mut out)
         return
     }
     if c.enc != Enc.Vars { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
-    // A variable has at least one byte, so the chunk length bounds their number.
-    decode_counted_list(load(s, c, mut sc)?, c.raw_len.to_u64(), mut out)?
+    // Taken out of `sc`, which also lends the chunk bytes.
+    let plan = std.mem.replace(mut sc.plan, plan_new())
+    let by_stream = std.mem.replace(mut sc.by_stream, StrList.new())
+    decode_vars(load(s, c, mut sc)?, templates, ids, mut plan, mut by_stream, mut out)?
+    sc.plan = plan
+    sc.by_stream = by_stream
+}
+
+/// Text to search for `needle`, which is not empty, before reading anything else of the bodies. When no
+/// place in `out` holds the needle, in the letter case that the caller cares about, no variable of the row
+/// group holds it. When one does, a variable most likely holds it. Reads neither templates nor template ids,
+/// and leaves out the variables that can not hold the needle, so `out` says nothing about other needles.
+pub fn Segment.read_var_text(s: Segment, rg: u64, needle: [u8], mut sc: Scratch, mut out: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let _ = rows_of(s, rg)?
+    out.clear()
+    let .Some(c) = s.chunk(rg, C_BODY_VARS) else { return }
+    if c.enc != Enc.Vars { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
+    let text = std.mem.replace(mut sc.by_stream, StrList.new())
+    list_clear(mut text)
+    decode_text(load(s, c, mut sc)?, needle, mut text)?
+    std.mem.swap(mut out, mut text.data)
+    sc.by_stream = text
+}
+
+priv fn decode_text(d: [u8], needle: [u8], mut out: StrList) fails { SegError } {
+    let at: u64 = 0
+    get_text(d, mut at, reach_of(needle), mut out)?
+    done(d, at)?
+}
+
+priv fn decode_vars(d: [u8], templates: StrList, ids: [u32], mut plan: SlotPlan, mut by_stream: StrList, mut out: StrList) fails { SegError } {
+    let at: u64 = 0
+    get_vars(d, mut at, templates, ids, mut plan, mut by_stream, mut out)?
+    done(d, at)?
 }
 
 /// Decodes a list that starts with its entry count. A count above `max` fails before anything is allocated.
@@ -315,7 +419,7 @@ pub fn Segment.read_body(s: Segment, rg: u64, mut sc: Scratch, mut out: BodyCol)
     }
     s.read_templates(rg, mut sc, mut out.templates)?
     s.read_template_ids(rg, mut sc, mut out.ids)?
-    s.read_body_vars(rg, mut sc, mut out.vars)?
+    s.read_body_vars_of(rg, out.templates, out.ids, mut sc, mut out.vars)?
     first_vars(out.templates, out.ids, out.vars.len(), mut out.first_var)?
 }
 

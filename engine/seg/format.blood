@@ -1,8 +1,9 @@
 namespace olly.seg
 
-// Segment file format, version 1. All integers are little-endian.
+// Segment file format, version 2. All integers are little-endian.
 //
-//   chunk*            one per (row group, column) that has at least one value, back to back
+//   chunk*            one per (row group, column) that has at least one value, back to back. Columns of
+//                     a row group with equal chunks share one
 //   trace index       bloom filters, see bloom.blood (absent when no row has a trace id)
 //   footer            zstd frame, or raw bytes when zstd does not shrink it
 //   trailer           TRAILER_LEN bytes at the end of the file:
@@ -12,7 +13,8 @@ namespace olly.seg
 //
 // Chunks have no header. Offset, lengths, encoding and checksum of a chunk are in the footer, so a
 // chunk read from the wrong place also fails its checksum. Checksums are xxh64 over stored bytes.
-// Chunk layouts are in cols.blood, integer packing in ints.blood, body templates in body.blood.
+// Chunk layouts are in cols.blood, integer packing in ints.blood, body templates in body.blood,
+// their variables in slots.blood.
 //
 // Footer: signal u8, gen u64, rows u64, min_ts i64, max_ts i64, min_seq u64, max_seq u64,
 //   trace index (offset u64, length u64, xxh64 u64),
@@ -24,7 +26,7 @@ namespace olly.seg
 /// Rows per row group. The last row group of a segment may be shorter.
 pub const RG_ROWS: u64 = 16384
 
-priv const VERSION: u32 = 1
+priv const VERSION: u32 = 2
 priv const MAGIC: u32 = 0x4745_534F
 priv const TRAILER_LEN: u64 = 40
 
@@ -66,6 +68,13 @@ pub enum Enc {
     Templates
     TemplateIds
     Vars
+    Decimal
+    Prefixed
+    Numbered
+    Split
+    Parents
+    Derived
+    DerivedBytes
 }
 
 priv fn enc_code(e: Enc) -> u8 {
@@ -83,6 +92,13 @@ priv fn enc_code(e: Enc) -> u8 {
         .Templates => 10
         .TemplateIds => 11
         .Vars => 12
+        .Decimal => 13
+        .Prefixed => 14
+        .Numbered => 15
+        .Split => 16
+        .Parents => 17
+        .Derived => 18
+        .DerivedBytes => 19
     }
 }
 
@@ -101,6 +117,13 @@ priv fn enc_from(code: u8) -> Option<Enc> {
         10 => .Some(Enc.Templates)
         11 => .Some(Enc.TemplateIds)
         12 => .Some(Enc.Vars)
+        13 => .Some(Enc.Decimal)
+        14 => .Some(Enc.Prefixed)
+        15 => .Some(Enc.Numbered)
+        16 => .Some(Enc.Split)
+        17 => .Some(Enc.Parents)
+        18 => .Some(Enc.Derived)
+        19 => .Some(Enc.DerivedBytes)
         _ => .None
     }
 }
@@ -129,6 +152,9 @@ pub fn Chunk.min_i64(c: Chunk) -> i64 { c.lo.to_i64() }
 pub fn Chunk.max_i64(c: Chunk) -> i64 { c.hi.to_i64() }
 pub fn Chunk.min_f64(c: Chunk) -> f64 { std.f64.from_bits(c.lo) }
 pub fn Chunk.max_f64(c: Chunk) -> f64 { std.f64.from_bits(c.hi) }
+
+/// Where the chunk starts in the file. Columns with equal chunks share one.
+pub fn Chunk.offset(c: Chunk) -> u64 { c.off }
 
 /// The fingerprint bit of a string value. Compute it once per query, then test `chunk.lo & bit`.
 pub fn fingerprint(value: [u8]) -> u64 { 1u64 << (std.hash.xxh64(value, 0) % 64) }

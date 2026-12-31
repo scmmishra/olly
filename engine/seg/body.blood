@@ -88,14 +88,18 @@ pub fn BodyCol.append_row(b: BodyCol, i: u64, mut out: Vec<u8>) {
     }
     let e = b.ids[i].to_u64()
     if e >= b.templates.len() { return }
-    let t = b.templates.entry(e)
     let v = b.first_var[i].to_u64()
+    fill_template(b.templates.entry(e), b.vars, mut v, mut out)
+}
+
+/// Appends template `t` with its marks replaced by the variables from `v` on, and moves `v` past them.
+priv fn fill_template(t: [u8], vars: StrList, mut v: u64, mut out: Vec<u8>) {
     let from: u64 = 0
     loop {
         let mark = std.bytes.find_byte(t, from, t.len(), VAR_MARK)
         out.push_bytes(t[from..mark])
         if mark == t.len() { return }
-        out.push_bytes(b.vars.entry(v))
+        out.push_bytes(vars.entry(v))
         v += 1
         from = mark + 1
     }

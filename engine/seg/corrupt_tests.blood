@@ -138,12 +138,17 @@ priv fn decode_any(enc: Enc, d: [u8], rows: u64, np: u64) -> u64 fails { SegErro
         }
         .Delta => {
             let v: Vec<u64> = []
-            decode_deltas(d, rows, mut v, 0u64, { x => x }, { x => x })?
+            decode_deltas(d, rows, mut v) { x => x }?
             sum += v.len()
         }
         .Float => {
             let c = FloatCol {}
             decode_floats(d, rows, np, mut c)?
+            sum += c.vals.len()
+        }
+        .Decimal => {
+            let c = FloatCol {}
+            decode_decimals(d, rows, np, mut c)?
             sum += c.vals.len()
         }
         .Bool => {
@@ -166,12 +171,34 @@ priv fn decode_any(enc: Enc, d: [u8], rows: u64, np: u64) -> u64 fails { SegErro
             decode_dict(d, rows, np, mut c)?
             for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
         }
-        .Plain => {
+        .DerivedBytes => {
+            let at: u64 = 0
+            let _ = take_u32(d, mut at)?
+            let from = StrCol.new()
+            const_str("x", rows, mut from)
+            for _ in 2..d.len() - at { list_push(mut from.list, "y") }
+            let v: Vec<u8> = []
+            map_bytes(from, d[at..d.len()], mut v)?
+            sum += v.len()
+        }
+        .Derived => {
             let c = StrCol.new()
-            decode_plain(d, rows, np, mut c)?
+            let map: Vec<u32> = []
+            let _ = decode_derived(d, rows, mut c.list, mut map)?
+            let from = StrCol.new()
+            const_str("x", rows, mut from)
+            // A source with as many entries as the map says, so that the ids are really used.
+            for _ in 2..map.len() { list_push(mut from.list, "y") }
+            for i in 0..rows { from.ids[i] = (i % std.num.max(map.len(), 1)).to_u32() }
+            map_ids(from, map, np, mut c)?
             for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
         }
-        .Templates | .Vars => {
+        .Plain | .Prefixed | .Numbered | .Split => {
+            let c = StrCol.new()
+            decode_flat(enc, d, rows, np, mut c)?
+            for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
+        }
+        .Templates => {
             let l = StrList.new()
             decode_counted_list(d, std.num.max(rows, d.len()), mut l)?
             for i in 0..l.len() { sum += l.entry(i).len() }

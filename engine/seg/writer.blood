@@ -11,14 +11,26 @@ pub struct WriteStats {
 pub struct WriteOptions {
     /// Rows per row group, kept within 1..=1048576. Tests use small values.
     pub rg_rows: u64 = RG_ROWS
+    /// A row group is closed before its rows pass this many bytes, kept within 1..=1 GiB.
+    /// One larger row gets a row group of its own. Tests use small values.
+    pub rg_bytes: u64 = MAX_RG_BYTES
 }
+
+/// Offsets inside a row group are u32. This cap keeps every one of them far below 2^32.
+priv const MAX_RG_BYTES: u64 = 1_073_741_824
 
 /// Constant strings up to this length live in the footer. Longer ones use a dictionary chunk.
 priv const MAX_CONST_STR: u64 = 256
 /// String columns with at most this many distinct values get a real fingerprint.
 priv const FINGERPRINT_MAX: u64 = 32
-/// A body column falls back to plain strings above max(16, rows / 4) templates.
+/// A column is not stored as templates when it has more than max(16, rows / 4) of them.
 priv const MIN_TEMPLATE_CAP: u64 = 16
+/// A column with more than one distinct value per this many rows is not a source for derived columns.
+priv const SOURCE_ROWS: u64 = 16
+/// Fewer ids than this always go through zstd.
+priv const MIN_RANDOM_IDS: u64 = 64
+/// Slots of the table that finds repeated ids.
+priv const SEEN_SLOTS: u64 = 4096
 /// Encoded bytes are handed to the file in blocks of about this size.
 priv const WRITE_BLOCK: u64 = 1_048_576
 
@@ -58,6 +70,16 @@ priv struct Interner {
     seed: u64
 }
 
+/// A dictionary column of the current row group from which others may be derived.
+priv struct Source {
+    col: u32
+    /// Entry index of each row. `entries` when the row has no value.
+    ids: Vec<u32>
+    entries: u64
+    /// Hash of the entries.
+    text: u64
+}
+
 /// Buffers of one `write_segment` call, reused for every chunk.
 priv struct Enc1 {
     /// Encoded bytes not yet written. `buf[0]` is at file offset `base`.
@@ -65,16 +87,28 @@ priv struct Enc1 {
     base: u64
     raw: Vec<u8>
     alt: Vec<u8>
+    /// Another candidate for `raw`, and the starts of its parts (see `pack_parts`).
+    planes: Vec<u8>
+    cuts: Vec<u64>
     tmp: Vec<u64>
     dict: Interner
+    /// Distinct values of one stream of variables.
+    words: Interner
     ids: Vec<u64>
     present: Vec<u64>
     zs: std.compress.zstd.CompressScratch
     cls: Vec<u8>
     vars: StrList
+    /// Template of each row, then the layout of the variables (see slots.blood).
+    tids: Vec<u32>
+    plan: SlotPlan
+    order: Vec<u32>
+    sources: Vec<Source>
     index: TraceIndex
     group: RowGroup
 }
+
+priv fn interner_new() -> Interner { Interner { slots: [], used: [], hashes: [], list: StrList.new(), seed: std.perf.now_ns() } }
 
 priv fn interner_reset(mut t: Interner, rows: u64) {
     let want: u64 = 64
@@ -87,6 +121,19 @@ priv fn interner_reset(mut t: Interner, rows: u64) {
     t.used.clear()
     t.hashes.clear()
     list_clear(mut t.list)
+}
+
+/// Entry number of `s`, or `.None` when it is not in the table.
+priv fn interned(t: Interner, s: [u8]) -> Option<u64> {
+    let h = std.hash.wyhash(s, t.seed)
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    loop {
+        let e = t.slots[at].to_u64()
+        if e == 0 { return .None }
+        if t.hashes[e - 1] == h && t.list.entry(e - 1).eq(s) { return .Some(e - 1) }
+        at = (at + 1) & mask
+    }
 }
 
 /// Entry number of `s`. At most the `rows` given to `interner_reset` distinct strings may be added.
@@ -109,33 +156,151 @@ priv fn intern(mut t: Interner, s: [u8]) -> u64 {
 
 priv fn enc_new() -> Enc1 {
     Enc1 {
-        buf: [], base: 0, raw: [], alt: [], tmp: []
-        dict: Interner { slots: [], used: [], hashes: [], list: StrList.new(), seed: std.perf.now_ns() }
+        buf: [], base: 0, raw: [], alt: [], planes: [], cuts: [], tmp: []
+        dict: interner_new(), words: interner_new()
         ids: [], present: []
         zs: std.compress.zstd.CompressScratch.new()
-        cls: byte_classes(), vars: StrList.new(), index: index_new()
+        cls: byte_classes(), vars: StrList.new(), tids: [], plan: plan_new(), order: [], sources: [], index: index_new()
         group: RowGroup { rows: 0, min_ts: 0, max_ts: 0, cols: [], chunks: [] }
     }
 }
 
 /// Appends `raw` to `buf`, as a zstd frame when that is smaller. Returns whether it is a frame.
 priv fn pack(raw: [u8], mut zs: std.compress.zstd.CompressScratch, mut buf: Vec<u8>) -> bool {
-    let mark = buf.len()
+    pack_parts(raw, [], mut zs, mut buf)
+}
+
+priv fn frame(raw: [u8], mut zs: std.compress.zstd.CompressScratch, mut buf: Vec<u8>) {
     // The chunk checksum covers the frame, so the frame carries none.
     let opts = std.compress.zstd.EncodeOptions {
         window_log: std.compress.zstd.ONESHOT_WINDOW_LOG, checksum: false, content_size: .Some(raw.len())
     }
-    let n = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut zs, mut buf)
-    if n < raw.len() { return true }
+    let _ = std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut zs, mut buf)
+}
+
+/// Like `pack`, with a frame of its own for each part of `raw`. `cuts` holds the ascending starts of
+/// all parts but the first. Parts with different statistics compress better apart. A zstd decoder
+/// reads the frames as one.
+priv fn pack_parts(raw: [u8], cuts: [u64], mut zs: std.compress.zstd.CompressScratch, mut buf: Vec<u8>) -> bool {
+    let mark = buf.len()
+    let from: u64 = 0
+    for k in 0..cuts.len() + 1 {
+        let to = if k < cuts.len() { cuts[k] } else { raw.len() }
+        frame(raw[from..to], mut zs, mut buf)
+        from = to
+    }
+    if buf.len() - mark < raw.len() { return true }
     buf.truncate(mark)
     buf.push_bytes(raw)
     false
+}
+
+/// Bytes that a part takes besides its entropy: headers of the frame and the block.
+priv const FRAME_BYTES: u64 = 12
+
+/// Drops the cuts between parts whose bytes are so alike that a frame of its own costs more than it saves.
+/// It does not see repeated strings, so it is for the many short streams of variables only.
+priv fn join_parts(raw: [u8], mut cuts: Vec<u64>) {
+    if cuts.len() == 0 { return }
+    let first: [u32; 256] = [0; 256]
+    count_bytes(raw[0..cuts[0]], mut first)
+    let cost = part_cost(first)
+    let kept: u64 = 0
+    for k in 0..cuts.len() {
+        let from = cuts[k]
+        let to = if k + 1 < cuts.len() { cuts[k + 1] } else { raw.len() }
+        let next: [u32; 256] = [0; 256]
+        count_bytes(raw[from..to], mut next)
+        let next_cost = part_cost(next)
+        let both = next
+        for i in 0u64..256 { both[i] += first[i] }
+        let both_cost = part_cost(both)
+        if both_cost <= cost + next_cost + FRAME_BYTES {
+            first = both
+            cost = both_cost
+        } else {
+            cuts[kept] = from
+            kept += 1
+            first = next
+            cost = next_cost
+        }
+    }
+    cuts.truncate(kept)
+}
+
+priv fn count_bytes(d: [u8], mut counts: [u32; 256]) {
+    for c in d { counts[c.to_u64()] += 1 }
+}
+
+/// About the size of bytes with these counts after zstd, when nothing repeats: as they are, or with a
+/// Huffman table of half a byte per symbol.
+priv fn part_cost(counts: [u32; 256]) -> u64 {
+    let n: u64 = 0
+    let symbols: u64 = 0
+    let sum = 0.0f64
+    for c in counts {
+        if c == 0 { continue }
+        n += c.to_u64()
+        symbols += 1
+        sum += c.to_f64() * std.f64.log2(c.to_f64())
+    }
+    if n == 0 { return 0 }
+    std.num.min(n, ((n.to_f64() * std.f64.log2(n.to_f64()) - sum) / 8.0).to_u64() + symbols / 2)
 }
 
 /// Compresses `e.raw` and adds it to the current row group as the chunk of `col`.
 priv fn emit(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u64) {
     let mark = e.buf.len()
     let zstd = pack(e.raw, mut e.zs, mut e.buf)
+    add_stored(mut e, col, enc, present, lo, hi, mark, zstd)
+}
+
+/// Appends the ints of `xs` to `e.raw` and emits the chunk. It tries whole values and byte planes, and
+/// buckets when they look smaller than both. It keeps the smallest chunk. No value may be below `base`.
+@overflow(wrap)
+priv fn emit_ints(mut e: Enc1, col: u32, enc: Enc, xs: [u64], base: u64, present: u64, lo: u64, hi: u64) {
+    let head = e.raw.len()
+    let mark = e.buf.len()
+    let top = min_max(xs).1
+    put_whole(mut e.raw, xs, base, width_of(top - base))
+    let zstd = pack(e.raw, mut e.zs, mut e.buf)
+    let w = bytes_of(top - base)
+    if w > 1 {
+        begin_alt(mut e, head)
+        put_planes(mut e.planes, xs, base, w, mut e.cuts)
+        zstd = keep_alt(mut e, mark, zstd)
+        // Buckets decode slower, so they have to save 3%.
+        if (head + buckets_cost(xs, base)) * 33 / 32 < e.buf.len() - mark {
+            begin_alt(mut e, head)
+            put_buckets(mut e.planes, xs, base, mut e.cuts)
+            zstd = keep_alt(mut e, mark, zstd)
+        }
+    }
+    add_stored(mut e, col, enc, present, lo, hi, mark, zstd)
+}
+
+/// Starts another candidate for `e.raw` in `e.planes` with the same first `head` bytes.
+priv fn begin_alt(mut e: Enc1, head: u64) {
+    e.planes.clear()
+    e.planes.push_bytes(e.raw.view_range(0, head))
+    e.cuts.clear()
+    if head > 0 { e.cuts.push(head) }
+}
+
+/// Replaces the chunk at `mark`, made from `e.raw`, by the one made from `e.planes` when that is smaller.
+/// `zstd` says whether the chunk is a frame. Returns the same for the chunk that stays.
+priv fn keep_alt(mut e: Enc1, mark: u64, zstd: bool) -> bool {
+    e.alt.clear()
+    let packed = pack_parts(e.planes, e.cuts, mut e.zs, mut e.alt)
+    if e.alt.len() >= e.buf.len() - mark { return zstd }
+    e.buf.truncate(mark)
+    e.buf.push_bytes(e.alt)
+    std.mem.swap(mut e.raw, mut e.planes)
+    packed
+}
+
+/// Adds the bytes of `e.buf` from `mark` on, made from `e.raw`, as the chunk of `col`.
+priv fn add_stored(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u64, mark: u64, zstd: bool) {
     let sum = std.hash.xxh64(e.buf.view_range(mark, e.buf.len()), 0)
     add_chunk(mut e.group, col, Chunk {
         enc, present: present.to_u32(), lo, hi, value: []
@@ -177,12 +342,7 @@ priv fn begin_raw(mut e: Enc1, rows: [u32]) {
 
 /// Writes biased integers. `rows` lists the rows that have one.
 priv fn put_int_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
-    let lo = vals[0]
-    let hi = vals[0]
-    for v in vals {
-        lo = if v < lo { v } else { lo }
-        hi = if v > hi { v } else { hi }
-    }
+    let (lo, hi) = min_max(vals)
     let lo_bits = lo ^ SIGN
     let hi_bits = hi ^ SIGN
     if lo == hi && vals.len() == e.group.rows {
@@ -190,8 +350,7 @@ priv fn put_int_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
         return
     }
     begin_raw(mut e, rows)
-    put_ints(mut e.raw, vals)
-    emit(mut e, col, Enc.Ints, vals.len(), lo_bits, hi_bits)
+    emit_ints(mut e, col, Enc.Ints, vals, lo, vals.len(), lo_bits, hi_bits)
 }
 
 priv fn put_float_col(mut e: Enc1, col: u32, rows: [u32], bits: [u64]) {
@@ -217,8 +376,16 @@ priv fn put_float_col(mut e: Enc1, col: u32, rows: [u32], bits: [u64]) {
         return
     }
     begin_raw(mut e, rows)
-    put_words(mut e.raw, bits)
-    emit(mut e, col, Enc.Float, bits.len(), lo_bits, hi_bits)
+    if decimal_scale(bits) is .Some(scale) {
+        let ints = std.mem.take(mut e.tmp)
+        put_decimal_head(mut e.raw, bits, scale, mut ints)
+        let base = min_max(ints).0
+        emit_ints(mut e, col, Enc.Decimal, ints, base, bits.len(), lo_bits, hi_bits)
+        e.tmp = ints
+    } else {
+        // Base 0 keeps the zero low bytes of round values, which subtracting a base would destroy.
+        emit_ints(mut e, col, Enc.Float, bits, 0, bits.len(), lo_bits, hi_bits)
+    }
 }
 
 priv fn put_bool_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
@@ -250,7 +417,8 @@ priv fn list_fingerprint(l: StrList) -> u64 {
     fp
 }
 
-/// Writes a string column as a constant, a dictionary or plain strings, whichever is smaller.
+/// Writes a string column as a constant, or derived from another column, or as a dictionary, or without
+/// one (see `emit_flat`). Between the last two the smaller one wins.
 priv fn put_str_col(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) {
     let n = strs.len()
     interner_reset(mut e.dict, n)
@@ -262,66 +430,234 @@ priv fn put_str_col(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [o
         emit_const(mut e, col, str_of(bufs, strs[0]).to_vec(), fp, 0)
         return
     }
-    if distinct * 4 <= n * 3 {
-        dict_raw(mut e, rows)
-        emit(mut e, col, Enc.Dict, n, fp, 0)
-        if distinct * 4 <= n { return }
-        // In between the two clear cases: try both and keep the smaller chunk.
-        plain_raw(mut e, rows, strs, bufs)
-        e.alt.clear()
-        let _ = pack(e.raw, mut e.zs, mut e.alt)
-        let last = e.group.chunks.len() - 1
-        let dict_len = e.group.chunks[last].stored_len.to_u64()
-        if e.alt.len() >= dict_len { return }
-        e.buf.truncate(e.buf.len() - dict_len)
-        e.group.chunks.truncate(last)
-        e.group.cols.truncate(last)
-    } else {
-        plain_raw(mut e, rows, strs, bufs)
+    let dict = distinct * 4 <= n * 3
+    let small = distinct * SOURCE_ROWS <= e.group.rows
+    if small && emit_derived(mut e, col, rows, fp) { return }
+    if dict {
+        emit_dict(mut e, col, rows, fp)
+        if distinct * 4 <= n {
+            if small { add_source(mut e, col) }
+            return
+        }
     }
-    emit(mut e, col, Enc.Plain, n, fp, 0)
+    emit_flat(mut e, col, rows, strs, bufs, fp)
+    // In between the two clear cases both chunks were made.
+    if dict { keep_smaller(mut e) }
 }
 
-priv fn dict_raw(mut e: Enc1, rows: [u32]) {
+/// Drops the larger one of the last two chunks, which belong to the same column.
+priv fn keep_smaller(mut e: Enc1) {
+    let b = e.group.chunks.len() - 1
+    let a = b - 1
+    let b_len = e.group.chunks[b].stored_len.to_u64()
+    let end = e.buf.len()
+    if b_len < e.group.chunks[a].stored_len.to_u64() {
+        let at = e.group.chunks[a].off
+        e.alt.clear()
+        e.alt.push_bytes(e.buf.view_range(end - b_len, end))
+        e.buf.truncate(at - e.base)
+        e.buf.push_bytes(e.alt)
+        e.group.chunks[b].off = at
+        e.group.chunks.swap(a, b)
+    } else {
+        e.buf.truncate(end - b_len)
+    }
+    e.group.chunks.truncate(b)
+    e.group.cols.truncate(b)
+}
+
+/// When the last chunk equals an earlier one of the row group, both use the bytes of the earlier one.
+/// Some attributes always repeat another column, such as the pod name and the host name.
+priv fn share_chunk(mut e: Enc1) {
+    let last = e.group.chunks.len() - 1
+    let len = e.group.chunks[last].stored_len.to_u64()
+    if len == 0 { return }
+    let at = e.group.chunks[last].off - e.base
+    for k in 0..last {
+        if e.group.chunks[k].sum != e.group.chunks[last].sum || e.group.chunks[k].stored_len.to_u64() != len { continue }
+        // The chunks of a row group stay in `e.buf` until all are made.
+        let from = e.group.chunks[k].off - e.base
+        if !e.buf.view_range(from, from + len).eq(e.buf.view_range(at, at + len)) { continue }
+        e.buf.truncate(at)
+        e.group.chunks[last].off = e.base + from
+        return
+    }
+}
+
+/// Writes a string column without a dictionary: as a common prefix plus numbers, plain strings
+/// or templates.
+priv fn emit_flat(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf], fp: u64) {
+    let n = strs.len()
+    let first = str_of(bufs, strs[0])
+    let same = common_prefix(strs, bufs)
+    let stem = same
+    while stem > 0 && is_digit(first[stem - 1]) { stem -= 1 }
+    if tails_to_numbers(strs, stem, bufs, mut e.ids) {
+        begin_raw(mut e, rows)
+        put_bytes(mut e.raw, first[0..stem])
+        let nums = std.mem.take(mut e.ids)
+        let base = min_max(nums).0
+        emit_ints(mut e, col, Enc.Numbered, nums, base, n, fp, 0)
+        e.ids = nums
+        return
+    }
+    begin_raw(mut e, rows)
+    if same > 0 { put_bytes(mut e.raw, first[0..same]) }
+    e.tmp.clear()
+    for s in strs { e.tmp.push(s.len.to_u64() - same) }
+    put_ints(mut e.raw, e.tmp)
+    for s in strs { e.raw.push_bytes(bufs[s.buf.to_u64()].data.view_range(s.at + same, s.at + s.len.to_u64())) }
+    emit(mut e, col, if same > 0 { Enc.Prefixed } else { Enc.Plain }, n, fp, 0)
+    if emit_split(mut e, col, rows, strs, bufs, fp) { keep_smaller(mut e) }
+}
+
+/// Length of the longest prefix that all strings share, at most MAX_PREFIX.
+priv fn common_prefix(strs: [StrRef], bufs: [olly.core.RowBuf]) -> u64 {
+    let first = str_of(bufs, strs[0])
+    let n = std.num.min(first.len(), MAX_PREFIX)
+    for s in strs {
+        let x = str_of(bufs, s)
+        let k: u64 = 0
+        while k < n && k < x.len() && x[k] == first[k] { k += 1 }
+        n = k
+        if n == 0 { break }
+    }
+    n
+}
+
+/// Reads what follows the first `skip` bytes of every string as a number. False when some tail is not
+/// the decimal text of its number.
+priv fn tails_to_numbers(strs: [StrRef], skip: u64, bufs: [olly.core.RowBuf], mut out: Vec<u64>) -> bool {
+    out.clear()
+    for s in strs {
+        let x = str_of(bufs, s)
+        let .Some(v) = decimal_of(x[skip..x.len()]) else { return false }
+        out.push(v)
+    }
+    true
+}
+
+priv fn emit_dict(mut e: Enc1, col: u32, rows: [u32], fp: u64) {
     let none = e.dict.list.len()
     e.raw.clear()
     e.raw.push_u32_le(none.to_u32())
     put_list(mut e.raw, e.dict.list, mut e.tmp)
-    put_row_ids(mut e, rows, none)
+    emit_row_ids(mut e, col, Enc.Dict, rows, none, fp)
 }
 
-/// Writes one id per row: `e.ids[k]` for row `rows[k]`, `none` for the other rows.
-priv fn put_row_ids(mut e: Enc1, rows: [u32], none: u64) {
-    if rows.len() == e.group.rows {
-        put_ints(mut e.raw, e.ids)
-        return
+/// Writes the column in `e.dict` as a function of an earlier dictionary column. Returns false, with
+/// nothing written, when there is none that gives it. Leaves the entry index of every row in `e.tids`.
+priv fn emit_derived(mut e: Enc1, col: u32, rows: [u32], fp: u64) -> bool {
+    let none = e.dict.list.len()
+    fill_all(mut e.tids, e.group.rows, none.to_u32())
+    for k in 0..rows.len() { e.tids[rows[k].to_u64()] = e.ids[k].to_u32() }
+    let map: Vec<u32> = []
+    for s in e.sources {
+        if s.entries + 1 < none || !map_between(s, e.tids, none.to_u32(), mut map) { continue }
+        // An equal column is not derived: it shares the chunk, which takes no space at all.
+        if same_ids(map, none) && s.entries == none && s.text == std.hash.xxh64(e.dict.list.data, 0) { return false }
+        e.raw.clear()
+        e.raw.push_u32_le(s.col)
+        e.raw.push_u32_le(none.to_u32())
+        put_list(mut e.raw, e.dict.list, mut e.tmp)
+        e.raw.push_u32_le(map.len().to_u32())
+        e.tmp.clear()
+        for x in map { e.tmp.push(x.to_u64()) }
+        put_ints(mut e.raw, e.tmp)
+        emit(mut e, col, Enc.Derived, rows.len(), fp, 0)
+        return true
     }
-    fill_all(mut e.tmp, e.group.rows, none)
-    for k in 0..rows.len() { e.tmp[rows[k].to_u64()] = e.ids[k] }
-    put_ints(mut e.raw, e.tmp)
+    false
 }
 
-priv fn plain_raw(mut e: Enc1, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) {
-    begin_raw(mut e, rows)
-    e.tmp.clear()
-    for s in strs { e.tmp.push(s.len.to_u64()) }
-    put_ints(mut e.raw, e.tmp)
-    for s in strs { e.raw.push_bytes(str_of(bufs, s)) }
+/// Finds the entry in `ids` for each entry of `s`. False when rows with one entry in `s` differ in `ids`.
+priv fn map_between(s: Source, ids: [u32], none: u32, mut map: Vec<u32>) -> bool {
+    let free = std.u32.MAX
+    fill_all(mut map, s.entries + 1, free)
+    for i in 0..ids.len() {
+        let at = s.ids[i].to_u64()
+        if map[at] == free { map[at] = ids[i] }
+        if map[at] != ids[i] { return false }
+    }
+    // When every row has a value, no row uses the last place.
+    if map[s.entries] == free { map[s.entries] = none }
+    true
 }
 
-/// Writes the body as templates. Returns false, with nothing written, when the rows do not suit it.
-priv fn put_templates(mut e: Enc1, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) -> bool {
+/// True when `map` gives every entry below `n` itself.
+priv fn same_ids(map: [u32], n: u64) -> bool {
+    for i in 0..std.num.min(n, map.len()) { if map[i].to_u64() != i { return false } }
+    true
+}
+
+/// Remembers the dictionary column that `emit_derived` just looked at.
+priv fn add_source(mut e: Enc1, col: u32) {
+    let source = Source { col, ids: e.tids.clone(), entries: e.dict.list.len(), text: std.hash.xxh64(e.dict.list.data, 0) }
+    e.sources.push(move source)
+}
+
+/// Appends one id per row to `e.raw` and emits it: `e.ids[k]` for row `rows[k]`, `none` for the other rows.
+priv fn emit_row_ids(mut e: Enc1, col: u32, enc: Enc, rows: [u32], none: u64, lo: u64) {
+    let ids = std.mem.take(mut e.tmp)
+    fill_all(mut ids, e.group.rows, none)
+    for k in 0..rows.len() { ids[rows[k].to_u64()] = e.ids[k] }
+    let base = min_max(ids).0
+    emit_ints(mut e, col, enc, ids, base, rows.len(), lo, 0)
+    e.tmp = ids
+}
+
+/// Splits every string into a template and variables: the templates go to `e.dict`, the template of each
+/// string to `e.ids` and the variables to `e.vars`. False when the strings do not suit it.
+priv fn split_all(mut e: Enc1, strs: [StrRef], bufs: [olly.core.RowBuf]) -> bool {
     let cap = std.num.max(MIN_TEMPLATE_CAP, strs.len() / 4)
     interner_reset(mut e.dict, strs.len())
     e.ids.clear()
     list_clear(mut e.vars)
     for s in strs {
-        let body = str_of(bufs, s)
-        if std.bytes.find_byte(body, 0, body.len(), VAR_MARK) < body.len() { return false }
-        split_body(body, e.cls, mut e.alt, mut e.vars)
+        let x = str_of(bufs, s)
+        if std.bytes.find_byte(x, 0, x.len(), VAR_MARK) < x.len() { return false }
+        split_body(x, e.cls, mut e.alt, mut e.vars)
         e.ids.push(intern(mut e.dict, e.alt))
         if e.dict.list.len() > cap { return false }
     }
+    sort_dict(mut e)
+    true
+}
+
+/// Sorts the entries of `e.dict` by their bytes and renumbers `e.ids`. Templates that differ in their
+/// last words then lie side by side, where zstd finds them. Nothing may be interned after this.
+priv fn sort_dict(mut e: Enc1) {
+    let from = std.mem.replace(mut e.dict.list, StrList.new())
+    let by_text: Vec<u64> = Vec.from_fn(from.len()) { i => i }
+    by_text.sort_by { a, b => std.bytes.cmp(from.entry(a), from.entry(b)) }
+    fill_all(mut e.tmp, from.len(), 0u64)
+    e.dict.list.data.reserve_u8(from.data.len())
+    for k in 0..by_text.len() {
+        list_push(mut e.dict.list, from.entry(by_text[k]))
+        e.tmp[by_text[k]] = k
+    }
+    for i in 0..e.ids.len() { e.ids[i] = e.tmp[e.ids[i]] }
+}
+
+/// Appends the variables that `split_all` found to `e.raw`. Fills `e.cuts`.
+priv fn vars_raw(mut e: Enc1) {
+    e.tids.clear()
+    for id in e.ids { e.tids.push(id.to_u32()) }
+    plan_slots(mut e.plan, e.dict.list, e.tids)
+    stream_order(e.plan, e.tids, mut e.order)
+    put_vars(mut e.raw, e.vars, e.plan, e.order, mut e.tmp, mut e.words, mut e.cuts)
+}
+
+priv fn emit_parts(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64) {
+    let mark = e.buf.len()
+    join_parts(e.raw, mut e.cuts)
+    let zstd = pack_parts(e.raw, e.cuts, mut e.zs, mut e.buf)
+    add_stored(mut e, col, enc, present, lo, 0, mark, zstd)
+}
+
+/// Writes the body as templates. Returns false, with nothing written, when the rows do not suit it.
+priv fn put_templates(mut e: Enc1, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) -> bool {
+    if !split_all(mut e, strs, bufs) { return false }
     let n = strs.len()
     let templates = e.dict.list.len()
     e.raw.clear()
@@ -329,14 +665,26 @@ priv fn put_templates(mut e: Enc1, rows: [u32], strs: [StrRef], bufs: [olly.core
     put_list(mut e.raw, e.dict.list, mut e.tmp)
     emit(mut e, C_BODY, Enc.Templates, n, std.u64.MAX, 0)
     e.raw.clear()
-    put_row_ids(mut e, rows, templates)
-    emit(mut e, C_BODY_IDS, Enc.TemplateIds, n, 0, 0)
+    emit_row_ids(mut e, C_BODY_IDS, Enc.TemplateIds, rows, templates, 0)
     if e.vars.len() > 0 {
         e.raw.clear()
-        e.raw.push_u32_le(e.vars.len().to_u32())
-        put_list(mut e.raw, e.vars, mut e.tmp)
-        emit(mut e, C_BODY_VARS, Enc.Vars, n, 0, 0)
+        e.cuts.clear()
+        vars_raw(mut e)
+        emit_parts(mut e, C_BODY_VARS, Enc.Vars, n, 0)
     }
+    true
+}
+
+/// Writes a string column as templates in one chunk. Returns false when the strings do not suit it.
+priv fn emit_split(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf], fp: u64) -> bool {
+    if !split_all(mut e, strs, bufs) || e.vars.len() == 0 { return false }
+    begin_raw(mut e, rows)
+    e.cuts.clear()
+    e.raw.push_u32_le(e.dict.list.len().to_u32())
+    put_list(mut e.raw, e.dict.list, mut e.tmp)
+    put_ints(mut e.raw, e.ids)
+    vars_raw(mut e)
+    emit_parts(mut e, col, Enc.Split, strs.len(), fp)
     true
 }
 
@@ -475,22 +823,24 @@ priv fn select_rows(bufs: [olly.core.RowBuf], lo: i64, hi: i64) -> Vec<RowRef> {
 // ---- row groups ----
 
 priv fn put_time_cols(mut e: Enc1, mut g: Gather, refs: [RowRef]) {
+    let ts: Vec<i64> = Vec.from_fn(refs.len()) { i => refs[i].ts }
+    let scale = time_scale(ts)
+    let factor = time_factor(scale).to_i64()
     g.nums.clear()
-    for r in refs { g.nums.push(r.ts.to_u64()) }
-    e.raw.clear()
-    put_deltas(mut e.raw, g.nums, mut e.tmp)
-    emit(mut e, C_TS, Enc.Delta, refs.len(), refs[0].ts.to_u64(), refs[refs.len() - 1].ts.to_u64())
+    for t in ts { g.nums.push((t / factor).to_u64()) }
+    put_delta_col(mut e, C_TS, g.nums, scale, ts[0].to_u64(), ts[ts.len() - 1].to_u64())
     g.nums.clear()
-    let lo = refs[0].seq
-    let hi = refs[0].seq
-    for r in refs {
-        g.nums.push(r.seq)
-        lo = std.num.min(lo, r.seq)
-        hi = std.num.max(hi, r.seq)
-    }
+    for r in refs { g.nums.push(r.seq) }
+    let (lo, hi) = min_max(g.nums)
+    put_delta_col(mut e, C_SEQ, g.nums, 0, lo, hi)
+}
+
+priv fn put_delta_col(mut e: Enc1, col: u32, xs: [u64], scale: u8, lo: u64, hi: u64) {
     e.raw.clear()
-    put_deltas(mut e.raw, g.nums, mut e.tmp)
-    emit(mut e, C_SEQ, Enc.Delta, refs.len(), lo, hi)
+    let steps = std.mem.take(mut e.tmp)
+    delta_steps(mut e.raw, xs, scale, mut steps)
+    emit_ints(mut e, col, Enc.Delta, steps, min_max(steps).0, xs.len(), lo, hi)
+    e.tmp = steps
 }
 
 priv fn put_byte_col(mut e: Enc1, col: u32, refs: [RowRef], get: (RowRef) -> u8) {
@@ -505,8 +855,34 @@ priv fn put_byte_col(mut e: Enc1, col: u32, refs: [RowRef], get: (RowRef) -> u8)
     }
     if lo == hi {
         emit_const(mut e, col, [lo], lo.to_u64(), hi.to_u64())
-    } else {
+    } else if !emit_derived_bytes(mut e, col, lo.to_u64(), hi.to_u64()) {
         emit(mut e, col, Enc.Bytes, refs.len(), lo.to_u64(), hi.to_u64())
+    }
+}
+
+/// Like `emit_derived` for the byte column in `e.raw`.
+priv fn emit_derived_bytes(mut e: Enc1, col: u32, lo: u64, hi: u64) -> bool {
+    set_len(mut e.tids, e.raw.len(), 0u32)
+    for i in 0..e.raw.len() { e.tids[i] = e.raw[i].to_u32() }
+    let map: Vec<u32> = []
+    for s in e.sources {
+        if !map_between(s, e.tids, 0, mut map) { continue }
+        e.raw.clear()
+        e.raw.push_u32_le(s.col)
+        for x in map { e.raw.push_byte(x.to_u8()) }
+        emit(mut e, col, Enc.DerivedBytes, e.tids.len(), lo, hi)
+        return true
+    }
+    false
+}
+
+/// Moves the last chunk of `g` to its place in column order.
+priv fn place_last(mut g: RowGroup) {
+    let i = g.cols.len() - 1
+    while i > 0 && g.cols[i - 1] > g.cols[i] {
+        g.cols.swap(i - 1, i)
+        g.chunks.swap(i - 1, i)
+        i -= 1
     }
 }
 
@@ -526,8 +902,7 @@ priv fn put_trace_col(mut e: Enc1, mut g: Gather, refs: [RowRef], bufs: [olly.co
     e.raw.clear()
     e.raw.push_u32_le(none.to_u32())
     e.raw.push_bytes(e.dict.list.data)
-    put_row_ids(mut e, g.rows, none)
-    emit(mut e, C_TRACE, Enc.Trace, g.rows.len(), 0, 0)
+    emit_row_ids(mut e, C_TRACE, Enc.Trace, g.rows, none, 0)
 }
 
 priv fn put_id_col(mut e: Enc1, mut g: Gather, col: u32, refs: [RowRef], bufs: [olly.core.RowBuf]) {
@@ -542,9 +917,72 @@ priv fn put_id_col(mut e: Enc1, mut g: Gather, col: u32, refs: [RowRef], bufs: [
         g.nums.push(std.bytes.load_u64_le(id, 0))
     }
     if g.rows.len() == 0 { return }
+    if col == C_PARENT && put_parents(mut e, g, refs, bufs) { return }
     begin_raw(mut e, g.rows)
     put_words(mut e.raw, g.nums)
-    emit(mut e, col, Enc.Fixed8, g.rows.len(), 0, 0)
+    if !random_ids(g.nums, mut e.present) {
+        emit(mut e, col, Enc.Fixed8, g.rows.len(), 0, 0)
+        return
+    }
+    let mark = e.buf.len()
+    e.buf.push_bytes(e.raw)
+    add_stored(mut e, col, Enc.Fixed8, g.rows.len(), 0, 0, mark, false)
+}
+
+/// Writes the parent ids in `g` as rows whose span id they are. Returns false, with nothing written,
+/// when less than half of them are in this row group.
+@overflow(wrap)
+priv fn put_parents(mut e: Enc1, g: Gather, refs: [RowRef], bufs: [olly.core.RowBuf]) -> bool {
+    interner_reset(mut e.dict, refs.len())
+    // Row of each entry of `e.dict`.
+    e.order.clear()
+    for i in 0..refs.len() {
+        let id = bufs[refs[i].buf.to_u64()].span_id(refs[i].row.to_u64())
+        if id.len() > 0 && intern(mut e.dict, id) == e.order.len() { e.order.push(i.to_u32()) }
+    }
+    e.ids.clear()
+    e.tmp.clear()
+    for k in 0..g.rows.len() {
+        if interned(e.dict, le8(g.nums[k])) is .Some(at) {
+            e.ids.push(1 + zigzag(g.rows[k].to_u64() - e.order[at].to_u64()))
+        } else {
+            e.ids.push(0)
+            e.tmp.push(g.nums[k])
+        }
+    }
+    if e.tmp.len() * 2 > g.rows.len() { return false }
+    begin_raw(mut e, g.rows)
+    e.raw.push_u32_le(e.tmp.len().to_u32())
+    put_words(mut e.raw, e.tmp)
+    let codes = std.mem.take(mut e.ids)
+    let base = min_max(codes).0
+    emit_ints(mut e, C_PARENT, Enc.Parents, codes, base, codes.len(), 0, 0)
+    e.ids = codes
+    true
+}
+
+/// True when zstd cannot shrink these ids: hardly any id repeats, and their bytes look random.
+/// `seen` is scratch space.
+@overflow(wrap)
+priv fn random_ids(ids: [u64], mut seen: Vec<u64>) -> bool {
+    if ids.len() < MIN_RANDOM_IDS { return false }
+    fill_all(mut seen, SEEN_SLOTS, 0u64)
+    let repeats: u64 = 0
+    let ones: u64 = 0
+    // Together they show whether every bit is 1 in some id and 0 in another.
+    let any: u64 = 0
+    let all = std.u64.MAX
+    for id in ids {
+        let at = std.hash.mix64(id) % SEEN_SLOTS
+        if seen[at] == id { repeats += 1 }
+        seen[at] = id
+        ones += id.popcount()
+        any |= id
+        all &= id
+    }
+    let bits = ids.len() * 64
+    let even = ones > bits / 100 * 48 && ones < bits / 100 * 52
+    any == std.u64.MAX && all == 0 && even && repeats * 50 < ids.len()
 }
 
 /// Collects a core string column. An empty string counts as missing.
@@ -590,6 +1028,7 @@ priv fn put_attr_cols(mut e: Enc1, mut g: Gather, bufs: [olly.core.RowBuf]) {
         } else {
             put_bool_col(mut e, col, g.vals[raw].rows, g.vals[raw].nums)
         }
+        share_chunk(mut e)
         g.vals[raw].rows.clear()
         g.vals[raw].nums.clear()
         g.vals[raw].strs.clear()
@@ -600,6 +1039,7 @@ priv fn put_attr_cols(mut e: Enc1, mut g: Gather, bufs: [olly.core.RowBuf]) {
 /// Encodes one row group into `e.buf` and returns its footer entry.
 priv fn encode_group(mut e: Enc1, mut g: Gather, refs: [RowRef], first: u64, bufs: [olly.core.RowBuf]) -> RowGroup {
     e.group = RowGroup { rows: refs.len(), min_ts: refs[0].ts, max_ts: refs[refs.len() - 1].ts, cols: [], chunks: [] }
+    e.sources.clear()
     put_time_cols(mut e, mut g, refs)
     g.rows.clear()
     g.nums.clear()
@@ -608,13 +1048,15 @@ priv fn encode_group(mut e: Enc1, mut g: Gather, refs: [RowRef], first: u64, buf
         g.nums.push(bias(bufs[refs[i].buf.to_u64()].dur(refs[i].row.to_u64())))
     }
     put_int_col(mut e, C_DUR, g.rows, g.nums)
-    put_byte_col(mut e, C_NUM1, refs) { r => bufs[r.buf.to_u64()].num1(r.row.to_u64()) }
     put_byte_col(mut e, C_NUM2, refs) { r => bufs[r.buf.to_u64()].num2(r.row.to_u64()) }
     put_trace_col(mut e, mut g, refs, bufs)
     put_id_col(mut e, mut g, C_SPAN, refs, bufs)
     put_id_col(mut e, mut g, C_PARENT, refs, bufs)
     put_core_str(mut e, mut g, C_SERVICE, refs, bufs)
     put_core_str(mut e, mut g, C_NAME, refs, bufs)
+    // After the name, which often gives it: severity text and number, span name and kind.
+    put_byte_col(mut e, C_NUM1, refs) { r => bufs[r.buf.to_u64()].num1(r.row.to_u64()) }
+    place_last(mut e.group)
     put_core_str(mut e, mut g, C_BODY, refs, bufs)
     gather_attrs(mut g, refs, first, bufs)
     put_attr_cols(mut e, mut g, bufs)
@@ -658,9 +1100,10 @@ priv fn write_file(
     let m = new_meta(signal, gen, refs)
     m.attrs = assign_columns(mut g, refs, bufs)
     let size = std.num.clamp(opts.rg_rows, 1, MAX_RG_ROWS)
+    let max_bytes = std.num.clamp(opts.rg_bytes, 1, MAX_RG_BYTES)
     let at: u64 = 0
     while at < refs.len() {
-        let end = std.num.min(at + size, refs.len())
+        let end = group_end(bufs, refs, at, size, max_bytes)
         let group = encode_group(mut e, mut g, refs[at..end], at, bufs)
         for c in group.chunks {
             if c.raw_len.to_u64() > MAX_CHUNK_BYTES { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
@@ -673,6 +1116,26 @@ priv fn write_file(
     flush(fd, mut e)?
     std.sys.Fs.sync(fd, .Stable)?
     WriteStats { rows: m.rows, row_groups: m.groups.len(), file_bytes: e.base, min_ts: m.min_ts, max_ts: m.max_ts }
+}
+
+/// Encoded size of a row in its batch, which is at least the size of its strings.
+priv fn row_bytes(bufs: [olly.core.RowBuf], r: RowRef) -> u64 {
+    let b = r.buf.to_u64()
+    let next = r.row.to_u64() + 1
+    let end = if next < bufs[b].len() { bufs[b].off(next) } else { bufs[b].data.len() }
+    end - bufs[b].off(next - 1)
+}
+
+/// End of the row group that starts at row `at`: at least one row, then as many as both limits allow.
+priv fn group_end(bufs: [olly.core.RowBuf], refs: [RowRef], at: u64, max_rows: u64, max_bytes: u64) -> u64 {
+    let bytes = row_bytes(bufs, refs[at])
+    let end = at + 1
+    while end < refs.len() && end - at < max_rows {
+        bytes += row_bytes(bufs, refs[end])
+        if bytes > max_bytes { break }
+        end += 1
+    }
+    end
 }
 
 priv fn new_meta(signal: olly.core.Signal, gen: u64, refs: [RowRef]) -> Meta {

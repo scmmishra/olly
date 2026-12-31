@@ -108,17 +108,36 @@ pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
 // Chunk bytes after decompression. `rows` and `np` (rows with a value) come from the footer.
 // [bitmap] is present only when np < rows.
 //   Ints    [bitmap] ints(np), values biased
-//   Delta   first: u64, ints(rows - 1) of zigzag(next - previous)
+//   Delta   head: u8, first: u64, ints(rows - 1) of the steps from one value to the next.
+//           head = power of ten (0, 3 or 6) that `first` and the steps are multiplied by, plus
+//           SIGNED_STEPS when the steps are zigzag coded (without it no step is negative)
 //   Bytes   rows bytes
-//   Float   [bitmap] np * 8 bytes
+//   Float   [bitmap] ints(np) of the f64 bits, with base 0
+//   Decimal [bitmap] scale: u8 (0..=4), n: u32, n * (position: u32, f64 bits: u64), ints(np), biased.
+//           Value i = ints[i] / 10^scale. The listed positions, ascending, are the values that a
+//           decimal cannot hold (NaN, infinities, -0.0); their ints are fillers.
 //   Bool    [bitmap] bitmap over rows with the values
 //   Fixed8  [bitmap] np * 8 bytes
 //   Trace   n: u32, n * 16 bytes, ints(rows) of entry indexes (n = none)
 //   Dict    n: u32, list(n), ints(rows) of entry indexes (n = none)
+//   Derived column: u32, n: u32, list(n), m: u32, ints(m). The other column has a Dict chunk with m - 1
+//           entries in the same row group. A row with entry index i there has entry index ints[i] here.
+//   DerivedBytes  column: u32, then m bytes. Like Derived for a byte column: byte i is the value itself.
 //   Plain   [bitmap] list(np)
-//   Templates and Vars   n: u32, list(n)
+//   Prefixed [bitmap] prefix, list(np). Each value is the prefix followed by its entry.
+//   Numbered [bitmap] prefix, ints(np). Each value is the prefix followed by the integer in decimal.
+//           A prefix is its length (u32, at most MAX_PREFIX) and its bytes.
+//   Split    [bitmap] n: u32, list(n) of templates, ints(np) of template indexes, vars (see slots.blood)
+//   Parents  [bitmap] n: u32, n * 8 bytes, ints(np) of codes. Code 0: the next of the n listed ids.
+//           Else code - 1 = zigzag(row - other), and the id is the span id of row `other`.
+//   Templates            n: u32, list(n)
+//   Vars                 vars (see slots.blood), for C_BODY and C_BODY_IDS of the same row group
 //   TemplateIds          ints(rows) of template indexes (template count = none)
 // list(n) is ints(n) of entry lengths, then the entry bytes.
+
+/// Bounds what a small damaged chunk can expand to.
+priv const MAX_PREFIX: u64 = 256
+priv const SIGNED_STEPS: u8 = 0x80
 
 priv fn put_list(mut out: Vec<u8>, l: StrList, mut tmp: Vec<u64>) {
     tmp.clear()
@@ -188,7 +207,7 @@ priv fn done(d: [u8], at: u64) fails { SegError } {
 priv fn decode_ints(d: [u8], rows: u64, np: u64, mut out: IntCol) fails { SegError } {
     let at: u64 = 0
     get_present(d, mut at, rows, np, mut out.present)?
-    get_ints(d, mut at, np, mut out.vals, 0i64) { x => unbias(x) }?
+    get_ints(d, mut at, np, SIGN, mut out.vals)?
     done(d, at)?
     spread(mut out.vals, out.present, rows, np, 0i64)
     out.n_present = np
@@ -197,10 +216,88 @@ priv fn decode_ints(d: [u8], rows: u64, np: u64, mut out: IntCol) fails { SegErr
 priv fn decode_floats(d: [u8], rows: u64, np: u64, mut out: FloatCol) fails { SegError } {
     let at: u64 = 0
     get_present(d, mut at, rows, np, mut out.present)?
-    let p = take(d, mut at, np * 8)?
+    get_ints(d, mut at, np, 0, mut out.vals)?
     done(d, at)?
-    set_len(mut out.vals, np, 0.0f64)
-    for i in 0..np { out.vals[i] = std.f64.from_bits(std.bytes.load_u64_le(p, i * 8)) }
+    spread(mut out.vals, out.present, rows, np, 0.0f64)
+    out.n_present = np
+}
+
+priv const MAX_SCALE: u64 = 4
+priv const TENS: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0]
+
+/// The integer nearest to `v * ten`. `x / ten` of the result need not give `v` back.
+@inline
+priv fn to_scaled(v: f64, ten: f64) -> i64 {
+    let x = v * ten
+    (if x < 0.0 { x - 0.5 } else { x + 0.5 }).to_i64()
+}
+
+@inline
+priv fn from_scaled(x: i64, ten: f64) -> f64 { x.to_f64() / ten }
+
+/// NaN, the infinities and -0.0, which no scaled integer gives back.
+@inline
+priv fn needs_bits(bits: u64) -> bool { bits == SIGN || (bits >> 52) & 0x7FF == 0x7FF }
+
+/// The smallest decimal scale that gives back every value except those of `needs_bits`, bit for bit.
+priv fn decimal_scale(bits: [u64]) -> Option<u64> {
+    for s in 0..MAX_SCALE + 1 {
+        let ten = TENS[s]
+        let ok = true
+        for b in bits {
+            if std.f64.to_bits(from_scaled(to_scaled(std.f64.from_bits(b), ten), ten)) != b && !needs_bits(b) {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(s) }
+    }
+    .None
+}
+
+/// Writes the head of a Decimal chunk and leaves the biased integers in `ints`.
+priv fn put_decimal_head(mut out: Vec<u8>, bits: [u64], scale: u64, mut ints: Vec<u64>) {
+    let ten = TENS[scale]
+    let odd: u32 = 0
+    // A filler repeats the value before it, or the first real one, so it does not widen the range.
+    let last = SIGN
+    for i in 0..bits.len() {
+        let k = bits.len() - 1 - i
+        if needs_bits(bits[k]) { odd += 1 } else { last = bias(to_scaled(std.f64.from_bits(bits[k]), ten)) }
+    }
+    out.push_byte(scale.to_u8())
+    out.push_u32_le(odd)
+    ints.clear()
+    for i in 0..bits.len() {
+        if needs_bits(bits[i]) {
+            out.push_u32_le(i.to_u32())
+            out.push_u64_le(bits[i])
+        } else {
+            last = bias(to_scaled(std.f64.from_bits(bits[i]), ten))
+        }
+        ints.push(last)
+    }
+}
+
+priv fn decode_decimals(d: [u8], rows: u64, np: u64, mut out: FloatCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    let scale = take_u8(d, mut at)?.to_u64()
+    if scale > MAX_SCALE { fail bad("bad decimal scale") }
+    let ten = TENS[scale]
+    let odd = take_u32(d, mut at)?
+    let list = take(d, mut at, odd * 12)?
+    get_ints(d, mut at, np, SIGN, mut out.vals)?
+    done(d, at)?
+    // So far each value is an integer in the bits of a float.
+    for i in 0..np { out.vals[i] = from_scaled(std.f64.to_bits(out.vals[i]).to_i64(), ten) }
+    let next: u64 = 0
+    for k in 0..odd {
+        let i = std.bytes.load_u32_le(list, k * 12).to_u64()
+        if i < next || i >= np { fail bad("exception out of place") }
+        out.vals[i] = std.f64.from_bits(std.bytes.load_u64_le(list, k * 12 + 4))
+        next = i + 1
+    }
     spread(mut out.vals, out.present, rows, np, 0.0f64)
     out.n_present = np
 }
@@ -239,6 +336,42 @@ priv fn decode_ids8(d: [u8], rows: u64, np: u64, mut out: IdCol) fails { SegErro
     out.n_present = np
 }
 
+/// Decodes a Parents chunk. `spans` is the span id column of the same row group.
+priv fn decode_parents(d: [u8], rows: u64, np: u64, spans: IdCol, mut out: IdCol) fails { SegError } {
+    let at: u64 = 0
+    get_present(d, mut at, rows, np, mut out.present)?
+    let n = take_u32(d, mut at)?
+    let list = take(d, mut at, n * 8)?
+    let codes: Vec<u64> = []
+    get_ints(d, mut at, np, 0, mut codes)?
+    done(d, at)?
+    fill_all(mut out.data, rows * 8, 0u8)
+    let dst = out.data.slice_mut(0, rows * 8)
+    let used: u64 = 0
+    let j: u64 = 0
+    for i in 0..rows {
+        if !bit(out.present, i) { continue }
+        let code = codes[j]
+        j += 1
+        if code == 0 {
+            if used == n { fail bad("too few listed ids") }
+            std.bytes.store_u64_le_slice(mut dst, i * 8, std.bytes.load_u64_le(list, used * 8))
+            used += 1
+            continue
+        }
+        let other = row_before(i, code - 1)
+        if other >= rows || !bit(spans.present, other) { fail bad("parent row has no span id") }
+        std.bytes.store_u64_le_slice(mut dst, i * 8, std.bytes.load_u64_le(spans.data, other * 8))
+    }
+    if used != n { fail bad("too many listed ids") }
+    out.n_present = np
+}
+
+/// The row that lies `step` before row `i`, where `step` is zigzag coded. Wraps for a bad step.
+@inline
+@overflow(wrap)
+priv fn row_before(i: u64, step: u64) -> u64 { i - ((step >> 1) ^ (0 - (step & 1))) }
+
 priv fn decode_trace(d: [u8], rows: u64, mut out: TraceCol) fails { SegError } {
     let at: u64 = 0
     let n = take_u32(d, mut at)?
@@ -261,10 +394,59 @@ priv fn decode_dict(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegErr
     out.n_present = np
 }
 
-priv fn decode_plain(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegError } {
+/// Decodes a Derived chunk up to the part that needs the other column. Returns the id of that column
+/// and fills `map`, which gives the entry of a row from its entry there.
+priv fn decode_derived(d: [u8], rows: u64, mut list: StrList, mut map: Vec<u32>) -> u32 fails { SegError } {
+    let at: u64 = 0
+    let from = take_u32(d, mut at)?.to_u32()
+    let n = take_u32(d, mut at)?
+    if n > rows { fail bad("more dictionary entries than rows") }
+    get_list(d, mut at, n, mut list)?
+    let m = take_u32(d, mut at)?
+    if m > rows + 1 { fail bad("more dictionary entries than rows") }
+    get_u32s(d, mut at, m, n, mut map)?
+    done(d, at)?
+    from
+}
+
+/// Fills `out` from the bytes `map` of a DerivedBytes chunk. `from` is the other column.
+priv fn map_bytes(from: StrCol, map: [u8], mut out: Vec<u8>) fails { SegError } {
+    if !from.is_dict || map.len() != from.list.len() + 1 { fail bad("derived column does not match its source") }
+    set_len(mut out, from.ids.len(), 0u8)
+    for i in 0..from.ids.len() { out[i] = map[from.ids[i].to_u64()] }
+}
+
+/// Finishes `decode_derived`: `from` is the other column.
+priv fn map_ids(from: StrCol, map: [u32], np: u64, mut out: StrCol) fails { SegError } {
+    if !from.is_dict || map.len() != from.list.len() + 1 { fail bad("derived column does not match its source") }
+    set_len(mut out.ids, from.ids.len(), 0u32)
+    for i in 0..from.ids.len() { out.ids[i] = map[from.ids[i].to_u64()] }
+    out.is_dict = true
+    out.present.clear()
+    out.n_present = np
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Decodes the string encodings without a dictionary: Plain, Prefixed, Numbered and Split.
+priv fn decode_flat(enc: Enc, d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegError } {
     let at: u64 = 0
     get_present(d, mut at, rows, np, mut out.present)?
-    get_list(d, mut at, np, mut out.list)?
+    if enc == Enc.Plain {
+        get_list(d, mut at, np, mut out.list)?
+    } else if enc == Enc.Split {
+        get_split(d, mut at, np, mut out.list)?
+    } else {
+        let prefix = take_bytes(d, mut at)?
+        if prefix.len() > MAX_PREFIX { fail bad("prefix is too long") }
+        if enc == Enc.Numbered {
+            list_clear(mut out.list)
+            get_numbered(d, mut at, np, prefix, mut out.list)?
+        } else {
+            get_prefixed(d, mut at, np, prefix, mut out.list)?
+        }
+    }
     done(d, at)?
     if np < rows {
         // Offsets of `np` entries become offsets of `rows` entries: a missing row repeats its start.
@@ -286,6 +468,126 @@ priv fn decode_plain(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegEr
     out.ids.clear()
     out.n_present = np
 }
+
+priv fn get_prefixed(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: StrList) fails { SegError } {
+    let tails = StrList.new()
+    get_list(d, mut at, n, mut tails)?
+    check_list_size(tails.data.len() + n * prefix.len())?
+    list_clear(mut out)
+    out.data.reserve_u8(tails.data.len() + n * prefix.len())
+    for i in 0..n {
+        out.data.push_bytes(prefix)
+        list_push(mut out, tails.entry(i))
+    }
+}
+
+priv fn get_split(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
+    let templates = StrList.new()
+    let count = take_u32(d, mut at)?
+    if count > n { fail bad("more templates than rows") }
+    get_list(d, mut at, count, mut templates)?
+    let ids: Vec<u32> = []
+    get_u32s(d, mut at, n, count, mut ids)?
+    let vars = StrList.new()
+    let plan = plan_new()
+    get_vars(d, mut at, templates, ids, mut plan, mut StrList.new(), mut vars)?
+    if plan.uses[count] != 0 { fail bad("value without a template") }
+    // Every mark of a template is replaced, so this is a little too much.
+    let total = vars.data.len()
+    for e in 0..count { total += plan.uses[e] * templates.entry(e).len() }
+    check_list_size(total)?
+    list_clear(mut out)
+    out.data.reserve_u8(total)
+    let v: u64 = 0
+    for e in ids {
+        fill_template(templates.entry(e.to_u64()), vars, mut v, mut out.data)
+        out.offs.push(out.data.len().to_u32())
+    }
+}
+
+/// Appends `n` values, each `prefix` and a number, to `out`.
+@overflow(wrap)
+priv fn get_numbered(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: StrList) fails { SegError } {
+    let nums: Vec<u64> = []
+    get_ints(d, mut at, n, 0, mut nums)?
+    let base = out.data.len()
+    let most = base + n * (prefix.len() + MAX_DIGITS)
+    check_list_size(most)?
+    out.offs.reserve(n)
+    out.data.resize_u8(most, 0)
+    let dst = out.data.slice_mut(0, most)
+    let end = base
+    for x in nums {
+        for c in prefix {
+            dst[end] = c
+            end += 1
+        }
+        if x < 1000 {
+            // Most numbers in logs are short. Room for MAX_DIGITS bytes is left, so 4 can be written.
+            let text = SHORT_NUMBERS[x]
+            std.bytes.store_u32_le_slice(mut dst, end, text)
+            end += (text >> 24).to_u64()
+        } else {
+            let to = end + digits_in(x)
+            put_digits(mut dst, end, to, x)
+            end = to
+        }
+        out.offs.push(end.to_u32())
+    }
+    out.data.truncate(end)
+}
+
+/// Digits of the largest u64.
+priv const MAX_DIGITS: u64 = 20
+
+/// The decimal text of 0 to 999 in the low three bytes, first digit lowest, and its length in the top one.
+priv const SHORT_NUMBERS: [u32; 1000] = short_numbers()
+
+priv fn short_numbers() -> [u32; 1000] {
+    let t: [u32; 1000] = [0; 1000]
+    for x in 0u32..1000 {
+        let a = 48 + x / 100
+        let b = 48 + x / 10 % 10
+        let c = 48 + x % 10
+        let text = if x >= 100 { a | (b << 8) | (c << 16) | (3 << 24) } else if x >= 10 { b | (c << 8) | (2 << 24) } else { c | (1 << 24) }
+        t[x.to_u64()] = text
+    }
+    t
+}
+
+/// Writes the decimal text of `x` over `dst[from..to]`, which has exactly its length.
+@inline
+@overflow(wrap)
+priv fn put_digits(mut dst: [u8], from: u64, to: u64, x: u64) {
+    let v = x
+    let k = to
+    // Two digits per division.
+    while k >= from + 2 {
+        k -= 2
+        let q = v / 100
+        let two = (v - q * 100).to_u32()
+        let tens = two / 10
+        dst[k] = '0' + tens.to_u8()
+        dst[k + 1] = '0' + (two - tens * 10).to_u8()
+        v = q
+    }
+    if k > from { dst[from] = '0' + v.to_u8() }
+}
+
+/// Length of `x` in decimal.
+@inline
+@overflow(wrap)
+priv fn digits_in(x: u64) -> u64 {
+    // 1233 / 4096 is just above log10(2), so this is the length or one less.
+    let n = ((64 - (x | 1).leading_zeros()) * 1233) >> 12
+    if n < 20 && x >= POWERS[n] { n + 1 } else { std.num.max(n, 1) }
+}
+
+priv const POWERS: [u64; 20] = [
+    1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000
+    100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000
+    10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000
+]
 
 /// Every row holds `value`.
 priv fn const_str(value: [u8], rows: u64, mut out: StrCol) {
@@ -309,26 +611,49 @@ priv fn empty_str(rows: u64, mut out: StrCol) {
 @inline
 priv fn zigzag(d: u64) -> u64 { (d << 1) ^ (d.to_i64() >> 63).to_u64() }
 
-@overflow(wrap)
-priv fn put_deltas(mut out: Vec<u8>, xs: [u64], mut tmp: Vec<u64>) {
-    tmp.clear()
-    for i in 1..xs.len() { tmp.push(zigzag(xs[i] - xs[i - 1])) }
-    out.push_u64_le(xs[0])
-    put_ints(mut out, tmp)
+/// The largest factor of 1, 1000 and 1,000,000 that divides every value, as a power of ten.
+priv fn time_scale(xs: [i64]) -> u8 {
+    let e: u8 = 6
+    for x in xs {
+        if e == 6 && x % 1_000_000 != 0 { e = 3 }
+        if e == 3 && x % 1000 != 0 { return 0 }
+    }
+    e
 }
 
-/// Undoes `put_deltas` for a non-empty column.
+priv fn time_factor(e: u8) -> u64 { if e == 6 { 1_000_000 } else if e == 3 { 1000 } else { 1 } }
+
+/// Writes the head of a Delta chunk and leaves the stored steps in `steps`.
 @overflow(wrap)
-priv fn decode_deltas<T: std.Copy>(d: [u8], rows: u64, mut out: Vec<T>, zero: T, to: (u64) -> T, from: (T) -> u64) fails { SegError } {
+priv fn delta_steps(mut out: Vec<u8>, xs: [u64], scale: u8, mut steps: Vec<u64>) {
+    let signed = false
+    for i in 1..xs.len() { if (xs[i] - xs[i - 1]).to_i64() < 0 { signed = true } }
+    steps.clear()
+    for i in 1..xs.len() {
+        let d = xs[i] - xs[i - 1]
+        steps.push(if signed { zigzag(d) } else { d })
+    }
+    out.push_byte(scale | (if signed { SIGNED_STEPS } else { 0 }))
+    out.push_u64_le(xs[0])
+}
+
+/// Decodes a Delta chunk of a non-empty column.
+@overflow(wrap)
+priv fn decode_deltas<T: std.Copy + Stored>(d: [u8], rows: u64, mut out: Vec<T>, bits: (T) -> u64) fails { SegError } {
     if rows == 0 { fail bad("empty row group") }
     let at: u64 = 0
+    let head = take_u8(d, mut at)?
+    let scale = head & ~SIGNED_STEPS
+    if scale != 0 && scale != 3 && scale != 6 { fail bad("bad time scale") }
+    let factor = time_factor(scale)
     let acc = take_u64(d, mut at)?
-    get_ints(d, mut at, rows - 1, mut out, zero) { z => to((z >> 1) ^ (0 - (z & 1))) }?
+    get_ints(d, mut at, rows - 1, 0, mut out)?
     done(d, at)?
-    set_len(mut out, rows, zero)
+    set_len(mut out, rows, Stored.of<T>(0))
+    let signed = head & SIGNED_STEPS != 0
     for i in 0..rows {
-        let step = from(out[i])
-        out[i] = to(acc)
-        acc += step
+        let z = bits(out[i])
+        out[i] = Stored.of<T>(acc * factor)
+        acc += if signed { (z >> 1) ^ (0 - (z & 1)) } else { z }
     }
 }

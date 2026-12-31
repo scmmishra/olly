@@ -1,0 +1,36 @@
+
+== installing tools
+
+== building ollybench at 2727efa
+ok: built olly.bench.main -> build/ollybench
+
+== starting ClickHouse
+26.12.13.5
+
+== machine: olly-ch, AMD EPYC-Milan Processor x 4, 15.2 GB, Linux 6.8.0-163-generic
+
+== benchmark: 100000000 log rows, 20000000 spans, 3 days
+[12:29:20] 1,000,000 traces through the collector
+[12:29:37]   138,235 rows/s
+[12:29:37] 5,000,000 logs through the collector
+[12:30:30]   130,106 rows/s
+[12:30:31] staging 20,000,000 traces (not measured)
+[12:32:21]   staged 20,000,000 of 20,000,000 traces rows, 110 s
+[12:32:24] direct insert of 20,000,000 traces from 40 files, 1,673 MB
+[12:33:27]   314,902 rows/s. Waiting for merges
+[12:33:42] staging 100,000,000 logs (not measured)
+[12:35:26]   staged 20,000,000 of 100,000,000 logs rows, 104 s
+[12:37:13]   staged 40,000,000 of 100,000,000 logs rows, 212 s
+[12:38:58]   staged 60,000,000 of 100,000,000 logs rows, 316 s
+[12:40:45]   staged 80,000,000 of 100,000,000 logs rows, 423 s
+[12:42:30]   staged 100,000,000 of 100,000,000 logs rows, 528 s
+[12:42:39] direct insert of 100,000,000 logs from 200 files, 8,732 MB
+[12:49:59]   227,277 rows/s. Waiting for merges
+[12:50:46] staging 6,800,000 logs for the background load at 113,638 rows/s
+[12:51:21]   staged 6,800,000 of 6,800,000 logs rows, 34 s
+[12:51:22] restart with an empty page cache
+[12:51:28] every query once, cold
+[12:51:41] warm up
+[12:51:53] every query 30 times, hot
+[13:29:58] background load at 113,638 rows/s
+[13:30:08] every query 10 times, under load

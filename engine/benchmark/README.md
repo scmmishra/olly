@@ -23,7 +23,7 @@ Run the scripts as root on a machine that has no other job. `clickhouse_vm.sh` d
 NAME=clickhouse-100m LOG_ROWS=100000000 SPAN_ROWS=20000000 engine/benchmark/clickhouse_vm.sh
 
 # Olly, on another VM of the same type
-NAME=olly-100m LOG_ROWS=100000000 SPAN_ROWS=20000000 engine/scripts/bench_vm.sh
+NAME=olly-100m LOG_ROWS=100000000 SPAN_ROWS=20000000 engine/benchmark/olly_vm.sh
 
 # The comparison, anywhere
 engine/benchmark/compare.py olly-100m.json clickhouse-100m.json --name 100m --olly-machine "..." --clickhouse-machine "..."

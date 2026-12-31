@@ -1,0 +1,9 @@
+rows in range: ('100000000', '0.004')
+tion plain scan: count 21321666 seconds ['6.098', '4.489', '4.335']
+tion with index: count 21321666 seconds 2.092
+user plain scan: count 22143941 seconds ['4.307', '4.214', '4.187']
+user with index: count  seconds (query: SELECT count() FROM otel_logs WHERE Timest
+duct plain scan: count 31568982 seconds ['4.458', '4.256', '4.525']
+duct with index: count 31568982 seconds 2.015
+ount plain scan: count 9089219 seconds ['4.314', '1.387', '1.397']
+ount with index: count 9089219 seconds 1.818

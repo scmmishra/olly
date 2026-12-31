@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Benchmarks ClickHouse on a fresh Ubuntu machine, as root: installs ClickHouse, the OpenTelemetry
 # Collector and Blood, builds `ollybench`, loads the generated logs and spans, runs every query cold,
-# hot and under load, and prints the report. The data and the questions are those of scripts/bench_vm.sh.
+# hot and under load, and prints the report. The data and the questions are those of benchmark/olly_vm.sh.
 #
 #   engine/benchmark/clickhouse_vm.sh
 #
@@ -10,7 +10,7 @@
 #
 # It drops the ClickHouse databases `otel`, `otel_collector` and `stage`. Use a machine that has no other job.
 #
-# Settings, all optional environment variables. The first eight mean the same as in scripts/bench_vm.sh:
+# Settings, all optional environment variables. The first eight mean the same as in benchmark/olly_vm.sh:
 #   LOG_ROWS    log rows to load                       default 10000000
 #   SPAN_ROWS   spans to load                          default LOG_ROWS / 5
 #   DAYS        time range of the data in days         default 3

@@ -1,0 +1,6 @@
+host: olly-engine
+os: Linux 6.8.0-163-generic x86_64
+cpu: AMD EPYC-Milan Processor x 4
+memory: 15.2 GB
+disk of the data folder: 150G total, 141G free, /dev/sda1
+commit: 2727efa, blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)

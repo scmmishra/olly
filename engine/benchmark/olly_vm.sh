@@ -3,9 +3,9 @@
 # load tool, loads generated logs and spans, runs every query cold, hot and under load, and prints
 # the report.
 #
-#   curl -fsSL https://raw.githubusercontent.com/scmmishra/olly/main/engine/scripts/bench_vm.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/scmmishra/olly/main/engine/benchmark/olly_vm.sh | bash
 #
-# or, in a checkout: engine/scripts/bench_vm.sh. It then benchmarks that checkout as it is.
+# or, in a checkout: engine/benchmark/olly_vm.sh. It then benchmarks that checkout as it is.
 #
 # Settings, all optional environment variables:
 #   LOG_ROWS    log rows to load                       default 10000000
@@ -33,7 +33,7 @@ OLLY_REF=${OLLY_REF:-main}
 export BLOOD_VERSION=${BLOOD_VERSION:-0.0.28}
 
 say() { printf '\n== %s\n' "$*"; }
-die() { printf 'bench_vm: %s\n' "$*" >&2; exit 1; }
+die() { printf 'olly_vm: %s\n' "$*" >&2; exit 1; }
 
 need_tools() {
     # Blood compiles through Clang 16 or newer and links with lld. The package of `ld.lld` is `lld`.

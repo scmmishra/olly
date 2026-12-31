@@ -29,13 +29,13 @@ Rules that save time:
 
 ## How to work
 
-Other agents are editing other folders of the same package at the same time. A syntax error in any file blocks every `blood` command in that checkout, so do not develop in the main checkout.
+The main checkout must always compile, so do not develop in it.
 
-1. Make a private copy: `rm -rf /Users/shivammishra/scmmishra/olly/.work/<your-name> && cp -R /Users/shivammishra/scmmishra/olly/engine /Users/shivammishra/scmmishra/olly/.work/<your-name>`.
-2. Work only in your own folder(s) inside the copy. Do not change `core/`, `package.blood` or another agent's folder. If you need a change in `core/` or a new package dependency, stop and say so in your final report; do not work around it silently.
-3. Test with `blood test <your folder>` and `blood check <your folder>` in the copy. Use `blood test --release <folder>` for slow tests.
-4. When your tests pass, copy your folder(s) into the main checkout (`cp -R`), then run `blood test <your folder>` there once. If it fails because of a syntax error in a file that is not yours, wait a minute and retry, up to five times.
-5. Do not commit. Do not run `git` commands that change anything.
+1. Make a private copy under `/Users/shivammishra/scmmishra/olly/.work/`. Your task's spec names the folder.
+2. Work only in the copy. Your spec says which folders you own. Do not add a package dependency without saying so in your final report.
+3. Test with `blood check` and `blood test <folder>` in the copy. Use `blood test --release <folder>` for slow tests.
+4. Leave the finished work in the copy. The orchestrator merges it into the main checkout and commits. Do not run `git` commands that change anything.
+5. Put binaries and scratch data under `build/` in your copy. Never use `/tmp`.
 
 ## Quality bar
 
@@ -44,7 +44,7 @@ Other agents are editing other folders of the same package at the same time. A s
 - Untrusted input (network bytes, files) must never trap the process: check lengths before indexing.
 - Hot paths avoid per-row heap allocation and hidden clones (see the clone table in `references/traps.md`).
 - Keep functions short and names plain. Comments say what the code cannot: invariants, formats, reasons.
-- Disk is tight (about 15 GB free). Keep scratch data under 1 GB and delete it when done.
+- Keep scratch data under 2 GB and delete it when done.
 
 ## Final report
 

@@ -176,7 +176,11 @@ Each query has one fixed form per profile. We chose it on 10M logs and 10M spans
 
 `CORPUS=hard` keeps the services, the pods and the queries, and changes the rows: 2,480 message shapes instead of 62, opaque user ids of 22 letters and digits, 32-digit ids and 64-digit digests in bodies, JSON and multi-line bodies, half of the addresses IPv6, all 24 severities, more than 255 pairs of service and severity, and 5% of the rows up to 5 minutes late. It is a check of how much the result depends on the data.
 
-@@RESULTS@@## Known differences in fairness
+## Results at 10M logs and 10M spans
+
+`results/10m-run4-summary.md` and the two `10m-run4-*-comparison.md` files. This is a diagnostic: all three systems ran on one machine, one after the other, with 5 cold samples, and 10 rounds every 10 s under load. `tuned` was at least as fast as `stock` at the hot p95 on 15 of 18 queries, took 75.7 instead of 99.0 bytes per row, and loaded logs 1.3 times and spans 2.9 times as fast.
+
+## Known differences in fairness
 
 In favour of Olly:
 

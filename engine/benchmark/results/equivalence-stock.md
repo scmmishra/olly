@@ -25,11 +25,11 @@
 | count_common_substring | 10 | 10 | 1 | 0.0000% | - |
 | spans_by_trace_id | 10 | 10 | 4 to 11 | 0.0000% | - |
 | trace_endpoint | 10 | 10 | 6 to 30 | 0.0000% | - |
-| count_by_service_minute_1h | 10 | 10 | 660 to 688 | 0.0000% | - |
-| count_by_service_minute_all | 10 | 10 | 48,972 to 48,982 | 0.0000% | - |
+| count_by_service_minute_1h | 10 | 10 | 663 to 687 | 0.0000% | - |
+| count_by_service_minute_all | 10 | 10 | 48,902 to 48,916 | 0.0000% | - |
 | count_by_severity | 10 | 10 | 4 | 0.0000% | - |
 | span_duration_by_service | 10 | 10 | 17 | 0.7519% | - |
-| distinct_users_by_service | 10 | 10 | 20 | 0.7422% | - |
+| distinct_users_by_service | 10 | 10 | 20 | 0.7456% | - |
 | error_count_by_service | 10 | 10 | 10 | 0.0000% | - |
 
 Allowed relative difference: 4% for the distinct count and 2% for the p99, because each engine may use an estimate. Every other value must be equal to 9 digits. Rows are compared with all their fields.

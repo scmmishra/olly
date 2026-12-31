@@ -1,98 +1,35 @@
 namespace olly.core
 
-// Row-at-a-time filter evaluation over a `RowBuf`. This is the reference meaning of every
-// filter node for the engine. The memtable scan, live tail and segment verification use it.
+// Row-at-a-time filter evaluation over a `Record`. This is the reference meaning of every filter node. The
+// engine evaluates columns (query/filter.blood), and the tests compare it with this.
 
-/// A filter prepared for one `RowBuf`: attribute keys resolved to that batch's key ids.
-pub struct RowEval {
-    /// Per `Query.keys` index: the batch key id, or -1 when the batch never uses the key.
-    pub key_ids: Vec<i32>
-}
-
-pub fn RowEval.new(keys: Vec<str>, b: RowBuf) -> RowEval {
-    let key_ids: Vec<i32> = Vec.with_capacity(keys.len())
-    for k in keys {
-        if b.key_id(k) is .Some(id) {
-            key_ids.push(id.to_i32())
-        } else {
-            key_ids.push(-1)
-        }
-    }
-    RowEval { key_ids }
-}
-
-// Kinds of a field value read from a row.
-priv const K_MISSING: u8 = 0
-priv const K_STR: u8 = 1
-priv const K_INT: u8 = 2
-priv const K_FLOAT: u8 = 3
-priv const K_BOOL: u8 = 4
-
-@derive(Copy)
-priv struct FieldVal {
-    kind: u8
-    i: i64 = 0
-    f: f64 = 0.0
-    at: u64 = 0
-    len: u64 = 0
-}
-
-/// Start offset of slice `s` inside `b.data`. `s` must be lent by `b`.
-priv fn str_val(b: RowBuf, s: [u8], at: u64) -> FieldVal {
-    FieldVal { kind: if s.len() == 0 { K_MISSING } else { K_STR }, at, len: s.len() }
-}
-
-priv fn field_val(ev: RowEval, b: RowBuf, i: u64, field: Field) -> FieldVal {
+/// The value of a field, or `.None` when it is missing. An empty core string counts as missing. Ids are not
+/// values here.
+priv fn field_value(keys: [str], r: Record, field: Field) -> Option<Value> {
     match field {
-        .Ts => FieldVal { kind: K_INT, i: b.ts(i) }
-        .Dur => FieldVal { kind: K_INT, i: b.dur(i) }
-        .Num1 => FieldVal { kind: K_INT, i: b.num1(i).to_i64() }
-        .Num2 => FieldVal { kind: K_INT, i: b.num2(i).to_i64() }
-        .TraceId => FieldVal { kind: if b.trace_id(i).len() == 0 { K_MISSING } else { K_STR } }
-        .SpanId => FieldVal { kind: if b.span_id(i).len() == 0 { K_MISSING } else { K_STR } }
-        .ParentId => FieldVal { kind: if b.parent_id(i).len() == 0 { K_MISSING } else { K_STR } }
-        .Service => FieldVal { kind: if b.service(i).len() == 0 { K_MISSING } else { K_STR }, len: 1 }
-        .Name => FieldVal { kind: if b.name(i).len() == 0 { K_MISSING } else { K_STR }, len: 2 }
-        .Body => FieldVal { kind: if b.body(i).len() == 0 { K_MISSING } else { K_STR }, len: 3 }
-        .Attr(k) => {
-            let id = ev.key_ids[k.to_u64()]
-            if id < 0 { return FieldVal { kind: K_MISSING } }
-            if b.attr_find(i, id.to_u16()) is .Some(a) {
-                if a.ty == T_STR { return FieldVal { kind: K_STR, at: a.at, len: a.len } }
-                if a.ty == T_INT { return FieldVal { kind: K_INT, i: b.attr_int(a) } }
-                if a.ty == T_FLOAT { return FieldVal { kind: K_FLOAT, f: b.attr_f64(a) } }
-                return FieldVal { kind: K_BOOL, i: if b.attr_bool(a) { 1 } else { 0 } }
-            }
-            FieldVal { kind: K_MISSING }
-        }
-    }
-}
-
-/// String bytes of a field, or `.None` when the field is missing or not a string.
-/// An empty core string (`service`, `name`, `body`) counts as missing. Id fields are not strings here.
-pub fn row_str(ev: RowEval, b: RowBuf, i: u64, field: Field) -> Option<[u8]> from { b } {
-    match field {
-        .Service => {
-            let s = b.service(i)
-            if s.len() == 0 { .None } else { .Some(s) }
-        }
-        .Name => {
-            let s = b.name(i)
-            if s.len() == 0 { .None } else { .Some(s) }
-        }
-        .Body => {
-            let s = b.body(i)
-            if s.len() == 0 { .None } else { .Some(s) }
+        .Ts => .Some(Value.Int(r.ts))
+        .Dur => .Some(Value.Int(r.dur))
+        .Num1 => .Some(Value.Int(r.num1.to_i64()))
+        .Num2 => .Some(Value.Int(r.num2.to_i64()))
+        .Service | .Name | .Body => {
+            let s = if field is .Service { r.service.clone() } else if field is .Name { r.name.clone() } else { r.body.clone() }
+            if s.len() == 0 { .None } else { .Some(Value.Str(s)) }
         }
         .Attr(k) => {
-            let id = ev.key_ids[k.to_u64()]
-            if id < 0 { return .None }
-            if b.attr_find(i, id.to_u16()) is .Some(a) {
-                if a.ty == T_STR { return .Some(b.attr_str(a)) }
-            }
+            // A duplicated key keeps its first value.
+            for a in r.attrs { if a.key == keys[k.to_u64()] { return .Some(a.val.clone()) } }
             .None
         }
         _ => .None
+    }
+}
+
+priv fn id_of(r: Record, field: Field) -> Vec<u8> {
+    match field {
+        .TraceId => r.trace_id.clone()
+        .SpanId => r.span_id.clone()
+        .ParentId => r.parent_id.clone()
+        _ => []
     }
 }
 
@@ -120,33 +57,24 @@ pub fn f64_holds(op: Op, a: f64, b: f64) -> bool {
     if a < b { op_holds(op, Ordering.Less) } else if a > b { op_holds(op, Ordering.Greater) } else { op_holds(op, Ordering.Equal) }
 }
 
-priv fn cmp_holds(ev: RowEval, b: RowBuf, i: u64, field: Field, op: Op, value: Value) -> bool {
-    let fv = field_val(ev, b, i, field)
-    if fv.kind == K_MISSING { return false }
+priv fn cmp_holds(have: Value, op: Op, value: Value) -> bool {
     match value {
-        .Str(s) => {
-            if fv.kind != K_STR { return op is .Ne }
-            if row_str(ev, b, i, field) is .Some(have) {
-                return op_holds(op, std.bytes.cmp(have, s))
-            }
-            false
+        .Str(s) => if have is .Str(x) { op_holds(op, std.bytes.cmp(x, s)) } else { op is .Ne }
+        .Int(v) => match have {
+            .Int(x) => op_holds(op, cmp_i64(x, v))
+            .Float(x) => f64_holds(op, x, v.to_f64())
+            _ => op is .Ne
         }
-        .Int(v) => {
-            if fv.kind == K_INT { return op_holds(op, cmp_i64(fv.i, v)) }
-            if fv.kind == K_FLOAT { return f64_holds(op, fv.f, v.to_f64()) }
-            op is .Ne
-        }
-        .Float(v) => {
-            if fv.kind == K_INT { return f64_holds(op, fv.i.to_f64(), v) }
-            if fv.kind == K_FLOAT { return f64_holds(op, fv.f, v) }
-            op is .Ne
+        .Float(v) => match have {
+            .Int(x) => f64_holds(op, x.to_f64(), v)
+            .Float(x) => f64_holds(op, x, v)
+            _ => op is .Ne
         }
         .Bool(v) => {
-            if fv.kind != K_BOOL { return op is .Ne }
-            let same = (fv.i != 0) == v
+            let .Bool(x) = have else { return op is .Ne }
             match op {
-                .Eq => same
-                .Ne => !same
+                .Eq => x == v
+                .Ne => x != v
                 _ => false
             }
         }
@@ -207,60 +135,39 @@ pub fn has_token(hay: [u8], token: [u8]) -> bool {
     false
 }
 
-priv fn id_bytes(b: RowBuf, i: u64, field: Field) -> [u8] from { b } {
-    match field {
-        .TraceId => b.trace_id(i)
-        .SpanId => b.span_id(i)
-        .ParentId => b.parent_id(i)
-        _ => b.data.view_range(0, 0)
-    }
-}
-
-/// Decides whether row `i` of `b` passes `f`. `rx` answers `Filter.Regex` nodes:
-/// it gets the pattern index and the string bytes.
-pub fn row_matches(ev: RowEval, f: Filter, b: RowBuf, i: u64, rx: (u32, [u8]) -> bool) -> bool {
+/// Decides whether `r` passes `f`. `keys` are the `Query.keys`. `rx` answers `Filter.Regex` nodes: it gets the
+/// pattern index and the string bytes.
+pub fn row_matches(keys: [str], f: Filter, r: Record, rx: (u32, [u8]) -> bool) -> bool {
     match f {
         .True => true
-        .Cmp { field, op, value } => cmp_holds(ev, b, i, field, op, value)
+        .Cmp { field, op, value } => if field_value(keys, r, field) is .Some(have) { cmp_holds(have, op, value) } else { false }
         .In { field, values } => {
-            for v in values {
-                if cmp_holds(ev, b, i, field, Op.Eq, v) { return true }
-            }
+            let .Some(have) = field_value(keys, r, field) else { return false }
+            for v in values { if cmp_holds(have, Op.Eq, v) { return true } }
             false
         }
         .IdEq { field, id } => {
-            let have = id_bytes(b, i, field)
-            have.len() != 0 && have.eq(id)
+            let have = id_of(r, field)
+            have.len() != 0 && have == id
         }
-        .Exists(field) => field_val(ev, b, i, field).kind != K_MISSING
-        .Contains { field, needle, ci } => {
-            if row_str(ev, b, i, field) is .Some(s) {
-                find_sub(s, needle, ci) < s.len() || needle.len() == 0
-            } else {
-                false
-            }
-        }
-        .Prefix { field, needle, ci } => {
-            if row_str(ev, b, i, field) is .Some(s) { has_prefix(s, needle, ci) } else { false }
-        }
-        .Token { field, token } => {
-            if row_str(ev, b, i, field) is .Some(s) { has_token(s, token) } else { false }
-        }
-        .Regex { field, re } => {
-            if row_str(ev, b, i, field) is .Some(s) { rx(re, s) } else { false }
-        }
+        .Exists(field) => id_of(r, field).len() != 0 || field_value(keys, r, field).is_some()
+        .Contains { field, needle, ci } => text_holds(keys, r, field) { s => needle.len() == 0 || find_sub(s, needle, ci) < s.len() }
+        .Prefix { field, needle, ci } => text_holds(keys, r, field) { s => has_prefix(s, needle, ci) }
+        .Token { field, token } => text_holds(keys, r, field) { s => has_token(s, token) }
+        .Regex { field, re } => text_holds(keys, r, field) { s => rx(re, s) }
         .And(parts) => {
-            for p in parts {
-                if !row_matches(ev, p, b, i, rx) { return false }
-            }
+            for p in parts { if !row_matches(keys, p, r, rx) { return false } }
             true
         }
         .Or(parts) => {
-            for p in parts {
-                if row_matches(ev, p, b, i, rx) { return true }
-            }
+            for p in parts { if row_matches(keys, p, r, rx) { return true } }
             false
         }
-        .Not(inner) => !row_matches(ev, inner.view(), b, i, rx)
+        .Not(inner) => !row_matches(keys, inner.view(), r, rx)
     }
+}
+
+/// False when the field has no string value.
+priv fn text_holds(keys: [str], r: Record, field: Field, holds: ([u8]) -> bool) -> bool {
+    if field_value(keys, r, field) is .Some(v) && v is .Str(s) { holds(s) } else { false }
 }

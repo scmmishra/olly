@@ -34,7 +34,8 @@ priv fn run_tick(core: Core) -> olly.engine.TickReport needs { std.sys.Fs, std.s
     frozen?
     prepared?
     let f = flushed?
-    olly.engine.TickReport { flushed_generations: f.generations, written_segments: f.segments, deleted_segments: deleted }
+    let compacted = if f.generations == 0 { compact(core)? } else { 0 }
+    olly.engine.TickReport { flushed_generations: f.generations, written_segments: f.segments, compacted_segments: compacted, deleted_segments: deleted }
 }
 
 /// Longest time rows stay in the active generation when a TTL is set.
@@ -197,31 +198,50 @@ priv fn flush_generation(core: Core, g: MemGen) -> u64 needs { std.sys.Fs, std.t
     n
 }
 
-/// A segment to write: the rows of `bufs[signal]` with `lo <= ts < hi`.
+/// A segment to write: the rows of one signal with `lo <= ts < hi`.
 priv struct SegJob {
     signal: olly.core.Signal
     path: str
+    part: u32
     lo: i64
     hi: i64
 }
 
 /// Writes and opens all segments of `g`, on all cores. Their files and names are durable on return.
 priv fn write_generation(core: Core, g: MemGen, mut out: Vec<LiveSeg>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let bufs: Vec<Vec<olly.core.RowBuf>> = []
+    let written: u64 = 0
     let jobs: Vec<SegJob> = []
-    for i in 0..olly.core.SIGNAL_COUNT {
-        let signal = olly.core.Signal.from_index(i)
-        // `write_segment` needs the batches side by side, so this copies the rows.
-        let mine: Vec<olly.core.RowBuf> = []
-        for b in g.batches.view_linear() { if b.signal == signal { mine.push(b.rows.with { x => x.clone() }) } }
-        if mine.len() > 0 {
-            for (lo, hi) in split_ranges(mine) {
-                jobs.push(SegJob { signal, path: std.path.join(core.seg_dir, seg_name(signal, g.gen, jobs.len())), lo, hi })
-            }
-        }
-        bufs.push(move mine)
+    for i in 0..olly.core.SIGNAL_COUNT { written += write_signal(core, g, olly.core.Signal.from_index(i), mut jobs)? }
+    // The WAL file is deleted after this, so a short count must stop the flush.
+    if written != g.rows { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: core.seg_dir.clone() } }
+    olly.wal.sync_dir(core.seg_dir)?
+    for j in jobs {
+        out.push_linear(open_written(j.path, j.signal, g.gen, j.part)?)
     }
-    let results = std.tasks.par_map_dynamic(jobs, 1) { j => try olly.seg.write_segment(j.path, j.signal, g.gen, bufs[j.signal.index()], j.lo, j.hi) }
+}
+
+/// Opens a segment that was just written.
+priv fn open_written(path: str, signal: olly.core.Signal, gen: u64, part: u32) -> LiveSeg needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_segment(path, signal, gen, part) catch {
+        olly.seg.SegError { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+    }
+}
+
+/// Writes the segments of one signal, adds them to `jobs` and returns their number of rows.
+priv fn write_signal(core: Core, g: MemGen, signal: olly.core.Signal, mut jobs: Vec<SegJob>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rows: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
+    for b in g.batches.view_linear() { if b.signal == signal { rows.push_linear(batch_rows(b)) } }
+    let mine: Vec<SegJob> = []
+    if rows.len_linear() > 0 {
+        for (lo, hi) in split_ranges(rows.view_linear(), core.cfg.ttl_ns > 0 || core.cfg.max_disk_bytes > 0) {
+            let part = jobs.len() + mine.len()
+            mine.push(SegJob { signal, path: std.path.join(core.seg_dir, seg_name(signal, g.gen, part)), part: part.to_u32(), lo, hi })
+        }
+    }
+    let all = rows.view_linear()
+    let results = std.tasks.par_map_dynamic(mine, 1) { j => try olly.seg.write_segment(j.path, j.signal, g.gen, all, j.lo, j.hi) }
+    rows.drain_with { move b => b.release() }
     let written: u64 = 0
     for r in results {
         match r {
@@ -229,16 +249,8 @@ priv fn write_generation(core: Core, g: MemGen, mut out: Vec<LiveSeg>) needs { s
             .Err(e) => fail e.clone()
         }
     }
-    // The WAL file is deleted after this, so a short count must stop the flush.
-    if written != g.rows { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: core.seg_dir.clone() } }
-    olly.wal.sync_dir(core.seg_dir)?
-    for j in jobs {
-        let s = open_segment(j.path, j.signal, g.gen) catch {
-            olly.seg.SegError { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: j.path.clone() }
-            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
-        }
-        out.push_linear(move s)
-    }
+    jobs.append_move(move mine)
+    written
 }
 
 priv fn hour_of(ts: i64) -> i64 {
@@ -251,28 +263,30 @@ priv fn hour_start(h: i64) -> i64 {
     if h <= std.i64.MIN / HOUR_NS { std.i64.MIN } else { h * HOUR_NS }
 }
 
-/// Half-open `ts` ranges that together hold every row: one range when the rows span at most one hour,
-/// otherwise one per hour that has rows.
-priv fn split_ranges(bufs: [olly.core.RowBuf]) -> Vec<(i64, i64)> {
+/// Half-open `ts` ranges that together hold every row: one range when the rows span at most one hour, or without
+/// `by_hour`, which is when nothing ever deletes a file. Otherwise one per hour that has rows.
+priv fn split_ranges(bufs: [Shared<olly.core.RowBuf>], by_hour: bool) -> Vec<(i64, i64)> {
     let lo = std.i64.MAX
     let hi = std.i64.MIN
-    for b in bufs {
-        lo = std.num.min(lo, b.min_ts)
-        hi = std.num.max(hi, b.max_ts)
-    }
-    if lo >= 0 && hi - lo <= HOUR_NS || lo < 0 && hi <= lo + HOUR_NS { return [(lo, hi + 1)] }
-    let seen: Set<i64> = Set.new()
-    for b in bufs {
-        let first = hour_of(b.min_ts)
-        if first == hour_of(b.max_ts) {
-            seen.insert(first)
-            continue
+    for s in bufs {
+        s.with { b =>
+            lo = std.num.min(lo, b.min_ts)
+            hi = std.num.max(hi, b.max_ts)
         }
-        let last = std.i64.MIN
-        for i in 0..b.len() {
-            let h = hour_of(b.ts(i))
-            if h != last { seen.insert(h) }
-            last = h
+    }
+    if !by_hour || lo >= 0 && hi - lo <= HOUR_NS || lo < 0 && hi <= lo + HOUR_NS { return [(lo, hi + 1)] }
+    let seen: Set<i64> = Set.new()
+    for s in bufs {
+        s.with { b =>
+            // Times ascend inside a batch.
+            let last = hour_of(b.min_ts)
+            seen.insert(last)
+            if last == hour_of(b.max_ts) { return }
+            for t in b.ts {
+                let h = hour_of(t)
+                if h != last { seen.insert(h) }
+                last = h
+            }
         }
     }
     let hours: Vec<i64> = seen.items()
@@ -295,7 +309,7 @@ priv fn remove_segments_of(core: Core, gen: u64) needs { std.sys.Fs } {
     if r is .Ok(names) {
         for e in names {
             let base: view str = if e.name.ends_with(TMP_SUFFIX) { e.name[..e.name.len() - TMP_SUFFIX.len()] } else { e.name[..] }
-            if parse_seg_name(base.to_owned()) is .Some((_, g)) && g == gen {
+            if parse_seg_name(base.to_owned()) is .Some((_, g, _)) && g == gen {
                 std.sys.Fs.remove(std.path.join(core.seg_dir, e.name)) ?? ()
             }
         }
@@ -318,7 +332,9 @@ priv fn delete_expired(core: Core, mut m: Maint, limit: i64) -> u64 needs { std.
             }
         }
     }
-    retire_segments(core, mut m, move gone)
+    let n = retire_segments(core, mut m, move gone)
+    core.counters.with { mut c => c.deleted_segments += n }
+    n
 }
 
 /// Takes the segments with the oldest newest row out of the view until the disk ceiling holds.
@@ -337,14 +353,15 @@ priv fn delete_oldest(core: Core, mut m: Maint) -> u64 needs { std.sys.Fs } {
             if (try v.segs.swap_remove(at)).ok() is .Some(s) { gone.push_linear(move s) }
         }
     }
-    retire_segments(core, mut m, move gone)
+    let n = retire_segments(core, mut m, move gone)
+    core.counters.with { mut c => c.deleted_segments += n }
+    n
 }
 
 /// Queues the files of segments that left the view. Snapshots keep reading through their open file.
 /// Returns how many.
 priv fn retire_segments(core: Core, mut m: Maint, move gone: Vec<LiveSeg>) -> u64 needs { std.sys.Fs } {
     let n = gone.len_linear()
-    if n > 0 { core.counters.with { mut c => c.deleted_segments += n } }
     gone.drain_with { move s =>
         m.retired.push(Retired { dir: core.seg_dir.clone(), path: s.path.clone(), bytes: s.bytes, is_wal: false, keep: false })
         liveseg_release(move s)

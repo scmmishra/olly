@@ -29,15 +29,15 @@ priv fn wide_rec(i: u64) -> olly.core.Record {
     r
 }
 
-priv fn write_wide(path: str, n: u64) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_wide(path: str, n: u64) -> Vec<olly.core.Record> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let recs: Vec<olly.core.Record> = Vec.from_fn(n) { i => wide_rec(i) }
     let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 7)]
-    let _ = write_segment(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX)?
+    let _ = write_batches(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions {})?
     expected(bufs, std.i64.MIN, std.i64.MAX)
 }
 
 test "picked rows of a large row group equal the rows written" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let n = 1 + t.pick(9000)
         let want = write_wide("/w.seg", n)?
         let s = Segment.open("/w.seg")?
@@ -73,7 +73,7 @@ test "picked rows of a large row group equal the rows written" (seed: u64, mut t
 }
 
 test "whole columns of a large row group equal the rows written" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let want = write_wide("/w.seg", 7000)?
         let s = Segment.open("/w.seg")?
         defer Segment.close(move s)
@@ -90,7 +90,7 @@ test "whole columns of a large row group equal the rows written" {
         s.read_id(0, C_PARENT, mut sc, mut parent)?
         let body = BodyCol.new()
         s.read_body(0, mut sc, mut body)?
-        let all = StrList.new()
+        let all = olly.core.StrList.new()
         body.append_all(mut all)
         let row_of = rank_rows(s, 0)?
         for i in 0..want.len() {
@@ -118,11 +118,11 @@ test "whole columns of a large row group equal the rows written" {
 }
 
 /// The file with chunk `at` of row group 0 replaced by one with these stored bytes, all checksums valid.
-priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], raw_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], raw_len: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     std.sys.Fs.write("/base.seg", file.clone())?
     let s = Segment.open("/base.seg")?
-    let Segment { meta, fd, .. } = s
-    std.sys.Fs.close_quiet(move fd)
+    let meta = s.meta.clone()
+    s.close()
     // The new bytes go where the footer was.
     let end = std.bytes.load_u64_le(file, file.len() - TRAILER_LEN)
     let out = file[0..end].to_vec()
@@ -135,7 +135,7 @@ priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], raw_len: u64) -> Vec<u8
 }
 
 test "picking rows from damaged chunks with valid checksums never traps" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let n = [60u64, 4500][t.pick(2)]
         let _ = write_wide("/w.seg", n)?
         let file = std.sys.Fs.read("/w.seg")?

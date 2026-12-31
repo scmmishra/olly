@@ -14,7 +14,7 @@ priv struct Hit {
     lo: u64
     unit: u32
     row: u32
-    /// Place of the row in the time order of its row group. Unused for a batch.
+    /// Place of the row in the time order of its row group.
     rank: u32 = 0
 }
 
@@ -56,13 +56,13 @@ priv fn offer(mut t: Top, h: Hit) {
 }
 
 /// Runs a row query. `pats` holds the compiled `q.patterns`. `q.aggs` and `q.group_by` are ignored.
-/// `mem` must hold batches of `q.signal` only; segments of another signal are skipped.
-pub fn run_rows(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> olly.core.RowsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
-    run_rows_stats(q, pats, mem, segs, ctl)?.0
+/// Segments of another signal are skipped.
+pub fn run_rows(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> olly.core.RowsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+    run_rows_stats(q, pats, segs, ctl)?.0
 }
 
 /// `run_rows`, plus what it read.
-pub fn run_rows_stats(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> (olly.core.RowsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+pub fn run_rows_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> (olly.core.RowsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     check_filter(q, q.filter)?
     if q.limit > MAX_LIMIT { fail bad_query("the limit of a row query must be at most $MAX_LIMIT") }
     let g = guard_of(q, ctl)
@@ -74,8 +74,8 @@ pub fn run_rows_stats(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.syn
     }
     let f = arrange(q.filter)
     let p = planner(q, f, pats, segs, t)
-    let job = RowJob { q, f, pats, mem, segs, t, g }
-    let walk = std.sync.Mutex.new(start_walk(p, mem))
+    let job = RowJob { q, f, pats, segs, t, g }
+    let walk = std.sync.Mutex.new(start_walk(p))
     let found = try scan_walk(job, p, walk)
     let w = std.sync.Mutex.into_inner(move walk)
     let (hits, scanned) = found?
@@ -91,7 +91,6 @@ priv struct RowJob {
     q: view olly.core.Query
     f: view olly.core.Filter
     pats: view olly.api.Patterns
-    mem: [std.sync.Shared<olly.core.RowBuf>]
     segs: [std.sync.Shared<olly.seg.SegFile>]
     t: Span
     g: view Guard
@@ -174,27 +173,13 @@ priv fn row_unit(j: RowJob, i: u64, u: Unit, worst: Hit, mut w: RowScan, scanned
     check_limits(j.g)?
     w.top.heap.clear()
     w.list.clear()
-    if u.mem {
-        j.mem[u.src.to_u64()].with { b => batch_hits(j, i, u, b, worst, mut w) }
-    } else {
-        let _ = scanned.fetch_add(1, .Relaxed)
-        (j.segs[u.src.to_u64()].with { f => try group_hits(j, i, u, f.seg, worst, mut w) })?
-    }
+    let _ = scanned.fetch_add(1, .Relaxed)
+    (j.segs[u.src.to_u64()].with { f => try group_hits(j, i, u, f.seg, worst, mut w) })?
 }
 
 /// Rows are usually in ascending order. Starting at the better end keeps the heap quiet.
 @inline
 priv fn better_first(q: olly.core.Query, k: u64, n: u64) -> u64 { if q.order_desc { n - 1 - k } else { k } }
-
-priv fn batch_hits(j: RowJob, i: u64, u: Unit, b: olly.core.RowBuf, worst: Hit, mut w: RowScan) {
-    let ev = olly.core.RowEval.new(j.q.keys, b)
-    select_batch(j.f, ev, j.pats, b, u, j.t, mut w.list)
-    let n = w.list.len()
-    for k in 0..n {
-        let r = w.list[better_first(j.q, k, n)]
-        let _ = offer_row(j.q, b.ts(r.to_u64()), b.seq(r.to_u64()), i, r, 0, worst, mut w.top)
-    }
-}
 
 priv fn group_hits(j: RowJob, i: u64, u: Unit, seg: olly.seg.Segment, worst: Hit, mut w: RowScan) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rg = u.at.to_u64()
@@ -298,19 +283,13 @@ priv fn fetch_rows(j: RowJob, units: [Unit], hits: Vec<Hit>) -> Vec<olly.core.Re
     }
     // Usually the footers alone show that the page fits.
     let most = bytes_held(j.g)
-    for p in picks {
-        if !p.unit.mem { most += j.segs[p.unit.src.to_u64()].with { f => most_bytes(f.seg, p) } }
-    }
+    for p in picks { most += j.segs[p.unit.src.to_u64()].with { f => most_bytes(f.seg, p) } }
     let measure = most > j.g.max_bytes
     // With fewer picks than threads, several tasks share the columns of one.
     let each = if measure { 1 } else { std.num.min(std.tasks.Tasks.width() / std.num.max(picks.len(), 1), MAX_PARTS) }
     let jobs: Vec<Fetch> = []
     for i in 0..picks.len() {
-        if picks[i].unit.mem {
-            jobs.push(Fetch { pick: i, cols: (0, 0) })
-        } else {
-            for cols in j.segs[picks[i].unit.src.to_u64()].with({ f => f.seg.split_columns(picks[i].unit.at.to_u64(), each) }) { jobs.push(Fetch { pick: i, cols }) }
-        }
+        for cols in j.segs[picks[i].unit.src.to_u64()].with({ f => f.seg.split_columns(picks[i].unit.at.to_u64(), each) }) { jobs.push(Fetch { pick: i, cols }) }
     }
     // Each worker keeps its buffers for the next job.
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -363,12 +342,11 @@ priv fn fetch_worker(j: RowJob, picks: [Pick], jobs: [Fetch], next: std.sync.Ato
     }
 }
 
-/// Reads some columns of the rows of one unit. With `measure` the size of rows from a segment is computed and
+/// Reads some columns of the rows of one unit. With `measure` the size of the rows is computed and
 /// checked against the budget before any of them is built.
 priv fn read_pick(j: RowJob, p: Pick, cols: (u32, u32), measure: bool, mut sc: olly.seg.Scratch) -> Vec<olly.core.Record> needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
     check_limits(j.g)?
     let src = p.unit.src.to_u64()
-    if p.unit.mem { return (j.mem[src].with { b => try batch_records(j.g, b, p.rows) })? }
     let held: u64 = 0
     if measure {
         held = (j.segs[src].with { f => try pick_bytes(j.q, f.seg, p) })?
@@ -381,20 +359,6 @@ priv fn read_pick(j: RowJob, p: Pick, cols: (u32, u32), measure: bool, mut sc: o
     track(j.g, held, bytes)
     check_memory(j.g)?
     recs
-}
-
-/// The records of the listed batch rows with their attributes sorted by key, as segments return them.
-/// The budget is checked after every row.
-priv fn batch_records(g: Guard, b: olly.core.RowBuf, rows: [u32]) -> Vec<olly.core.Record> fails { olly.core.QueryError } {
-    let out: Vec<olly.core.Record> = []
-    for i in rows {
-        let r = b.record(i.to_u64())
-        r.attrs.sort_by { x, y => std.bytes.cmp(x.key, y.key) }
-        track(g, 0, record_bytes(r))
-        out.push(r)
-        check_memory(g)?
-    }
-    out
 }
 
 priv fn group_records(seg: olly.seg.Segment, p: Pick, cols: (u32, u32), mut sc: olly.seg.Scratch) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { olly.core.QueryError } {

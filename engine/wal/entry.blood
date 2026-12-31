@@ -1,37 +1,36 @@
 namespace olly.wal
 
-// WAL file format, version 2. All integers are little-endian.
+// WAL file format, version 3. All integers are little-endian.
 //
 // File header, HEADER_LEN bytes:
-//   +0 magic "OLLYWAL2"   +8 generation: u64   +16 first_seq: u64   +24 crc32 of bytes 0..24
+//   +0 magic "OLLYWAL3"   +8 generation: u64   +16 first_seq: u64   +24 crc32 of bytes 0..24
 // `first_seq` is the next unused sequence number when the file was made. It keeps sequence numbers
 // increasing even when the file holds no entry.
-// A spare file is made while the file before it still takes entries. Its magic is "OLLYSPR2", also after
+// A spare file is made while the file before it still takes entries. Its magic is "OLLYSPR3", also after
 // it came into use, and its `first_seq` leaves room for the rows that arrive before that.
 //
 // Then entries, back to back. Entry head, ENTRY_HEAD bytes:
 //   +0 magic: u32   +4 payload length: u32 (never 0)   +8 crc32 of the payload
-//   +12 sync_at: u64   +20 crc32 over bytes 0..20, the generation and the entry's own file offset
+//   +12 sync_at: u64   +20 base_seq: u64: the sequence number of the first row
+//   +28 crc32 over bytes 0..28, the generation and the entry's own file offset
 // `sync_at` is the file length covered by the last sync before this entry was written. Entries with
 // the same `sync_at` were made durable by the same sync, so after a power cut any subset of them may
 // be on disk. An entry with a larger `sync_at` proves that everything before `sync_at` was synced.
 // The generation and offset in the head checksum stop bytes of another WAL file from being accepted.
 //
-// Payload: one RowBuf.
-//   signal: u8, base_seq: u64, rows: u32, keys: u32, min_ts: i64, max_ts: i64,
-//   keys (length u32 + bytes), offsets (u32 per row), row data up to the end of the payload.
+// Payload: signal: u8, then one batch, see batch.blood. Nothing in it depends on the place of the entry, so the
+// caller of an ingest encodes and checksums it before it waits for its turn to write.
 
-priv const FILE_MAGIC: [u8; 8] = b"OLLYWAL2"
-priv const SPARE_MAGIC: [u8; 8] = b"OLLYSPR2"
+priv const FILE_MAGIC: [u8; 8] = b"OLLYWAL3"
+priv const SPARE_MAGIC: [u8; 8] = b"OLLYSPR3"
 priv const ENTRY_MAGIC: u32 = 0xA7E1_5CB3
 /// `ENTRY_MAGIC` as it appears in a file.
 priv const ENTRY_MAGIC_BYTES: [u8; 4] = b"\xB3\x5C\xE1\xA7"
 
 pub const HEADER_LEN: u64 = 28
-pub const ENTRY_HEAD: u64 = 24
-priv const PAYLOAD_HEAD: u64 = 33
+pub const ENTRY_HEAD: u64 = 32
 
-/// Largest `RowBuf` (rows, offsets and keys) that one entry can hold.
+/// Largest batch in memory that one entry can hold. Its bytes in the file are fewer.
 pub const MAX_ENTRY_BYTES: u64 = 2_147_483_648
 
 priv fn encode_header(gen: u64, first_seq: u64, spare: bool) -> std.bytes.Bytes {
@@ -59,31 +58,37 @@ priv fn head_crc(head: [u8], gen: u64, at: u64) -> u32 {
     std.hash.crc32_from(std.hash.crc32(head), place)
 }
 
-/// Appends the entry for `b` to `out`. `at` is the file offset where the entry will start.
-priv fn encode_entry(mut out: std.bytes.Bytes, gen: u64, at: u64, sync_at: u64, signal: olly.core.Signal, b: olly.core.RowBuf) {
-    let start = out.len()
-    let body = start + ENTRY_HEAD
-    out.reserve(entry_len(b))
-    out.resize(body, 0)
-    out.push_byte(signal.index().to_u8())
-    out.push_u64_le(b.base_seq)
-    out.push_u32_le(b.len().to_u32())
-    out.push_u32_le(b.keys.len().to_u32())
-    out.push_u64_le(b.min_ts.to_u64())
-    out.push_u64_le(b.max_ts.to_u64())
-    for k in b.keys {
-        out.push_u32_le(k.len().to_u32())
-        out.push_str(k)
-    }
-    for o in b.offs { out.push_u32_le(o) }
-    out.push_bytes(b.data)
-    let len = out.len() - body
-    out.put_u32_le(start, ENTRY_MAGIC)
-    out.put_u32_le(start + 4, len.to_u32())
-    out.put_u32_le(start + 8, std.hash.crc32(out.view_range(body, body + len)))
-    out.put_u64_le(start + 12, sync_at)
-    out.put_u32_le(start + 20, head_crc(out.view_range(start, start + 20), gen, at))
+/// The payload of an entry, ready to be written.
+pub struct Frame {
+    priv payload: Vec<u8>
+    priv crc: u32
 }
+
+/// Encodes a batch, whatever its `base_seq` says.
+pub fn Frame.of(signal: olly.core.Signal, rows: olly.core.RowBuf) -> Frame {
+    let payload: Vec<u8> = [signal.index().to_u8()]
+    put_batch(mut payload, rows)
+    let crc = std.hash.crc32(payload)
+    Frame { payload, crc }
+}
+
+/// Bytes that the entry takes in a file.
+pub fn Frame.entry_len(f: Frame) -> u64 { ENTRY_HEAD + f.payload.len() }
+
+/// Appends the entry with payload `f` to `out`. `at` is the file offset where the entry will start.
+priv fn encode_entry(mut out: std.bytes.Bytes, gen: u64, at: u64, sync_at: u64, base_seq: u64, f: Frame) {
+    let start = out.len()
+    out.push_u32_le(ENTRY_MAGIC)
+    out.push_u32_le(f.payload.len().to_u32())
+    out.push_u32_le(f.crc)
+    out.push_u64_le(sync_at)
+    out.push_u64_le(base_seq)
+    out.push_u32_le(head_crc(out.view_range(start, start + HEAD_CRC_AT), gen, at))
+    out.push_bytes(f.payload)
+}
+
+/// Where the checksum of an entry head is.
+priv const HEAD_CRC_AT: u64 = 28
 
 /// One batch read back from a WAL file.
 pub struct Entry {
@@ -96,17 +101,19 @@ priv struct Head {
     len: u64
     crc: u32
     sync_at: u64
+    base_seq: u64
 }
 
 /// The entry head at `at`, when its checksum holds and its payload fits in the file.
 priv fn decode_head(d: [u8], gen: u64, at: u64) -> Option<Head> {
     if at > d.len() || d.len() - at < ENTRY_HEAD { return .None }
     if std.bytes.load_u32_le(d, at) != ENTRY_MAGIC { return .None }
-    if std.bytes.load_u32_le(d, at + 20) != head_crc(d[at..at + 20], gen, at) { return .None }
+    if std.bytes.load_u32_le(d, at + HEAD_CRC_AT) != head_crc(d[at..at + HEAD_CRC_AT], gen, at) { return .None }
     let h = Head {
         len: std.bytes.load_u32_le(d, at + 4).to_u64()
         crc: std.bytes.load_u32_le(d, at + 8)
         sync_at: std.bytes.load_u64_le(d, at + 12)
+        base_seq: std.bytes.load_u64_le(d, at + 20)
     }
     if h.len == 0 || h.len > d.len() - at - ENTRY_HEAD { return .None }
     .Some(h)
@@ -117,86 +124,12 @@ priv fn decode_entry(d: [u8], at: u64, h: Head) -> Option<Entry> {
     let from = at + ENTRY_HEAD
     let payload: [u8] = d[from..from + h.len]
     if std.hash.crc32(payload) != h.crc { return .None }
-    decode_payload(payload)
+    decode_payload(payload, h.base_seq)
 }
 
-/// Decodes a payload. Every length is checked, so any bytes are safe to pass.
-priv fn decode_payload(p: [u8]) -> Option<Entry> {
-    let r = std.bytes.Reader.new(p)
-    let signal = r.u8()?.to_u64()
-    if signal >= olly.core.SIGNAL_COUNT { return .None }
-    let base_seq = r.u64_le()?
-    let rows = r.u32_le()?.to_u64()
-    let n_keys = r.u32_le()?.to_u64()
-    let min_ts = r.i64_le()?
-    let max_ts = r.i64_le()?
-    let keys: Vec<str> = []
-    for _ in 0..n_keys {
-        let len = r.u32_le()?.to_u64()
-        let k = r.take(len)?
-        if !k.is_valid_utf8() { return .None }
-        keys.push(std.text.from_utf8_lossy(k))
-    }
-    if rows == 0 || rows > r.remaining() / 4 { return .None }
-    let offs: Vec<u32> = Vec.with_capacity(rows)
-    for _ in 0..rows { offs.push(r.u32_le()?) }
-    let left = r.remaining()
-    let data = std.bytes.Bytes.with_capacity(left)
-    data.push_bytes(r.take(left)?)
-    let b = olly.core.RowBuf { data, offs, keys, base_seq, min_ts, max_ts }
-    if !rows_well_formed(b) { return .None }
-    if rows > std.u64.MAX - base_seq { return .None }
-    .Some(Entry { signal: olly.core.Signal.from_index(signal), rows: b })
-}
-
-/// True when every row and attribute of `b` lies inside its data, so the `RowBuf` accessors cannot trap.
-priv fn rows_well_formed(b: olly.core.RowBuf) -> bool {
-    let d: [u8] = b.data
-    let end = d.len()
-    if b.offs[0] != 0 { return false }
-    for i in 0..b.offs.len() {
-        let at = b.offs[i].to_u64()
-        let next = if i + 1 < b.offs.len() { b.offs[i + 1].to_u64() } else { end }
-        if next > end || at > next || !row_well_formed(d, at, next, b.keys.len()) { return false }
-    }
-    true
-}
-
-priv fn row_well_formed(d: [u8], at: u64, end: u64, n_keys: u64) -> bool {
-    if end - at < olly.core.ROW_HEAD { return false }
-    let flags = d[at + 18]
-    let len = olly.core.ROW_HEAD
-    if flags & olly.core.F_TRACE != 0 { len += 16 }
-    if flags & olly.core.F_SPAN != 0 { len += 8 }
-    if flags & olly.core.F_PARENT != 0 { len += 8 }
-    len += std.bytes.load_u16_le(d, at + 22).to_u64()
-    len += std.bytes.load_u16_le(d, at + 24).to_u64()
-    len += std.bytes.load_u32_le(d, at + 26).to_u64()
-    if len > end - at { return false }
-    let p = at + len
-    for _ in 0..std.bytes.load_u16_le(d, at + 20).to_u64() {
-        if end - p < 4 { return false }
-        if std.bytes.load_u16_le(d, p).to_u64() >= n_keys { return false }
-        let ty = d[p + 2]
-        p += 3
-        let size: u64 = 8
-        if ty == olly.core.T_STR {
-            if end - p < 4 { return false }
-            size = 4 + std.bytes.load_u32_le(d, p).to_u64()
-        } else if ty == olly.core.T_BOOL {
-            size = 1
-        } else if ty > olly.core.T_BOOL {
-            return false
-        }
-        if size > end - p { return false }
-        p += size
-    }
-    true
-}
-
-/// File bytes that the entry for `b` takes.
-pub fn entry_len(b: olly.core.RowBuf) -> u64 {
-    let n = ENTRY_HEAD + PAYLOAD_HEAD + b.byte_len()
-    for k in b.keys { n += 4 + k.len() }
-    n
+/// Decodes a payload. Any bytes are safe to pass.
+priv fn decode_payload(p: [u8], base_seq: u64) -> Option<Entry> {
+    if p.len() == 0 || p[0].to_u64() >= olly.core.SIGNAL_COUNT { return .None }
+    let rows = get_batch(p[1..], base_seq)?
+    .Some(Entry { signal: olly.core.Signal.from_index(p[0].to_u64()), rows })
 }

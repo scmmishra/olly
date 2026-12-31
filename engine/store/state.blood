@@ -20,7 +20,7 @@ priv struct Core {
     /// What readers can see.
     view: Mutex<View>
     /// Whoever writes a frozen generation to segments holds one of these for as long as that takes. So at
-    /// most two generations are written at once, which bounds the copies of rows that a flush makes.
+    /// most two generations are written at once, which bounds the memory that writing takes.
     lane_a: Mutex<()>
     lane_b: Mutex<()>
     /// Held for short rounds of work: freezing, deleting files, making the spare WAL file.
@@ -36,6 +36,11 @@ priv struct Core {
     counters: Mutex<olly.engine.Stats>
     /// Ingest was refused for lack of space: the next tick freezes the active generation to make room.
     freeze_wanted: Atomic<bool>
+    /// A caller is merging segments, and the memory it may take.
+    compacting: Atomic<bool>
+    compact_bytes: Atomic<u64>
+    /// `Clock.now` before which no merge starts, after one failed.
+    compact_after: Atomic<u64>
     /// Bytes that have to be free below the disk ceiling before the store calls itself writable again.
     /// 0 when no batch was refused there.
     needs_room: Atomic<u64>
@@ -56,13 +61,15 @@ priv struct Writer {
     must_rotate: bool
 }
 
-/// An immutable batch of rows in memory. The other fields repeat what `rows` says.
+/// An immutable batch of rows in memory. The other fields repeat what `seg` says.
 priv struct Batch {
     signal: olly.core.Signal
-    rows: Shared<olly.core.RowBuf>
+    seg: Shared<olly.seg.SegFile>
     base_seq: u64
     len: u64
     bytes: u64
+    /// Number of attribute keys.
+    keys: u64
     min_ts: i64
     max_ts: i64
 }
@@ -88,6 +95,8 @@ priv struct MemGen {
 priv struct LiveSeg {
     signal: olly.core.Signal
     path: str
+    gen: u64
+    part: u32
     rows: u64
     bytes: u64
     min_ts: i64
@@ -125,25 +134,38 @@ priv const TMP_SUFFIX: str = ".tmp"
 
 priv fn memgen_new(gen: u64) -> MemGen { MemGen { gen, batches: Vec.new_linear() } }
 
-priv fn batch_new(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> Batch {
-    let base_seq = rows.base_seq
-    let len = rows.len()
-    let bytes = rows.byte_len()
-    let min_ts = rows.min_ts
-    let max_ts = rows.max_ts
-    Batch { signal, rows: Shared.new(move rows), base_seq, len, bytes, min_ts, max_ts }
+/// Numbers the rows from `base_seq` on and makes them shareable.
+priv fn batch_new(move b: olly.seg.NewBatch, base_seq: u64) -> Batch {
+    let bytes = b.bytes()
+    let keys = b.rows.keys.len()
+    let f = b.number(base_seq)
+    let signal = f.seg.meta.signal
+    let len = f.seg.meta.rows
+    let min_ts = f.seg.meta.min_ts
+    let max_ts = f.seg.meta.max_ts
+    Batch { signal, base_seq, len, bytes, keys, min_ts, max_ts, seg: Shared.new(move f) }
 }
 
 priv fn batch_share(b: Batch) -> Batch {
-    Batch { signal: b.signal, rows: b.rows.share(), base_seq: b.base_seq, len: b.len, bytes: b.bytes, min_ts: b.min_ts, max_ts: b.max_ts }
+    Batch { signal: b.signal, seg: b.seg.share(), base_seq: b.base_seq, len: b.len, bytes: b.bytes, keys: b.keys, min_ts: b.min_ts, max_ts: b.max_ts }
 }
 
-priv fn batch_release(move b: Batch) {
-    let Batch { rows, .. } = move b
-    rows.release()
+/// A handle to the rows alone.
+priv fn batch_rows(b: Batch) -> Shared<olly.core.RowBuf> {
+    let r = b.seg.with { f => f.seg.batch_rows() }
+    match move r {
+        .Some(rows) => rows
+        // Every batch has rows.
+        .None => Shared.new(olly.core.RowBuf.new())
+    }
 }
 
-priv fn batches_release(move v: Vec<Batch>) { v.drain_with { move b => batch_release(move b) } }
+priv fn batch_release(move b: Batch) needs { std.sys.Fs } {
+    let Batch { seg, .. } = move b
+    seg_release(move seg)
+}
+
+priv fn batches_release(move v: Vec<Batch>) needs { std.sys.Fs } { v.drain_with { move b => batch_release(move b) } }
 
 priv fn memgen_push(mut g: MemGen, move b: Batch) {
     g.rows += b.len
@@ -153,7 +175,7 @@ priv fn memgen_push(mut g: MemGen, move b: Batch) {
     g.batches.push_linear(move b)
 }
 
-priv fn memgen_release(move g: MemGen) {
+priv fn memgen_release(move g: MemGen) needs { std.sys.Fs } {
     let MemGen { batches, .. } = move g
     batches_release(move batches)
 }
@@ -178,10 +200,10 @@ priv fn view_release(move v: View) needs { std.sys.Fs } {
     livesegs_release(move segs)
 }
 
-/// Row bytes in memory: the active and the frozen generations, and the copies that a flush makes.
+/// Bytes of batches in memory: the active and the frozen generations.
 priv fn view_mem_bytes(v: View) -> u64 {
     let n = v.active.bytes
-    for g in v.frozen.view_linear() { n += if g.flushing { 2 * g.bytes } else { g.bytes } }
+    for g in v.frozen.view_linear() { n += g.bytes }
     n
 }
 
@@ -218,36 +240,32 @@ priv fn close_core(move core: Core) needs { std.sys.Fs } {
 /// Read `segs` inside `provide { SegmentFs(s.files.share()) }`.
 pub struct Snapshot {
     pub files: Shared<OpenFiles>
-    /// Memtable batches, ascending by `base_seq`.
-    pub bufs: Vec<Shared<olly.core.RowBuf>>
-    /// Live segments, in no particular order.
+    /// Batches in memory, ascending by `base_seq`, then segment files in no particular order.
     pub segs: Vec<Shared<olly.seg.SegFile>>
 }
 
 /// Gives the handles back. The last holder of a deleted segment closes its file.
 pub fn Snapshot.release(move s: Snapshot) needs { std.sys.Fs } {
-    let Snapshot { files, bufs, segs } = move s
-    bufs.drain_with { move b => b.release() }
+    let Snapshot { files, segs } = move s
     provide { SegmentFs(files.share()) } { segs.drain_with { move x => seg_release(move x) } }
     release_files(move files)
 }
 
 priv fn take_snapshot(core: Core, signal: olly.core.Signal) -> Snapshot {
     core.view.with { v =>
-        let bufs: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
         let segs: Vec<Shared<olly.seg.SegFile>> = Vec.new_linear()
-        for g in v.frozen.view_linear() { share_batches(g, signal, mut bufs) }
-        share_batches(v.active, signal, mut bufs)
+        for g in v.frozen.view_linear() { share_batches(g, signal, mut segs) }
+        share_batches(v.active, signal, mut segs)
         for s in v.segs.view_linear() {
             if s.signal == signal { segs.push_linear(s.seg.share()) }
         }
-        Snapshot { files: core.files.share(), bufs, segs }
+        Snapshot { files: core.files.share(), segs }
     }
 }
 
-priv fn share_batches(g: MemGen, signal: olly.core.Signal, mut out: Vec<Shared<olly.core.RowBuf>>) {
+priv fn share_batches(g: MemGen, signal: olly.core.Signal, mut out: Vec<Shared<olly.seg.SegFile>>) {
     for b in g.batches.view_linear() {
-        if b.signal == signal { out.push_linear(b.rows.share()) }
+        if b.signal == signal { out.push_linear(b.seg.share()) }
     }
 }
 
@@ -334,6 +352,7 @@ priv fn read_stats(core: Core) -> olly.engine.Stats {
     }
     s.active_queries = core.queries.with { q => q.active }
     s.tail_subscribers = core.tail_count.load(.Relaxed)
+    s.compaction_waiting = if core.compacting.load(.SeqCst) || compaction_is_due(core) { 1 } else { 0 }
     s.read_only = core.needs_room.load(.SeqCst) > 0 || core.failed_write.load(.SeqCst) > 0
     s
 }

@@ -12,7 +12,7 @@ priv fn check_survives(f: Format, d: [u8]) -> Option<Decoded> {
     } catch {
         BadPayload { msg } => {
             assert msg.len() > 0
-            assert rb.len() == 0 && rb.buf.data.len() == 0
+            assert rb.len() == 0
         },
     }
     if got is .Some(g) {
@@ -20,14 +20,11 @@ priv fn check_survives(f: Format, d: [u8]) -> Option<Decoded> {
         assert (g.rejected == 0) == g.reason.is_empty()
     }
     let b = rb.finish()
-    for i in 0..b.len() {
-        assert b.service(i).is_valid_utf8() && b.name(i).is_valid_utf8() && b.body(i).is_valid_utf8()
-        let c = b.attrs(i)
-        while b.attr_next(mut c) is .Some(a) {
-            assert a.key.to_u64() < b.keys.len()
-            if a.ty == olly.core.T_STR { assert b.attr_str(a).is_valid_utf8() }
-        }
-    }
+    let lists: Vec<olly.core.StrList> = [b.service.list.clone(), b.name.list.clone(), b.vars.clone()]
+    for c in b.cols { lists.push(c.strs.list.clone()) }
+    for c in b.group_cols { lists.push(c.strs.list.clone()) }
+    for l in lists { for e in 0..l.len() { assert l.entry(e).is_valid_utf8() } }
+    for r in b.records(Vec.from_fn(b.len()) { i => i.to_u32() }) { assert !r.body.contains("\u{ffff}") }
     got
 }
 
@@ -143,7 +140,7 @@ test "huge lengths and counts do not trap" {
     let rb = olly.core.RowBuilder.new()
     let got = decode_logs_proto(logs_payload([w.finish(), v.finish()]), any_time(), mut rb)?
     assert got.accepted == 1 && got.rejected == 1
-    assert rb.finish().num1(0) == 0
+    assert rb.finish().record(0).num1 == 0
 }
 
 test "long names are cut between characters" {
@@ -152,9 +149,9 @@ test "long names are cut between characters" {
     let rb = olly.core.RowBuilder.new()
     let _ = decode_logs_proto(encode_as(Format.LogsProto, rs), wide(), mut rb)?
     let b = rb.finish()
-    assert b.service(0).len() == 65534 && b.service(0).is_valid_utf8()
-    assert b.name(0).len() == 65534
-    assert b.body(0).len() == 80_000
+    assert b.service.get(0).len() == 65534 && b.service.get(0).is_valid_utf8()
+    assert b.name.get(0).len() == 65534
+    assert b.record(0).body.len() == 80_000
 }
 
 test "attribute limits reject the record" {
@@ -193,7 +190,8 @@ test "a body over 4 MiB decodes" {
 test "decoding protobuf does not allocate per row" {
     let one = bench_payload(1)
     let ten = bench_payload(10)
-    assert decode_allocs(ten) < decode_allocs(one) + 100
+    // Growing columns allocate a few times each.
+    assert decode_allocs(ten) < decode_allocs(one) + 200
 }
 
 priv fn bench_payload(copies: u64) -> Vec<u8> {

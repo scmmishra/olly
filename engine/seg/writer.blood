@@ -14,6 +14,8 @@ pub struct WriteOptions {
     /// A row group is closed before its rows pass this many bytes, kept within 1..=1 GiB.
     /// One larger row gets a row group of its own. Tests use small values.
     pub rg_bytes: u64 = MAX_RG_BYTES
+    /// The files that this one replaces, see `Meta.replaces`.
+    pub replaces: Vec<FileId> = []
     /// For tests: when above 0, the runs are this many random groups of rows, so that rows lie in any order.
     pub shuffle: u64 = 0
 }
@@ -33,45 +35,6 @@ priv const SOURCE_ROWS: u64 = 16
 priv const MAX_RUNS: u64 = 255
 /// A column with one value per run is kept in the footer up to this many bytes.
 priv const MAX_INLINE: u64 = 1024
-/// Encoded bytes are handed to the file in blocks of about this size.
-priv const WRITE_BLOCK: u64 = 1_048_576
-
-/// One selected row: row `row` of `bufs[buf]`.
-@derive(Copy)
-priv struct RowRef {
-    ts: i64
-    seq: u64
-    buf: u32
-    row: u32
-}
-
-/// String bytes inside `bufs[buf].data`.
-@derive(Copy)
-priv struct StrRef {
-    at: u64
-    len: u32
-    buf: u32
-}
-
-/// Values of one attribute column in the current row group.
-priv struct AttrVals {
-    /// Row index inside the row group of each value, ascending.
-    rows: Vec<u32>
-    /// Int: biased value. Float: bits. Bool: 0 or 1. Empty for strings.
-    nums: Vec<u64>
-    strs: Vec<StrRef>
-}
-
-/// Numbers distinct byte strings from 0 in order of first use.
-priv struct Interner {
-    /// Open addressing table of entry index + 1, 0 when free.
-    slots: Vec<u32>
-    used: Vec<u32>
-    hashes: Vec<u64>
-    list: StrList
-    seed: u64
-}
-
 /// A dictionary column of the current row group from which others may be derived.
 priv struct Source {
     col: u32
@@ -82,93 +45,53 @@ priv struct Source {
     text: u64
 }
 
-/// Buffers of one `write_segment` call, reused for every chunk.
+/// Buffers of one task that encodes row groups, reused for every chunk.
 priv struct Enc1 {
-    /// Encoded bytes not yet written. `buf[0]` is at file offset `base`.
+    /// Encoded bytes of the current row group.
     buf: Vec<u8>
-    base: u64
     raw: Vec<u8>
     /// Where the parts of `raw` start, see parts.blood.
     cuts: Vec<Cut>
     alt: Vec<u8>
-    /// Another candidate for `raw`, and its cuts.
-    planes: Vec<u8>
-    plane_cuts: Vec<Cut>
+    map: olly.core.ByteMap
     tmp: Vec<u64>
-    dict: Interner
+    /// Filter over the values of the column at hand, see `Chunk.filter`.
+    filter: Vec<u8>
+    dict: olly.core.Interner
     /// Distinct values of one stream of variables.
-    words: Interner
+    words: olly.core.Interner
     ids: Vec<u64>
     present: Vec<u64>
     pk: Packer
-    cls: Vec<u8>
     merger: Merger
-    vars: StrList
+    vars: olly.core.StrList
     /// Template of each row, then the layout of the variables (see slots.blood).
     tids: Vec<u32>
     plan: SlotPlan
     order: Vec<u32>
     sources: Vec<Source>
-    index: TraceIndex
-    text: TextIndexer
+    text: TextScratch
+    piece_of: Vec<u32>
     group: RowGroup
 }
 
-priv fn interner_new() -> Interner { Interner { slots: [], used: [], hashes: [], list: StrList.new(), seed: std.perf.now_ns() } }
-
-priv fn interner_reset(mut t: Interner, rows: u64) {
-    let want: u64 = 64
-    while want < rows * 2 { want *= 2 }
-    if t.slots.len() < want {
-        t.slots = Vec.filled(want, 0u32)
-    } else {
-        for s in t.used { t.slots[s.to_u64()] = 0 }
-    }
-    t.used.clear()
-    t.hashes.clear()
-    list_clear(mut t.list)
-}
-
-/// Entry number of `s`, or `.None` when it is not in the table.
-priv fn interned(t: Interner, s: [u8]) -> Option<u64> {
-    let h = std.hash.wyhash(s, t.seed)
-    let mask = t.slots.len() - 1
-    let at = h & mask
-    loop {
-        let e = t.slots[at].to_u64()
-        if e == 0 { return .None }
-        if t.hashes[e - 1] == h && t.list.entry(e - 1).eq(s) { return .Some(e - 1) }
-        at = (at + 1) & mask
-    }
-}
-
-/// Entry number of `s`. At most the `rows` given to `interner_reset` distinct strings may be added.
-priv fn intern(mut t: Interner, s: [u8]) -> u64 {
-    let h = std.hash.wyhash(s, t.seed)
-    let mask = t.slots.len() - 1
-    let at = h & mask
-    loop {
-        let e = t.slots[at].to_u64()
-        if e == 0 { break }
-        if t.hashes[e - 1] == h && t.list.entry(e - 1).eq(s) { return e - 1 }
-        at = (at + 1) & mask
-    }
-    list_push(mut t.list, s)
-    t.hashes.push(h)
-    t.slots[at] = t.list.len().to_u32()
-    t.used.push(at.to_u32())
-    t.list.len() - 1
+/// One encoded row group. The chunk offsets count from the start of `bytes`.
+priv struct GroupOut {
+    group: RowGroup
+    bytes: Vec<u8>
+    trace: Vec<u64>
+    text: Option<TextPart>
 }
 
 priv fn no_group() -> RowGroup { RowGroup { rows: 0, min_ts: 0, max_ts: 0, cols: [], chunks: [], runs: [] } }
 
 priv fn enc_new() -> Enc1 {
     Enc1 {
-        buf: [], base: 0, raw: [], cuts: [], alt: [], planes: [], plane_cuts: [], tmp: []
-        dict: interner_new(), words: interner_new()
+        buf: [], raw: [], cuts: [], alt: [], map: olly.core.ByteMap.new(), tmp: [], filter: []
+        dict: olly.core.interner_new(), words: olly.core.interner_new()
         ids: [], present: []
         pk: packer_new()
-        cls: byte_classes(), merger: merger_new(), vars: StrList.new(), tids: [], plan: plan_new(), order: [], sources: [], index: index_new(), text: text_indexer_new()
+        merger: merger_new(), vars: olly.core.StrList.new(), tids: [], plan: plan_new(), order: [], sources: [], text: text_scratch_new(), piece_of: []
         group: no_group()
     }
 }
@@ -202,54 +125,36 @@ priv fn emit_inline(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: 
 }
 
 /// Appends the ints of `xs` to `e.raw` and emits the chunk. Values of more than one byte are written as byte
-/// planes, or as buckets when those look smaller. Entry numbers often come in the same order again, which zstd
-/// sees best in whole values, so that is tried for them too. The smallest chunk stays. No value may be below `base`.
+/// planes. Entry numbers often come in the same order again, which zstd sees best in whole values, or count up,
+/// which it sees best in planes. A wrong guess costs up to 0.3 bytes per row, so both are made for them. Template
+/// numbers are few and always whole. No value may be below `base`.
 @overflow(wrap)
 priv fn emit_ints(mut e: Enc1, col: u32, enc: Enc, xs: [u64], base: u64, present: u64, lo: u64, hi: u64) {
+    let mark = e.buf.len()
     let head = e.raw.len()
     let head_cuts = e.cuts.len()
-    let mark = e.buf.len()
     let top = min_max(xs).1
     let w = bytes_of(top - base)
-    let whole = enc == Enc.Trace || enc == Enc.Dict || enc == Enc.TemplateIds
-    if w == 1 {
+    let entries = enc == Enc.Trace || enc == Enc.Dict
+    if w == 1 || enc == Enc.TemplateIds {
         put_whole(mut e.raw, xs, base, width_of(top - base), mut e.cuts)
-        pack(mut e.pk, e.raw, e.cuts, mut e.buf)
     } else {
         put_planes(mut e.raw, xs, base, w, mut e.cuts)
-        pack(mut e.pk, e.raw, e.cuts, mut e.buf)
-        if whole {
-            begin_alt(mut e, head, head_cuts)
-            put_whole(mut e.planes, xs, base, width_of(top - base), mut e.plane_cuts)
-            keep_alt(mut e, mark)
-        }
-        // Buckets decode slower, so they have to save 3%.
-        if (head + buckets_cost(xs, base)) * 33 / 32 < e.buf.len() - mark {
-            begin_alt(mut e, head, head_cuts)
-            put_buckets(mut e.planes, xs, base, mut e.plane_cuts)
-            keep_alt(mut e, mark)
+    }
+    pack(mut e.pk, e.raw, e.cuts, mut e.buf)
+    if entries && w > 1 {
+        let other = e.raw[..head].to_vec()
+        let cuts = e.cuts[..head_cuts].to_vec()
+        put_whole(mut other, xs, base, width_of(top - base), mut cuts)
+        e.alt.clear()
+        pack(mut e.pk, other, cuts, mut e.alt)
+        if e.alt.len() < e.buf.len() - mark {
+            e.buf.truncate(mark)
+            e.buf.push_bytes(e.alt)
+            e.raw = other
         }
     }
     add_stored(mut e, col, enc, present, lo, hi, mark)
-}
-
-/// Starts another candidate for `e.raw` in `e.planes` with the same first `head` bytes and their cuts.
-priv fn begin_alt(mut e: Enc1, head: u64, head_cuts: u64) {
-    e.planes.clear()
-    e.planes.push_bytes(e.raw.view_range(0, head))
-    e.plane_cuts.clear()
-    for k in 0..head_cuts { e.plane_cuts.push(e.cuts[k]) }
-}
-
-/// Replaces the chunk at `mark`, made from `e.raw`, by the one made from `e.planes` when that is smaller.
-priv fn keep_alt(mut e: Enc1, mark: u64) {
-    e.alt.clear()
-    pack(mut e.pk, e.planes, e.plane_cuts, mut e.alt)
-    if e.alt.len() >= e.buf.len() - mark { return }
-    e.buf.truncate(mark)
-    e.buf.push_bytes(e.alt)
-    std.mem.swap(mut e.raw, mut e.planes)
-    std.mem.swap(mut e.cuts, mut e.plane_cuts)
 }
 
 /// Adds the bytes of `e.buf` from `mark` on, made from `e.raw`, as the chunk of `col`.
@@ -258,7 +163,7 @@ priv fn add_stored(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u
     add_chunk(mut e.group, col, Chunk {
         enc, present: present.to_u32(), lo, hi, value: [], absent: []
         stored_len: (e.buf.len() - mark).to_u32(), raw_len: clamp_len(e.raw.len())
-        off: e.base + mark, sum
+        off: mark, sum
     })
 }
 
@@ -288,7 +193,7 @@ priv fn le8(x: u64) -> Vec<u8> {
 priv fn begin_raw(mut e: Enc1, rows: [u32]) {
     new_raw(mut e)
     if rows.len() == e.group.rows { return }
-    fill_all(mut e.present, words_for(e.group.rows), 0u64)
+    olly.core.fill_all(mut e.present, words_for(e.group.rows), 0u64)
     for r in rows { set_bit(mut e.present, r.to_u64()) }
     put_words(mut e.raw, e.present)
 }
@@ -306,24 +211,23 @@ priv fn put_int_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
     emit_ints(mut e, col, Enc.Ints, vals, lo, vals.len(), lo_bits, hi_bits)
 }
 
-priv fn put_float_col(mut e: Enc1, col: u32, rows: [u32], bits: [u64]) {
+/// Bits of the smallest and the largest of these floats, or the infinities when one is NaN.
+priv fn float_range(bits: [u64]) -> (u64, u64) {
     let lo = std.f64.from_bits(bits[0])
     let hi = lo
     let nan = false
-    let same = true
     for b in bits {
         let v = std.f64.from_bits(b)
         if v.is_nan() { nan = true }
         if v < lo { lo = v }
         if v > hi { hi = v }
-        if b != bits[0] { same = false }
     }
-    if nan {
-        lo = -1.0 / 0.0
-        hi = 1.0 / 0.0
-    }
-    let lo_bits = std.f64.to_bits(lo)
-    let hi_bits = std.f64.to_bits(hi)
+    if nan { (std.f64.to_bits(std.f64.NEG_INFINITY), std.f64.to_bits(std.f64.INFINITY)) } else { (std.f64.to_bits(lo), std.f64.to_bits(hi)) }
+}
+
+priv fn put_float_col(mut e: Enc1, col: u32, rows: [u32], bits: [u64]) {
+    let (lo_bits, hi_bits) = float_range(bits)
+    let same = bits.all({ b => b == bits[0] })
     if same && bits.len() == e.group.rows {
         emit_const(mut e, col, le8(bits[0]), lo_bits, hi_bits)
         return
@@ -349,7 +253,7 @@ priv fn put_bool_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
         return
     }
     begin_raw(mut e, rows)
-    fill_all(mut e.present, words_for(e.group.rows), 0u64)
+    olly.core.fill_all(mut e.present, words_for(e.group.rows), 0u64)
     for i in 0..rows.len() {
         if vals[i] != 0 { set_bit(mut e.present, rows[i].to_u64()) }
     }
@@ -357,13 +261,14 @@ priv fn put_bool_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
     emit(mut e, col, Enc.Bool, vals.len(), 0, 0)
 }
 
-@inline
-priv fn str_of(bufs: [olly.core.RowBuf], s: StrRef) -> [u8] from { bufs } {
-    bufs[s.buf.to_u64()].data.view_range(s.at, s.at + s.len.to_u64())
+/// Adds the filter over the values in `e.filter` to the last chunk, which is of their column.
+priv fn attach_filter(mut e: Enc1) {
+    let last = e.group.chunks.len() - 1
+    e.group.chunks[last].filter = std.mem.take(mut e.filter)
 }
 
 /// Fingerprint of the strings in `l`: one bit per distinct value, or all ones when there are many.
-priv fn list_fingerprint(l: StrList) -> u64 {
+priv fn list_fingerprint(l: olly.core.StrList) -> u64 {
     if l.len() > FINGERPRINT_MAX { return std.u64.MAX }
     let fp: u64 = 0
     for i in 0..l.len() { fp |= fingerprint(l.entry(i)) }
@@ -371,31 +276,53 @@ priv fn list_fingerprint(l: StrList) -> u64 {
 }
 
 /// Writes a string column as a constant, or derived from another column, or as a dictionary, or without
-/// one (see `emit_flat`). Between the last two the smaller one wins.
-priv fn put_str_col(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) {
-    let n = strs.len()
-    interner_reset(mut e.dict, n)
-    e.ids.clear()
-    for s in strs { e.ids.push(intern(mut e.dict, str_of(bufs, s))) }
-    let distinct = e.dict.list.len()
-    let fp = list_fingerprint(e.dict.list)
-    if distinct == 1 && n == e.group.rows && strs[0].len.to_u64() <= MAX_CONST_STR {
-        emit_const(mut e, col, str_of(bufs, strs[0]).to_vec(), fp, 0)
-        return
-    }
-    let dict = distinct * 4 <= n * 3
-    let small = distinct * SOURCE_ROWS <= e.group.rows
-    if emit_derived(mut e, col, rows, fp, small) { return }
-    if dict {
-        emit_dict(mut e, col, rows, fp)
-        if distinct * 4 <= n {
-            if small { add_source(mut e, col) }
+/// one (see `emit_flat`). Between the last two the smaller one wins. When `known` is set, the values are in
+/// `e.dict` and `e.ids`, else they are `texts`.
+priv fn put_str_col(mut e: Enc1, col: u32, rows: [u32], known: bool, mut texts: olly.core.StrList) {
+    let n = rows.len()
+    let fp = std.u64.MAX
+    let dict = false
+    e.filter.clear()
+    if known || intern_all(mut e, texts) {
+        let distinct = e.dict.list.len()
+        fp = list_fingerprint(e.dict.list)
+        if distinct > FINGERPRINT_MAX && distinct <= FILTER_VALUES { e.filter = value_filter(e.dict.list) }
+        if distinct == 1 && n == e.group.rows && e.dict.list.data.len() <= MAX_CONST_STR {
+            emit_const(mut e, col, e.dict.list.data.clone(), fp, 0)
             return
         }
+        dict = distinct * 4 <= n * 3
+        let small = distinct * SOURCE_ROWS <= e.group.rows
+        if emit_derived(mut e, col, rows, fp, small) { return }
+        if dict {
+            emit_dict(mut e, col, rows, fp)
+            if distinct * 4 <= n {
+                if small { add_source(mut e, col) }
+                return
+            }
+        }
+        if known {
+            olly.core.list_clear(mut texts)
+            for id in e.ids { olly.core.list_push(mut texts, e.dict.list.entry(id)) }
+        }
     }
-    emit_flat(mut e, col, rows, strs, bufs, fp)
+    emit_flat(mut e, col, rows, texts, fp)
     // In between the two clear cases both chunks were made.
     if dict { keep_smaller(mut e) }
+}
+
+/// After this many values `intern_all` first asks whether they repeat.
+priv const TRY_VALUES: u64 = 2048
+
+/// Fills `e.dict` and `e.ids`. False when so few of the values repeat that a dictionary cannot help.
+priv fn intern_all(mut e: Enc1, texts: olly.core.StrList) -> bool {
+    olly.core.interner_reset(mut e.dict, TRY_VALUES)
+    e.ids.clear()
+    for k in 0..texts.len() {
+        e.ids.push(olly.core.intern(mut e.dict, texts.entry(k)))
+        if k + 1 == TRY_VALUES && e.dict.list.len() * 8 > TRY_VALUES * 7 && texts.len() > TRY_VALUES { return false }
+    }
+    true
 }
 
 /// Drops the larger one of the last two chunks, which belong to the same column.
@@ -408,7 +335,7 @@ priv fn keep_smaller(mut e: Enc1) {
         let at = e.group.chunks[a].off
         e.alt.clear()
         e.alt.push_bytes(e.buf.view_range(end - b_len, end))
-        e.buf.truncate(at - e.base)
+        e.buf.truncate(at)
         e.buf.push_bytes(e.alt)
         e.group.chunks[b].off = at
         e.group.chunks.swap(a, b)
@@ -425,27 +352,26 @@ priv fn share_chunk(mut e: Enc1) {
     let last = e.group.chunks.len() - 1
     let len = e.group.chunks[last].stored_len.to_u64()
     if len == 0 { return }
-    let at = e.group.chunks[last].off - e.base
+    let at = e.group.chunks[last].off
     for k in 0..last {
         if e.group.chunks[k].sum != e.group.chunks[last].sum || e.group.chunks[k].stored_len.to_u64() != len { continue }
-        // The chunks of a row group stay in `e.buf` until all are made.
-        let from = e.group.chunks[k].off - e.base
+            let from = e.group.chunks[k].off
         if !e.buf.view_range(from, from + len).eq(e.buf.view_range(at, at + len)) { continue }
         e.buf.truncate(at)
-        e.group.chunks[last].off = e.base + from
+        e.group.chunks[last].off = from
         return
     }
 }
 
 /// Writes a string column without a dictionary: as a common prefix plus numbers, IPv4 addresses, plain
 /// strings or templates.
-priv fn emit_flat(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf], fp: u64) {
-    let n = strs.len()
-    let first = str_of(bufs, strs[0])
-    let same = common_prefix(strs, bufs)
+priv fn emit_flat(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, fp: u64) {
+    let n = texts.len()
+    let first = texts.entry(0)
+    let same = common_prefix(texts)
     let stem = same
     while stem > 0 && is_digit(first[stem - 1]) { stem -= 1 }
-    if tails_to_numbers(strs, stem, bufs, mut e.ids) {
+    if tails_to_numbers(texts, stem, mut e.ids) {
         begin_raw(mut e, rows)
         put_bytes(mut e.raw, first[0..stem])
         let nums = std.mem.take(mut e.ids)
@@ -454,23 +380,23 @@ priv fn emit_flat(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [oll
         e.ids = nums
         return
     }
-    if put_ipv4(mut e, col, rows, strs, bufs, fp) { return }
+    if put_ipv4(mut e, col, rows, texts, fp) { return }
     begin_raw(mut e, rows)
     if same > 0 { put_bytes(mut e.raw, first[0..same]) }
     e.tmp.clear()
-    for s in strs { e.tmp.push(s.len.to_u64() - same) }
+    for k in 0..n { e.tmp.push(texts.entry(k).len() - same) }
     put_lens(mut e.raw, e.tmp, mut e.cuts)
     e.cuts.push(Cut { at: e.raw.len(), unit: FRAME_TEXT })
-    for s in strs { e.raw.push_bytes(bufs[s.buf.to_u64()].data.view_range(s.at + same, s.at + s.len.to_u64())) }
+    for k in 0..n { e.raw.push_bytes(texts.entry(k)[same..]) }
     emit(mut e, col, if same > 0 { Enc.Prefixed } else { Enc.Plain }, n, fp, 0)
-    if emit_split(mut e, col, rows, strs, bufs, fp) { keep_smaller(mut e) }
+    if emit_split(mut e, col, rows, texts, fp) { keep_smaller(mut e) }
 }
 
 /// Writes the column as IPv4 addresses. Returns false, with nothing written, when a value is not one.
-priv fn put_ipv4(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf], fp: u64) -> bool {
+priv fn put_ipv4(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, fp: u64) -> bool {
     e.ids.clear()
-    for s in strs {
-        let .Some(ip) = ipv4_of(str_of(bufs, s)) else { return false }
+    for k in 0..texts.len() {
+        let .Some(ip) = ipv4_of(texts.entry(k)) else { return false }
         e.ids.push(ip.to_u64())
     }
     begin_raw(mut e, rows)
@@ -478,16 +404,16 @@ priv fn put_ipv4(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly
         e.cuts.push(Cut { at: e.raw.len(), unit: FRAME_ROWS })
         for ip in e.ids { e.raw.push_byte((ip >> (k * 8)).to_u8()) }
     }
-    emit(mut e, col, Enc.Ipv4, strs.len(), fp, 0)
+    emit(mut e, col, Enc.Ipv4, texts.len(), fp, 0)
     true
 }
 
 /// Length of the longest prefix that all strings share, at most MAX_PREFIX.
-priv fn common_prefix(strs: [StrRef], bufs: [olly.core.RowBuf]) -> u64 {
-    let first = str_of(bufs, strs[0])
+priv fn common_prefix(texts: olly.core.StrList) -> u64 {
+    let first = texts.entry(0)
     let n = std.num.min(first.len(), MAX_PREFIX)
-    for s in strs {
-        let x = str_of(bufs, s)
+    for i in 0..texts.len() {
+        let x = texts.entry(i)
         let k: u64 = 0
         while k < n && k < x.len() && x[k] == first[k] { k += 1 }
         n = k
@@ -498,11 +424,10 @@ priv fn common_prefix(strs: [StrRef], bufs: [olly.core.RowBuf]) -> u64 {
 
 /// Reads what follows the first `skip` bytes of every string as a number. False when some tail is not
 /// the decimal text of its number.
-priv fn tails_to_numbers(strs: [StrRef], skip: u64, bufs: [olly.core.RowBuf], mut out: Vec<u64>) -> bool {
+priv fn tails_to_numbers(texts: olly.core.StrList, skip: u64, mut out: Vec<u64>) -> bool {
     out.clear()
-    for s in strs {
-        let x = str_of(bufs, s)
-        let .Some(v) = decimal_of(x[skip..x.len()]) else { return false }
+    for i in 0..texts.len() {
+        let .Some(v) = decimal_of(texts.entry(i)[skip..]) else { return false }
         out.push(v)
     }
     true
@@ -513,7 +438,7 @@ priv fn emit_dict(mut e: Enc1, col: u32, rows: [u32], fp: u64) {
     new_raw(mut e)
     e.raw.push_u32_le(none.to_u32())
     put_list(mut e.raw, e.dict.list, mut e.tmp, mut e.cuts)
-    fill_all(mut e.tmp, none + 1, 0u64)
+    olly.core.fill_all(mut e.tmp, none + 1, 0u64)
     for id in e.ids { e.tmp[id] += 1 }
     e.tmp[none] = e.group.rows - rows.len()
     put_ints(mut e.raw, e.tmp, mut e.cuts)
@@ -525,7 +450,7 @@ priv fn emit_dict(mut e: Enc1, col: u32, rows: [u32], fp: u64) {
 /// index of every row in `e.tids`.
 priv fn emit_derived(mut e: Enc1, col: u32, rows: [u32], fp: u64, all: bool) -> bool {
     let none = e.dict.list.len()
-    fill_all(mut e.tids, e.group.rows, none.to_u32())
+    olly.core.fill_all(mut e.tids, e.group.rows, none.to_u32())
     for k in 0..rows.len() { e.tids[rows[k].to_u64()] = e.ids[k].to_u32() }
     let map: Vec<u32> = []
     for s in e.sources {
@@ -550,7 +475,7 @@ priv fn emit_derived(mut e: Enc1, col: u32, rows: [u32], fp: u64, all: bool) -> 
 /// Finds the entry in `ids` for each entry of `s`. False when rows with one entry in `s` differ in `ids`.
 priv fn map_between(s: Source, ids: [u32], none: u32, mut map: Vec<u32>) -> bool {
     let free = std.u32.MAX
-    fill_all(mut map, s.entries + 1, free)
+    olly.core.fill_all(mut map, s.entries + 1, free)
     for i in 0..ids.len() {
         let at = s.ids[i].to_u64()
         if map[at] == free { map[at] = ids[i] }
@@ -576,7 +501,7 @@ priv fn add_source(mut e: Enc1, col: u32) {
 /// Appends one id per row to `e.raw` and emits it: `e.ids[k]` for row `rows[k]`, `none` for the other rows.
 priv fn emit_row_ids(mut e: Enc1, col: u32, enc: Enc, rows: [u32], none: u64, lo: u64) {
     let ids = std.mem.take(mut e.tmp)
-    fill_all(mut ids, e.group.rows, none)
+    olly.core.fill_all(mut ids, e.group.rows, none)
     for k in 0..rows.len() { ids[rows[k].to_u64()] = e.ids[k] }
     let base = min_max(ids).0
     emit_ints(mut e, col, enc, ids, base, rows.len(), lo, 0)
@@ -584,21 +509,25 @@ priv fn emit_row_ids(mut e: Enc1, col: u32, enc: Enc, rows: [u32], none: u64, lo
 }
 
 /// Splits every string into a template and variables: the templates go to `e.dict`, the template of each
-/// string to `e.ids` and the variables to `e.vars`. False when the strings do not suit it, which is after
-/// more than `cap` templates of the first pass, or more than a quarter of the strings in the end.
-priv fn split_all(mut e: Enc1, strs: [StrRef], bufs: [olly.core.RowBuf], cap: u64) -> bool {
-    interner_reset(mut e.dict, strs.len())
+/// string to `e.ids` and the variables to `e.vars`. False when the strings do not suit it.
+priv fn split_all(mut e: Enc1, texts: olly.core.StrList) -> bool {
+    olly.core.interner_reset(mut e.dict, 0)
     e.ids.clear()
-    list_clear(mut e.vars)
-    for s in strs {
-        let x = str_of(bufs, s)
-        if std.bytes.find_byte(x, 0, x.len(), VAR_MARK) < x.len() { return false }
-        split_body(x, e.cls, mut e.alt, mut e.vars)
-        e.ids.push(intern(mut e.dict, e.alt))
+    olly.core.list_clear(mut e.vars)
+    let cap = template_cap(texts.len())
+    for k in 0..texts.len() {
+        if !olly.core.split_body(texts.entry(k), mut e.map, mut e.alt, mut e.vars) { return false }
+        e.ids.push(olly.core.intern(mut e.dict, e.alt))
         if e.dict.list.len() > cap { return false }
     }
-    merge_templates(mut e.merger, mut e.dict.list, mut e.ids, mut e.vars, e.cls)
-    if e.dict.list.len() > template_cap(strs.len()) { return false }
+    join_templates(mut e)
+}
+
+/// Runs the second pass over the templates in `e.dict`. False when more than a quarter of the strings, whose
+/// templates are in `e.ids`, have one of their own.
+priv fn join_templates(mut e: Enc1) -> bool {
+    merge_templates(mut e.merger, mut e.dict.list, mut e.ids, mut e.vars)
+    if e.dict.list.len() > template_cap(e.ids.len()) { return false }
     sort_dict(mut e)
     true
 }
@@ -609,13 +538,13 @@ priv fn template_cap(n: u64) -> u64 { std.num.max(MIN_TEMPLATE_CAP, n / 4) }
 /// Sorts the entries of `e.dict` by their bytes and renumbers `e.ids`. Templates that differ in their
 /// last words then lie side by side, where zstd finds them. Nothing may be interned after this.
 priv fn sort_dict(mut e: Enc1) {
-    let from = std.mem.replace(mut e.dict.list, StrList.new())
+    let from = std.mem.replace(mut e.dict.list, olly.core.StrList.new())
     let by_text: Vec<u64> = Vec.from_fn(from.len()) { i => i }
     by_text.sort_by { a, b => std.bytes.cmp(from.entry(a), from.entry(b)) }
-    fill_all(mut e.tmp, from.len(), 0u64)
+    olly.core.fill_all(mut e.tmp, from.len(), 0u64)
     e.dict.list.data.reserve_u8(from.data.len())
     for k in 0..by_text.len() {
-        list_push(mut e.dict.list, from.entry(by_text[k]))
+        olly.core.list_push(mut e.dict.list, from.entry(by_text[k]))
         e.tmp[by_text[k]] = k
     }
     for i in 0..e.ids.len() { e.ids[i] = e.tmp[e.ids[i]] }
@@ -624,7 +553,7 @@ priv fn sort_dict(mut e: Enc1) {
 /// Appends the variables that `split_all` found to `e.raw`. `rows` are the places of the strings among the `n`
 /// template ids that the file has.
 priv fn vars_raw(mut e: Enc1, rows: [u32], n: u64) {
-    fill_all(mut e.tids, n, e.dict.list.len().to_u32())
+    olly.core.fill_all(mut e.tids, n, e.dict.list.len().to_u32())
     for k in 0..rows.len() { e.tids[rows[k].to_u64()] = e.ids[k].to_u32() }
     plan_slots(mut e.plan, e.dict.list, e.tids)
     stream_order(e.plan, e.tids, mut e.order)
@@ -636,209 +565,88 @@ priv fn emit_parts(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64) {
     emit(mut e, col, enc, present, lo, 0)
 }
 
-/// Writes the body as templates. Returns false, with nothing written, when the rows do not suit it.
-priv fn put_templates(mut e: Enc1, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf]) -> bool {
-    if !split_all(mut e, strs, bufs, strs.len()) { return false }
-    let n = strs.len()
+/// Writes the body as templates, or when the rows do not suit that, as a string column.
+priv fn put_body(mut e: Enc1, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, mut b: GotBody) -> Option<TextPart> {
+    gather_body(bufs, pieces, e.group.rows, mut e.dict, mut b)
+    let n = b.rows.len()
+    if n == 0 { return .None }
+    std.mem.swap(mut e.ids, mut b.ids)
+    std.mem.swap(mut e.vars, mut b.vars)
+    if !join_templates(mut e) {
+        let texts = olly.core.StrList.new()
+        let v: u64 = 0
+        for id in e.ids {
+            olly.core.fill_template(e.dict.list.entry(id), e.vars, mut v, mut texts.data)
+            texts.offs.push(texts.data.len().to_u32())
+        }
+        put_str_col(mut e, C_BODY, b.rows, false, mut texts)
+        return .None
+    }
     let templates = e.dict.list.len()
     new_raw(mut e)
     e.raw.push_u32_le(templates.to_u32())
     put_list(mut e.raw, e.dict.list, mut e.tmp, mut e.cuts)
     emit(mut e, C_BODY, Enc.Templates, n, std.u64.MAX, 0)
     new_raw(mut e)
-    emit_row_ids(mut e, C_BODY_IDS, Enc.TemplateIds, rows, templates, 0)
+    emit_row_ids(mut e, C_BODY_IDS, Enc.TemplateIds, b.rows, templates, 0)
     if e.vars.len() > 0 {
         new_raw(mut e)
-        vars_raw(mut e, rows, e.group.rows)
+        vars_raw(mut e, b.rows, e.group.rows)
         emit_parts(mut e, C_BODY_VARS, Enc.Vars, n, 0)
     }
-    fill_all(mut e.tmp, templates, 0u64)
+    olly.core.fill_all(mut e.tmp, templates, 0u64)
     for id in e.ids { e.tmp[id] += 1 }
-    text_index_add(mut e.text, e.dict.list, e.tmp, e.vars)
-    true
+    .Some(text_part(mut e.text, e.dict.list, e.tmp, e.vars))
 }
 
 /// Writes a string column as templates in one chunk. Returns false when the strings do not suit it.
-priv fn emit_split(mut e: Enc1, col: u32, rows: [u32], strs: [StrRef], bufs: [olly.core.RowBuf], fp: u64) -> bool {
-    if !split_all(mut e, strs, bufs, template_cap(strs.len())) || e.vars.len() == 0 { return false }
+priv fn emit_split(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, fp: u64) -> bool {
+    if !split_all(mut e, texts) || e.vars.len() == 0 { return false }
     begin_raw(mut e, rows)
     e.raw.push_u32_le(e.dict.list.len().to_u32())
     put_list(mut e.raw, e.dict.list, mut e.tmp, mut e.cuts)
     put_ints(mut e.raw, e.ids, mut e.cuts)
-    vars_raw(mut e, Vec.from_fn(strs.len()) { i => i.to_u32() }, strs.len())
-    emit_parts(mut e, col, Enc.Split, strs.len(), fp)
+    vars_raw(mut e, Vec.from_fn(texts.len()) { i => i.to_u32() }, texts.len())
+    emit_parts(mut e, col, Enc.Split, texts.len(), fp)
     true
-}
-
-// ---- gathering ----
-
-/// Maps each batch's attribute key ids to segment-wide key numbers and collects values per column.
-/// Raw column number = key number * 4 + type.
-priv struct Gather {
-    keys: Vec<str>
-    /// Per batch: batch key id to key number.
-    key_of: Vec<Vec<u32>>
-    /// Per key number: 1 + global index of the last row that used it. Drops duplicate keys in a row.
-    last_row: Vec<u64>
-    vals: Vec<AttrVals>
-    /// Raw columns that have a value in the current row group.
-    touched: Vec<u32>
-    /// Raw column number to final column id. Only raw columns with a value in the segment are set.
-    final_id: Vec<u32>
-    rows: Vec<u32>
-    nums: Vec<u64>
-    strs: Vec<StrRef>
-}
-
-priv fn gather_new(bufs: [olly.core.RowBuf]) -> Gather {
-    let keys: Vec<str> = []
-    let ids: Map<Vec<u8>, u32> = Map.new()
-    let key_of: Vec<Vec<u32>> = []
-    for b in bufs {
-        let map: Vec<u32> = Vec.with_capacity(b.keys.len())
-        for k in b.keys {
-            if ids.index_of_slice_opt(k) is .Some(at) {
-                map.push(at.to_u32())
-            } else {
-                map.push(keys.len().to_u32())
-                ids.insert(std.bytes.of_str(k), keys.len().to_u32())
-                keys.push(k.clone())
-            }
-        }
-        key_of.push(move map)
-    }
-    let n = keys.len()
-    Gather {
-        keys, key_of, last_row: Vec.filled(n, 0u64)
-        vals: Vec.from_fn(n * 4) { _ => AttrVals { rows: [], nums: [], strs: [] } }
-        touched: [], final_id: Vec.filled(n * 4, 0u32), rows: [], nums: [], strs: []
-    }
-}
-
-/// Finds which (key, type) columns the rows use and gives them ids in (key bytes, type) order.
-priv fn assign_columns(mut g: Gather, refs: [RowRef], bufs: [olly.core.RowBuf]) -> Vec<Column> {
-    let used: Vec<bool> = Vec.filled(g.vals.len(), false)
-    for i in 0..refs.len() {
-        let b = refs[i].buf.to_u64()
-        let c = bufs[b].attrs(refs[i].row.to_u64())
-        while bufs[b].attr_next(mut c) is .Some(a) {
-            let k = g.key_of[b][a.key.to_u64()].to_u64()
-            // A later duplicate of a key is not a value, so it must not create a column.
-            if g.last_row[k] != i + 1 {
-                g.last_row[k] = i + 1
-                used[k * 4 + a.ty.to_u64()] = true
-            }
-        }
-    }
-    let order: Vec<u32> = []
-    for c in 0..used.len() {
-        if used[c] { order.push(c.to_u32()) }
-    }
-    order.sort_by { x, y => raw_col_cmp(g.keys, x, y) }
-    let cols: Vec<Column> = []
-    for c in order {
-        g.final_id[c.to_u64()] = C_ATTRS + cols.len().to_u32()
-        cols.push(Column { key: g.keys[(c / 4).to_u64()].clone(), ty: (c % 4).to_u8() })
-    }
-    for k in 0..g.last_row.len() { g.last_row[k] = 0 }
-    cols
-}
-
-priv fn raw_col_cmp(keys: Vec<str>, x: u32, y: u32) -> Ordering {
-    let c = std.bytes.cmp(keys[(x / 4).to_u64()], keys[(y / 4).to_u64()])
-    if c is .Equal { x.cmp(y) } else { c }
-}
-
-/// Collects the attributes of one row group. `first` is the global index of its first row.
-priv fn gather_attrs(mut g: Gather, refs: [RowRef], first: u64, bufs: [olly.core.RowBuf]) {
-    for i in 0..refs.len() {
-        let b = refs[i].buf.to_u64()
-        let c = bufs[b].attrs(refs[i].row.to_u64())
-        while bufs[b].attr_next(mut c) is .Some(a) {
-            let k = g.key_of[b][a.key.to_u64()].to_u64()
-            if g.last_row[k] == first + i + 1 { continue }
-            g.last_row[k] = first + i + 1
-            let raw = k * 4 + a.ty.to_u64()
-            if g.vals[raw].rows.len() == 0 { g.touched.push(raw.to_u32()) }
-            g.vals[raw].rows.push(i.to_u32())
-            if a.ty == olly.core.T_STR {
-                g.vals[raw].strs.push(StrRef { at: a.at, len: a.len.to_u32(), buf: b.to_u32() })
-            } else if a.ty == olly.core.T_INT {
-                g.vals[raw].nums.push(bias(bufs[b].attr_int(a)))
-            } else if a.ty == olly.core.T_FLOAT {
-                g.vals[raw].nums.push(std.f64.to_bits(bufs[b].attr_f64(a)))
-            } else {
-                g.vals[raw].nums.push(if bufs[b].attr_bool(a) { 1 } else { 0 })
-            }
-        }
-    }
-}
-
-/// Selects the rows with `lo <= ts < hi` in (ts, seq) order.
-priv fn select_rows(bufs: [olly.core.RowBuf], lo: i64, hi: i64) -> Vec<RowRef> {
-    let order: Vec<u64> = Vec.from_fn(bufs.len()) { i => i }
-    order.sort_by { a, b => bufs[a].base_seq.cmp(bufs[b].base_seq) }
-    let refs: Vec<RowRef> = []
-    for b in order {
-        if bufs[b].len() == 0 || bufs[b].max_ts < lo || bufs[b].min_ts >= hi { continue }
-        refs.reserve(bufs[b].len())
-        for i in 0..bufs[b].len() {
-            let ts = bufs[b].ts(i)
-            if ts >= lo && ts < hi { refs.push(RowRef { ts, seq: bufs[b].seq(i), buf: b.to_u32(), row: i.to_u32() }) }
-        }
-    }
-    let sorted = true
-    for i in 1..std.num.max(refs.len(), 1) {
-        if refs[i].ts < refs[i - 1].ts { sorted = false }
-    }
-    // Rows are in seq order here, so a stable sort by ts alone gives (ts, seq) order.
-    if !sorted { refs.sort_by_key { r => r.ts } }
-    let ordered = true
-    for i in 1..std.num.max(refs.len(), 1) {
-        if refs[i].ts == refs[i - 1].ts && refs[i].seq < refs[i - 1].seq { ordered = false }
-    }
-    // Only batches with overlapping seq ranges get here.
-    if !ordered { refs.sort_by { a, b => if a.ts == b.ts { a.seq.cmp(b.seq) } else { a.ts.cmp(b.ts) } } }
-    refs
 }
 
 // ---- row groups ----
 
-priv fn put_time_cols(mut e: Enc1, mut g: Gather, refs: [RowRef]) {
-    let ts: Vec<i64> = Vec.from_fn(refs.len()) { i => refs[i].ts }
+priv fn put_time_cols(mut e: Enc1, refs: [RowRef]) {
+    let ts: Vec<i64> = [r.ts for r in refs]
     let steps = std.mem.take(mut e.tmp)
     new_raw(mut e)
     put_times(mut e.raw, ts, mut steps, mut e.cuts)
     emit_ints(mut e, C_TS, Enc.Time, steps, min_max(steps).0, ts.len(), ts[0].to_u64(), ts[ts.len() - 1].to_u64())
-    g.nums.clear()
-    for r in refs { g.nums.push(r.seq) }
-    let (lo, hi) = min_max(g.nums)
+    let seqs: Vec<u64> = [r.seq for r in refs]
+    let (lo, hi) = min_max(seqs)
     new_raw(mut e)
-    delta_steps(mut e.raw, g.nums, mut steps)
+    delta_steps(mut e.raw, seqs, mut steps)
     emit_ints(mut e, C_SEQ, Enc.Delta, steps, min_max(steps).0, ts.len(), lo, hi)
     e.tmp = steps
 }
 
-priv fn put_byte_col(mut e: Enc1, col: u32, refs: [RowRef], get: (RowRef) -> u8) {
+priv fn put_byte_col(mut e: Enc1, col: u32, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>) {
+    let vals = std.mem.take(mut e.tmp)
+    gather_each(bufs, pieces, e.group.rows, { b, r =>
+        let v = if col == C_NUM1 { b.num1.view_of() } else { b.num2.view_of() }
+        if v.len() == 0 { 0 } else { v[r].to_u64() }
+    }, mut vals)
+    let (lo, hi) = min_max(vals)
     new_raw(mut e)
-    let lo: u8 = 255
-    let hi: u8 = 0
-    for r in refs {
-        let v = get(r)
-        lo = if v < lo { v } else { lo }
-        hi = if v > hi { v } else { hi }
-        e.raw.push_byte(v)
-    }
+    for v in vals { e.raw.push_byte(v.to_u8()) }
+    e.tmp = vals
     if lo == hi {
-        emit_const(mut e, col, [lo], lo.to_u64(), hi.to_u64())
-    } else if !emit_derived_bytes(mut e, col, lo.to_u64(), hi.to_u64()) {
-        emit(mut e, col, Enc.Bytes, refs.len(), lo.to_u64(), hi.to_u64())
+        emit_const(mut e, col, [lo.to_u8()], lo, hi)
+    } else if !emit_derived_bytes(mut e, col, lo, hi) {
+        emit(mut e, col, Enc.Bytes, e.group.rows, lo, hi)
     }
 }
 
 /// Like `emit_derived` for the byte column in `e.raw`.
 priv fn emit_derived_bytes(mut e: Enc1, col: u32, lo: u64, hi: u64) -> bool {
-    set_len(mut e.tids, e.raw.len(), 0u32)
+    olly.core.set_len(mut e.tids, e.raw.len(), 0u32)
     for i in 0..e.raw.len() { e.tids[i] = e.raw[i].to_u32() }
     let map: Vec<u32> = []
     for s in e.sources {
@@ -864,38 +672,62 @@ priv fn sort_columns(mut g: RowGroup) {
     }
 }
 
-priv fn put_trace_col(mut e: Enc1, mut g: Gather, refs: [RowRef], bufs: [olly.core.RowBuf]) {
-    interner_reset(mut e.dict, refs.len())
+/// Collects the ids of a column in rank order: two words per row for trace ids, else one. Zeros stand for a missing one.
+priv fn gather_ids(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, col: u32, rows: u64) -> Vec<u8> {
+    let n: u64 = if col == C_TRACE { 16 } else { 8 }
+    let out: Vec<u8> = []
+    for p in pieces {
+        bufs[p.buf].with { b =>
+            let ids = if col == C_TRACE { b.trace.view_of() } else if col == C_SPAN { b.span.view_of() } else { b.parent.view_of() }
+            if ids.len() == 0 { return }
+            if out.len() == 0 { out.resize_u8(rows * n, 0) }
+            let dst = out.slice_mut(0, rows * n)
+            for i in 0..p.rows.len() {
+                let from = p.rows[i].to_u64() * n
+                let to = p.ranks[i].to_u64() * n
+                std.bytes.store_u64_le_slice(mut dst, to, std.bytes.load_u64_le(ids, from))
+                if n == 16 { std.bytes.store_u64_le_slice(mut dst, to + 8, std.bytes.load_u64_le(ids, from + 8)) }
+            }
+        }
+    }
+    out
+}
+
+/// Writes the trace ids and returns the filter over them.
+priv fn put_trace_col(mut e: Enc1, all: [u8], mut g: Got) -> Vec<u64> {
+    if all.len() == 0 { return [] }
+    olly.core.interner_reset(mut e.dict, 0)
     e.ids.clear()
     g.rows.clear()
-    for i in 0..refs.len() {
-        let id = bufs[refs[i].buf.to_u64()].trace_id(refs[i].row.to_u64())
+    for i in 0..e.group.rows {
+        let id = olly.core.id_at(all, 16, i)
         if id.len() == 0 { continue }
         g.rows.push(i.to_u32())
-        e.ids.push(intern(mut e.dict, id))
+        // Rows of one trace often lie side by side.
+        let last = e.dict.list.len()
+        if last > 0 && e.dict.list.entry(last - 1).eq(id) { e.ids.push(last - 1) } else { e.ids.push(olly.core.intern(mut e.dict, id)) }
     }
-    index_add(mut e.index, e.dict.list.data)
-    if g.rows.len() == 0 { return }
+    if g.rows.len() == 0 { return [] }
     let none = e.dict.list.len()
     new_raw(mut e)
     e.raw.push_u32_le(none.to_u32())
     e.raw.push_bytes(e.dict.list.data)
     emit_row_ids(mut e, C_TRACE, Enc.Trace, g.rows, none, 0)
+    trace_filter(e.dict.list.data)
 }
 
-priv fn put_id_col(mut e: Enc1, mut g: Gather, col: u32, refs: [RowRef], bufs: [olly.core.RowBuf]) {
+/// Writes `C_SPAN` or `C_PARENT`. `all` holds the ids, and `spans` the span ids.
+priv fn put_id_col(mut e: Enc1, mut g: Got, col: u32, all: [u8], spans: [u8]) {
     g.rows.clear()
     g.nums.clear()
-    for i in 0..refs.len() {
-        let b = refs[i].buf.to_u64()
-        let row = refs[i].row.to_u64()
-        let id = if col == C_SPAN { bufs[b].span_id(row) } else { bufs[b].parent_id(row) }
-        if id.len() == 0 { continue }
+    for i in 0..all.len() / 8 {
+        let id = std.bytes.load_u64_le(all, i * 8)
+        if id == 0 { continue }
         g.rows.push(i.to_u32())
-        g.nums.push(std.bytes.load_u64_le(id, 0))
+        g.nums.push(id)
     }
     if g.rows.len() == 0 { return }
-    if col == C_PARENT && put_parents(mut e, g, refs, bufs) { return }
+    if col == C_PARENT && put_parents(mut e, g, spans) { return }
     begin_raw(mut e, g.rows)
     e.cuts.push(Cut { at: e.raw.len(), unit: FRAME_ROWS * 8 })
     put_words(mut e.raw, g.nums)
@@ -905,22 +737,30 @@ priv fn put_id_col(mut e: Enc1, mut g: Gather, col: u32, refs: [RowRef], bufs: [
 /// Writes the parent ids in `g` as rows whose span id they are. Returns false, with nothing written,
 /// when less than half of them are in this row group.
 @overflow(wrap)
-priv fn put_parents(mut e: Enc1, g: Gather, refs: [RowRef], bufs: [olly.core.RowBuf]) -> bool {
-    interner_reset(mut e.dict, refs.len())
-    // Row of each entry of `e.dict`.
-    e.order.clear()
-    for i in 0..refs.len() {
-        let id = bufs[refs[i].buf.to_u64()].span_id(refs[i].row.to_u64())
-        if id.len() > 0 && intern(mut e.dict, id) == e.order.len() { e.order.push(i.to_u32()) }
+priv fn put_parents(mut e: Enc1, g: Got, spans: [u8]) -> bool {
+    let rows = spans.len() / 8
+    let size: u64 = 64
+    while size < rows * 2 { size *= 2 }
+    // Open addressing table of row + 1, for the first row with each span id.
+    let table: Vec<u32> = Vec.filled(size, 0u32)
+    for i in 0..rows {
+        let id = std.bytes.load_u64_le(spans, i * 8)
+        if id == 0 { continue }
+        let at = std.hash.mix64(id) & (size - 1)
+        while table[at] != 0 && std.bytes.load_u64_le(spans, (table[at].to_u64() - 1) * 8) != id { at = (at + 1) & (size - 1) }
+        if table[at] == 0 { table[at] = i.to_u32() + 1 }
     }
     e.ids.clear()
     e.tmp.clear()
     for k in 0..g.rows.len() {
-        if interned(e.dict, le8(g.nums[k])) is .Some(at) {
-            e.ids.push(1 + zigzag(g.rows[k].to_u64() - e.order[at].to_u64()))
+        let id = g.nums[k]
+        let at = std.hash.mix64(id) & (size - 1)
+        while table[at] != 0 && std.bytes.load_u64_le(spans, (table[at].to_u64() - 1) * 8) != id { at = (at + 1) & (size - 1) }
+        if table[at] != 0 {
+            e.ids.push(1 + zigzag(g.rows[k].to_u64() - (table[at].to_u64() - 1)))
         } else {
             e.ids.push(0)
-            e.tmp.push(g.nums[k])
+            e.tmp.push(id)
         }
     }
     if e.tmp.len() * 2 > g.rows.len() { return false }
@@ -935,109 +775,128 @@ priv fn put_parents(mut e: Enc1, g: Gather, refs: [RowRef], bufs: [olly.core.Row
     true
 }
 
-/// Collects a core string column. An empty string counts as missing.
-priv fn put_core_str(mut e: Enc1, mut g: Gather, col: u32, refs: [RowRef], bufs: [olly.core.RowBuf]) {
-    g.rows.clear()
-    g.strs.clear()
-    for i in 0..refs.len() {
-        let b = refs[i].buf.to_u64()
-        let row = refs[i].row.to_u64()
-        let name = bufs[b].service(row)
-        if col == C_NAME { name = bufs[b].name(row) }
-        if col == C_BODY { name = bufs[b].body(row) }
-        if name.len() == 0 { continue }
-        g.rows.push(i.to_u32())
-        g.strs.push(StrRef { at: offset_in(bufs[b], row, col), len: name.len().to_u32(), buf: b.to_u32() })
-    }
+/// Writes `C_SERVICE` or `C_NAME`.
+priv fn put_core_str(mut e: Enc1, mut g: Got, col: u32, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>) {
+    gather_core(bufs, pieces, col, e.group.rows, mut e.dict, mut g)
     if g.rows.len() == 0 { return }
-    if col == C_BODY && put_templates(mut e, g.rows, g.strs, bufs) { return }
-    put_str_col(mut e, col, g.rows, g.strs, bufs)
+    std.mem.swap(mut e.ids, mut g.nums)
+    put_str_col(mut e, col, g.rows, true, mut g.texts)
+    attach_filter(mut e)
 }
 
-/// Offset in `b.data` of a core string of row `i` (layout in core/rowbuf.blood).
-priv fn offset_in(b: olly.core.RowBuf, i: u64, col: u32) -> u64 {
-    let at = b.off(i) + olly.core.ROW_HEAD + b.trace_id(i).len() + b.span_id(i).len() + b.parent_id(i).len()
-    if col == C_SERVICE { return at }
-    at += b.service(i).len()
-    if col == C_NAME { at } else { at + b.name(i).len() }
-}
-
-priv fn put_attr_cols(mut e: Enc1, mut g: Gather, bufs: [olly.core.RowBuf]) {
-    let final_id = g.final_id.view_of()
-    g.touched.sort_by { x, y => final_id[x.to_u64()].cmp(final_id[y.to_u64()]) }
-    for i in 0..g.touched.len() {
-        let raw = g.touched[i].to_u64()
-        let col = g.final_id[raw]
-        let ty = (raw % 4).to_u8()
+/// Writes the attribute columns. `refs` lists those of the pieces.
+priv fn put_attr_cols(mut e: Enc1, mut g: Got, plan: FilePlan, refs: [ColRef], bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>) {
+    let from: u64 = 0
+    let rows = e.group.rows
+    while from < refs.len() {
+        let col = refs[from].col
+        let to = from + 1
+        while to < refs.len() && refs[to].col == col { to += 1 }
+        let mine = refs[from..to]
+        from = to
+        let ty = plan.attrs[(col - C_ATTRS).to_u64()].ty
         if ty == olly.core.T_STR {
-            put_str_col(mut e, col, g.vals[raw].rows, g.vals[raw].strs, bufs)
-        } else if ty == olly.core.T_INT {
-            put_int_col(mut e, col, g.vals[raw].rows, g.vals[raw].nums)
-        } else if ty == olly.core.T_FLOAT {
-            put_float_col(mut e, col, g.vals[raw].rows, g.vals[raw].nums)
+            let known = gather_strs(bufs, pieces, mine, rows, mut e.dict, mut g)
+            if g.rows.len() == 0 { continue }
+            if known {
+                std.mem.swap(mut e.ids, mut g.nums)
+                put_str_col(mut e, col, g.rows, true, mut g.texts)
+            } else {
+                let texts = olly.core.StrList.new()
+                texts.data.reserve_u8(g.texts.data.len())
+                for k in g.nums { olly.core.list_push(mut texts, g.texts.entry(k)) }
+                put_str_col(mut e, col, g.rows, false, mut texts)
+            }
         } else {
-            put_bool_col(mut e, col, g.vals[raw].rows, g.vals[raw].nums)
+            gather_nums(bufs, pieces, mine, ty, rows, mut g)
+            if g.rows.len() == 0 { continue }
+            if ty == olly.core.T_INT {
+                put_int_col(mut e, col, g.rows, g.nums)
+            } else if ty == olly.core.T_FLOAT {
+                put_float_col(mut e, col, g.rows, g.nums)
+            } else {
+                put_bool_col(mut e, col, g.rows, g.nums)
+            }
         }
         share_chunk(mut e)
+        if ty == olly.core.T_STR { attach_filter(mut e) }
         let last = e.group.chunks.len() - 1
-        e.group.chunks[last].absent = absent_runs(e.group, g.vals[raw].rows)
-        g.vals[raw].rows.clear()
-        g.vals[raw].nums.clear()
-        g.vals[raw].strs.clear()
+        e.group.chunks[last].absent = absent_runs(e.group, g.rows)
     }
-    g.touched.clear()
 }
 
-/// Numbers the runs of the rows in `sorted`, which are in (ts, seq) order: the run of each goes to `e.tids`, the
-/// run lengths to `e.group.runs`. Returns the rows in row order.
-priv fn cut_runs(mut e: Enc1, sorted: [RowRef], bufs: [olly.core.RowBuf], shuffle: u64) -> Vec<RowRef> {
-    let runs = number_runs(mut e, sorted, bufs, shuffle, true)
-    if runs > MAX_RUNS { runs = number_runs(mut e, sorted, bufs, shuffle, false) }
+/// Numbers the runs of the rows: the run of every rank goes to `e.tids`, the run lengths to `e.group.runs`.
+/// Returns the row of every rank.
+priv fn cut_runs(mut e: Enc1, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, shuffle: u64) -> Vec<u32> {
+    let rows = e.group.rows
+    olly.core.set_len(mut e.tids, rows, 0u32)
+    let runs: u64 = 0
+    if shuffle > 0 {
+        olly.core.interner_reset(mut e.dict, 0)
+        for i in 0..rows { e.tids[i] = olly.core.intern(mut e.dict, [(std.hash.mix64(i + shuffle) % shuffle).to_u8()]).to_u32() }
+        runs = sort_runs(mut e)
+    } else {
+        runs = number_runs(mut e, bufs, pieces, true)
+        if runs > MAX_RUNS { runs = number_runs(mut e, bufs, pieces, false) }
+    }
     if runs > MAX_RUNS {
-        fill_all(mut e.tids, sorted.len(), 0u32)
+        olly.core.fill_all(mut e.tids, rows, 0u32)
         runs = 1
     }
-    let next: Vec<u64> = Vec.filled(runs, 0u64)
+    let next: Vec<u32> = Vec.filled(runs, 0u32)
     for r in e.tids { next[r.to_u64()] += 1 }
-    let total: u64 = 0
+    let total: u32 = 0
     for i in 0..runs {
         let n = next[i]
-        e.group.runs.push(n.to_u32())
+        e.group.runs.push(n)
         next[i] = total
         total += n
     }
-    let out: Vec<RowRef> = sorted.to_vec()
-    for i in 0..sorted.len() {
-        let r = e.tids[i].to_u64()
-        out[next[r]] = sorted[i]
+    let row_of: Vec<u32> = Vec.with_capacity(rows)
+    for t in e.tids {
+        let r = t.to_u64()
+        row_of.push(next[r])
         next[r] += 1
     }
-    out
+    row_of
 }
 
 /// Fills `e.tids` with a number per different (service, name, `num1`), or per service without `fine`, in the
 /// order of their bytes. Returns how many there are.
-priv fn number_runs(mut e: Enc1, sorted: [RowRef], bufs: [olly.core.RowBuf], shuffle: u64, fine: bool) -> u64 {
-    interner_reset(mut e.dict, sorted.len())
-    e.tids.clear()
-    for i in 0..sorted.len() {
-        let b = sorted[i].buf.to_u64()
-        let row = sorted[i].row.to_u64()
-        e.alt.clear()
-        if shuffle > 0 {
-            e.alt.push_byte((std.hash.mix64(i + shuffle) % shuffle).to_u8())
-        } else {
-            e.alt.push_bytes(bufs[b].service(row))
-            if fine {
-                // No UTF-8 text holds this byte.
-                e.alt.push_byte(VAR_MARK)
-                e.alt.push_bytes(bufs[b].name(row))
-                e.alt.push_byte(VAR_MARK)
-                e.alt.push_byte(bufs[b].num1(row))
+priv fn number_runs(mut e: Enc1, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, fine: bool) -> u64 {
+    olly.core.interner_reset(mut e.dict, 0)
+    let map: Vec<u32> = []
+    for p in pieces {
+        bufs[p.buf].with { b =>
+            let kinds = b.kinds.len()
+            olly.core.fill_all(mut map, kinds, NOWHERE)
+            for i in 0..p.rows.len() {
+                let r = p.rows[i].to_u64()
+                let k = if kinds > 0 { b.kind_of[r].to_u64() } else { 0 }
+                if kinds == 0 || map[k] == NOWHERE {
+                    e.alt.clear()
+                    e.alt.push_bytes(b.service.get(r))
+                    if fine {
+                        // No UTF-8 text holds this byte.
+                        e.alt.push_byte(olly.core.VAR_MARK)
+                        e.alt.push_bytes(b.name.get(r))
+                        e.alt.push_byte(olly.core.VAR_MARK)
+                        e.alt.push_byte(if b.num1.len() == 0 { 0 } else { b.num1[r] })
+                    }
+                    let run = olly.core.intern(mut e.dict, e.alt).to_u32()
+                    if kinds > 0 { map[k] = run }
+                    e.tids[p.ranks[i].to_u64()] = run
+                } else {
+                    e.tids[p.ranks[i].to_u64()] = map[k]
+                }
             }
         }
-        e.tids.push(intern(mut e.dict, e.alt).to_u32())
     }
+    sort_runs(mut e)
+}
+
+/// Renumbers the runs in `e.tids`, whose keys are in `e.dict`, by their keys. Returns how many there are.
+priv fn sort_runs(mut e: Enc1) -> u64 {
     let n = e.dict.list.len()
     if n > MAX_RUNS { return n }
     let by_key: Vec<u64> = Vec.from_fn(n) { i => i }
@@ -1081,37 +940,36 @@ priv fn absent_runs(g: RowGroup, rows: [u32]) -> Vec<u8> {
     if some { out } else { [] }
 }
 
-/// Encodes one row group into `e.buf` and returns its footer entry. `sorted` are its rows in (ts, seq) order.
-priv fn encode_group(mut e: Enc1, mut g: Gather, sorted: [RowRef], first: u64, bufs: [olly.core.RowBuf], shuffle: u64) -> RowGroup {
-    e.group = RowGroup { rows: sorted.len(), min_ts: sorted[0].ts, max_ts: sorted[sorted.len() - 1].ts, cols: [], chunks: [], runs: [] }
+/// Encodes one row group. `sorted` are its rows in (ts, seq) order.
+priv fn encode_group(mut e: Enc1, plan: FilePlan, sorted: [RowRef], bufs: [Shared<olly.core.RowBuf>], shuffle: u64) -> GroupOut {
+    let rows = sorted.len()
+    e.group = RowGroup { rows, min_ts: sorted[0].ts, max_ts: sorted[rows - 1].ts, cols: [], chunks: [], runs: [] }
     e.sources.clear()
-    put_time_cols(mut e, mut g, sorted)
-    put_trace_col(mut e, mut g, sorted, bufs)
-    put_id_col(mut e, mut g, C_SPAN, sorted, bufs)
-    put_id_col(mut e, mut g, C_PARENT, sorted, bufs)
-    let refs = cut_runs(mut e, sorted, bufs, shuffle)
+    e.buf.clear()
+    let g = got_new()
+    let pieces = cut_pieces(sorted, mut e.piece_of, bufs.len())
+    put_time_cols(mut e, sorted)
+    let trace = put_trace_col(mut e, gather_ids(bufs, pieces, C_TRACE, rows), mut g)
+    let spans = gather_ids(bufs, pieces, C_SPAN, rows)
+    put_id_col(mut e, mut g, C_SPAN, spans, spans)
+    put_id_col(mut e, mut g, C_PARENT, gather_ids(bufs, pieces, C_PARENT, rows), spans)
+    let row_of = cut_runs(mut e, bufs, pieces, shuffle)
+    place_pieces(mut pieces, row_of)
     put_order(mut e)
     new_raw(mut e)
     let ts: Vec<i64> = [r.ts for r in sorted]
-    if put_minutes(mut e.raw, ts, e.tids, e.group.runs.len()) { emit_inline(mut e, C_MINUTES, Enc.Minutes, sorted.len(), 0, 0) }
-    g.rows.clear()
-    g.nums.clear()
-    for i in 0..refs.len() {
-        g.rows.push(i.to_u32())
-        g.nums.push(bias(bufs[refs[i].buf.to_u64()].dur(refs[i].row.to_u64())))
-    }
-    put_int_col(mut e, C_DUR, g.rows, g.nums)
-    put_byte_col(mut e, C_NUM2, refs) { r => bufs[r.buf.to_u64()].num2(r.row.to_u64()) }
-    put_core_str(mut e, mut g, C_SERVICE, refs, bufs)
-    put_core_str(mut e, mut g, C_NAME, refs, bufs)
+    if put_minutes(mut e.raw, ts, e.tids, e.group.runs.len()) { emit_inline(mut e, C_MINUTES, Enc.Minutes, rows, 0, 0) }
+    gather_each(bufs, pieces, rows, { b, r => if b.dur.len() == 0 { SIGN } else { bias(b.dur[r]) } }, mut g.nums)
+    put_int_col(mut e, C_DUR, Vec.from_fn(rows) { i => i.to_u32() }, g.nums)
+    put_byte_col(mut e, C_NUM2, bufs, pieces)
+    put_core_str(mut e, mut g, C_SERVICE, bufs, pieces)
+    put_core_str(mut e, mut g, C_NAME, bufs, pieces)
     // After the name, which often gives it: severity text and number, span name and kind.
-    put_byte_col(mut e, C_NUM1, refs) { r => bufs[r.buf.to_u64()].num1(r.row.to_u64()) }
-    put_core_str(mut e, mut g, C_BODY, refs, bufs)
-    if e.group.chunk(C_BODY_IDS).is_none() { text_index_skip(mut e.text) }
-    gather_attrs(mut g, refs, first, bufs)
-    put_attr_cols(mut e, mut g, bufs)
+    put_byte_col(mut e, C_NUM1, bufs, pieces)
+    let text = put_body(mut e, bufs, pieces, mut got_body_new())
+    put_attr_cols(mut e, mut g, plan, list_columns(plan, pieces), bufs, pieces)
     sort_columns(mut e.group)
-    std.mem.replace(mut e.group, no_group())
+    GroupOut { group: std.mem.replace(mut e.group, no_group()), bytes: std.mem.take(mut e.buf), trace, text }
 }
 
 // ---- file ----
@@ -1121,15 +979,15 @@ priv fn encode_group(mut e: Enc1, mut g: Gather, sorted: [RowRef], first: u64, b
 /// The file is synced and renamed into place; the caller syncs the directory. With no such row it
 /// writes nothing and returns `rows: 0`. Rows of different batches must not share a `seq`.
 pub fn write_segment(
-    path: str, signal: olly.core.Signal, gen: u64, bufs: [olly.core.RowBuf], ts_lo: i64, ts_hi: i64,
-) -> WriteStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    path: str, signal: olly.core.Signal, gen: u64, bufs: [Shared<olly.core.RowBuf>], ts_lo: i64, ts_hi: i64,
+) -> WriteStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     write_segment_with(path, signal, gen, bufs, ts_lo, ts_hi, WriteOptions {})?
 }
 
 /// `write_segment` with options.
 pub fn write_segment_with(
-    path: str, signal: olly.core.Signal, gen: u64, bufs: [olly.core.RowBuf], ts_lo: i64, ts_hi: i64, opts: WriteOptions,
-) -> WriteStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    path: str, signal: olly.core.Signal, gen: u64, bufs: [Shared<olly.core.RowBuf>], ts_lo: i64, ts_hi: i64, opts: WriteOptions,
+) -> WriteStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let refs = select_rows(bufs, ts_lo, ts_hi)
     if refs.len() == 0 { return WriteStats {} }
     let tmp = "$path.tmp"
@@ -1142,52 +1000,86 @@ pub fn write_segment_with(
     r?
 }
 
+/// `write_segment_with` for batches that are not shared. For tests and tools.
+pub fn write_batches(path: str, signal: olly.core.Signal, gen: u64, bufs: [olly.core.RowBuf], ts_lo: i64, ts_hi: i64, opts: WriteOptions) -> WriteStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
+    for b in bufs { all.push_linear(Shared.new(b.clone())) }
+    let r = try write_segment_with(path, signal, gen, all.view_linear(), ts_lo, ts_hi, opts)
+    all.drain_with { move b => b.release() }
+    r?
+}
+
 priv fn write_file(
-    tmp: str, signal: olly.core.Signal, gen: u64, bufs: [olly.core.RowBuf], refs: [RowRef], opts: WriteOptions,
-) -> WriteStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    tmp: str, signal: olly.core.Signal, gen: u64, bufs: [Shared<olly.core.RowBuf>], refs: [RowRef], opts: WriteOptions,
+) -> WriteStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(tmp, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
-    let e = enc_new()
-    let g = gather_new(bufs)
     let m = new_meta(signal, gen, refs)
-    m.attrs = assign_columns(mut g, refs, bufs)
-    let size = std.num.clamp(opts.rg_rows, 1, MAX_RG_ROWS)
+    let plan = plan_columns(bufs)
+    let ranges = cut_groups(bufs, refs, opts)
+    let buf: Vec<u8> = []
+    let trace = index_new()
+    let text = text_indexer_new()
+    let next: Atomic<u64> = Atomic.new(0u64)
+    let workers: Vec<u64> = Vec.from_fn(std.num.min(std.tasks.Tasks.width(), ranges.len())) { i => i }
+    let done = std.tasks.par_map_dynamic(workers, 1) { _ =>
+        let e = enc_new()
+        let mine: Vec<(u64, GroupOut)> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= ranges.len() { break mine }
+            mine.push((i, encode_group(mut e, plan, refs[ranges[i].0..ranges[i].1], bufs, opts.shuffle)))
+        }
+    }
+    let groups: Vec<Option<GroupOut>> = Vec.from_fn(ranges.len()) { _ => .None }
+    for part in move done { for (i, g) in move part { groups[i] = .Some(g) } }
+    let at: u64 = 0
+    for x in move groups {
+        let .Some(g) = x else { continue }
+        for c in mut g.group.chunks {
+            if c.raw_len.to_u64() > MAX_CHUNK_BYTES { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
+            if c.stored_len > 0 { c.off += at }
+        }
+        std.sys.Fs.write_all(fd, g.bytes)?
+        at += g.bytes.len()
+        index_add(mut trace, g.trace)
+        text_index_add(mut text, g.text)
+        m.groups.push(g.group)
+    }
+    m.attrs = plan.attrs
+    m.replaces = opts.replaces.clone()
+    finish_file(at, trace, text.index, mut m, mut buf)
+    std.sys.Fs.write_all(fd, buf)?
+    std.sys.Fs.sync(fd, .Stable)?
+    WriteStats { rows: m.rows, row_groups: m.groups.len(), file_bytes: at + buf.len(), min_ts: m.min_ts, max_ts: m.max_ts }
+}
+
+/// Cuts the rows into row groups: at least one row each, then as many as both limits allow.
+priv fn cut_groups(bufs: [Shared<olly.core.RowBuf>], refs: [RowRef], opts: WriteOptions) -> Vec<(u64, u64)> {
+    let max_rows = std.num.clamp(opts.rg_rows, 1, MAX_RG_ROWS)
     let max_bytes = std.num.clamp(opts.rg_bytes, 1, MAX_RG_BYTES)
+    let total: u64 = 0
+    for b in bufs { total += b.with { b => b.byte_len() } }
+    // Nearly always all batches together are smaller than one row group may be.
+    let sizes: Vec<Vec<u64>> = if total <= max_bytes { [] } else { [b.with({ b => b.row_sizes() }) for b in bufs] }
+    let out: Vec<(u64, u64)> = []
     let at: u64 = 0
     while at < refs.len() {
-        let end = group_end(bufs, refs, at, size, max_bytes)
-        let group = encode_group(mut e, mut g, refs[at..end], at, bufs, opts.shuffle)
-        for c in group.chunks {
-            if c.raw_len.to_u64() > MAX_CHUNK_BYTES { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
+        let end = std.num.min(at + max_rows, refs.len())
+        if sizes.len() > 0 {
+            let bytes: u64 = 0
+            let k = at
+            while k < end {
+                bytes += sizes[refs[k].buf.to_u64()][refs[k].row.to_u64()]
+                if bytes > max_bytes && k > at { break }
+                k += 1
+            }
+            end = k
         }
-        m.groups.push(move group)
-        if e.buf.len() >= WRITE_BLOCK { flush(fd, mut e)? }
+        out.push((at, end))
         at = end
     }
-    finish_file(mut e, mut m)
-    flush(fd, mut e)?
-    std.sys.Fs.sync(fd, .Stable)?
-    WriteStats { rows: m.rows, row_groups: m.groups.len(), file_bytes: e.base, min_ts: m.min_ts, max_ts: m.max_ts }
-}
-
-/// Encoded size of a row in its batch, which is at least the size of its strings.
-priv fn row_bytes(bufs: [olly.core.RowBuf], r: RowRef) -> u64 {
-    let b = r.buf.to_u64()
-    let next = r.row.to_u64() + 1
-    let end = if next < bufs[b].len() { bufs[b].off(next) } else { bufs[b].data.len() }
-    end - bufs[b].off(next - 1)
-}
-
-/// End of the row group that starts at row `at`: at least one row, then as many as both limits allow.
-priv fn group_end(bufs: [olly.core.RowBuf], refs: [RowRef], at: u64, max_rows: u64, max_bytes: u64) -> u64 {
-    let bytes = row_bytes(bufs, refs[at])
-    let end = at + 1
-    while end < refs.len() && end - at < max_rows {
-        bytes += row_bytes(bufs, refs[end])
-        if bytes > max_bytes { break }
-        end += 1
-    }
-    end
+    out
 }
 
 priv fn new_meta(signal: olly.core.Signal, gen: u64, refs: [RowRef]) -> Meta {
@@ -1205,39 +1097,34 @@ priv fn new_meta(signal: olly.core.Signal, gen: u64, refs: [RowRef]) -> Meta {
     }
 }
 
-priv fn flush(fd: std.os.Fd, mut e: Enc1) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_all(fd, e.buf)?
-    e.base += e.buf.len()
-    e.buf.clear()
-}
-
-/// Appends the indexes, the footer and the trailer to `e.buf`.
-priv fn finish_file(mut e: Enc1, mut m: Meta) {
-    if e.index.words.len() > 0 {
-        let blob = encode_index(e.index)
-        m.trace_index_off = e.base + e.buf.len()
+/// Appends the indexes, the footer and the trailer to `out`, which goes to file offset `base`.
+priv fn finish_file(base: u64, trace: TraceIndex, text: TextIndex, mut m: Meta, mut out: Vec<u8>) {
+    if trace.words.len() > 0 {
+        let blob = encode_index(trace)
+        m.trace_index_off = base
         m.trace_index_len = blob.len()
         m.trace_index_sum = std.hash.xxh64(blob, 0)
-        e.buf.push_bytes(blob)
+        out.push_bytes(blob)
     }
-    if e.text.index.uses.len() > 0 {
+    let pk = packer_new()
+    if text.uses.len() > 0 {
         let cuts: Vec<Cut> = []
-        let raw = encode_text_index(e.text.index, mut cuts)
-        let from = e.buf.len()
-        pack(mut e.pk, raw, cuts, mut e.buf)
-        m.text_index = Blob { off: e.base + from, len: e.buf.len() - from, raw_len: raw.len(), sum: std.hash.xxh64(e.buf.view_range(from, e.buf.len()), 0) }
+        let raw = encode_text_index(text, mut cuts)
+        let from = out.len()
+        pack(mut pk, raw, cuts, mut out)
+        m.text_index = Blob { off: base + from, len: out.len() - from, raw_len: raw.len(), sum: std.hash.xxh64(out.view_range(from, out.len()), 0) }
     }
     let footer = encode_footer(m)
-    let mark = e.buf.len()
-    pack(mut e.pk, footer, [], mut e.buf)
-    let stored = e.buf.len() - mark
+    let mark = out.len()
+    pack(mut pk, footer, [], mut out)
+    let stored = out.len() - mark
     let t: Vec<u8> = []
-    t.push_u64_le(e.base + mark)
+    t.push_u64_le(base + mark)
     t.push_u32_le(stored.to_u32())
     t.push_u32_le(footer.len().to_u32())
-    t.push_u64_le(std.hash.xxh64(e.buf.view_range(mark, e.buf.len()), 0))
+    t.push_u64_le(std.hash.xxh64(out.view_range(mark, out.len()), 0))
     t.push_u32_le(VERSION)
     t.push_u32_le(MAGIC)
     t.push_u64_le(std.hash.xxh64(t, 0))
-    e.buf.push_bytes(t)
+    out.push_bytes(t)
 }

@@ -29,11 +29,11 @@ test "rowbuf round-trips records" {
     assert r.ts == 100 && r.dur == 5 && r.num1 == 9
     assert r.trace_id.len() == 16 && r.span_id.len() == 8 && r.parent_id.len() == 0
     assert r.service == "api" && r.name == "INFO" && r.body == "user 42 logged in from 10.0.0.1"
-    assert r.attrs.len() == 4
-    assert r.attrs[1].key == "resource.host"
+    assert [a.key.clone() for a in r.attrs] == ["http.status", "ok", "ratio", "resource.host"]
     let r1 = b.record(1)
     assert r1.trace_id.len() == 0 && r1.body == "Connection Reset by peer"
-    assert b.seq(1) == 1
+    // Rows lie in time order and keep the sequence numbers of their arrival.
+    assert b.ts == [90, 100] && b.seq(0) == 1 && b.seq(1) == 0
 }
 
 test "row filters follow the comparison rules" {
@@ -41,43 +41,161 @@ test "row filters follow the comparison rules" {
     let q = Query {}
     let status = q.attr("http.status")
     let missing = q.attr("nope")
-    let ev = RowEval.new(q.keys, b)
     let eq200 = Filter.Cmp { field: status, op: Op.Eq, value: Value.Int(200) }
-    assert row_matches(ev, eq200, b, 0, no_rx)
-    assert !row_matches(ev, eq200, b, 1, no_rx)
+    assert row_matches(q.keys, eq200, b.record(0), no_rx)
+    assert !row_matches(q.keys, eq200, b.record(1), no_rx)
     let ne200 = Filter.Cmp { field: status, op: Op.Ne, value: Value.Int(200) }
-    assert !row_matches(ev, ne200, b, 0, no_rx)
-    assert row_matches(ev, ne200, b, 1, no_rx)
+    assert !row_matches(q.keys, ne200, b.record(0), no_rx)
+    assert row_matches(q.keys, ne200, b.record(1), no_rx)
     let gt = Filter.Cmp { field: status, op: Op.Gt, value: Value.Float(199.5) }
-    assert row_matches(ev, gt, b, 0, no_rx)
-    assert !row_matches(ev, gt, b, 1, no_rx)
+    assert row_matches(q.keys, gt, b.record(0), no_rx)
+    assert !row_matches(q.keys, gt, b.record(1), no_rx)
     let ne_missing = Filter.Cmp { field: missing, op: Op.Ne, value: Value.Int(1) }
-    assert !row_matches(ev, ne_missing, b, 0, no_rx)
-    assert row_matches(ev, Filter.Not(Box.new(Filter.Exists(missing))), b, 0, no_rx)
-    assert row_matches(ev, Filter.Contains { field: Field.Body, needle: "reset by", ci: true }, b, 1, no_rx)
-    assert !row_matches(ev, Filter.Contains { field: Field.Body, needle: "reset by", ci: false }, b, 1, no_rx)
-    assert row_matches(ev, Filter.Token { field: Field.Body, token: "42" }, b, 0, no_rx)
-    assert !row_matches(ev, Filter.Token { field: Field.Body, token: "4" }, b, 0, no_rx)
-    assert row_matches(ev, Filter.Prefix { field: Field.Body, needle: "user ", ci: false }, b, 0, no_rx)
-    assert row_matches(ev, Filter.IdEq { field: Field.TraceId, id: b"0123456789abcdef" }, b, 0, no_rx)
-    assert !row_matches(ev, Filter.Exists(Field.TraceId), b, 1, no_rx)
+    assert !row_matches(q.keys, ne_missing, b.record(0), no_rx)
+    assert row_matches(q.keys, Filter.Not(Box.new(Filter.Exists(missing))), b.record(0), no_rx)
+    assert row_matches(q.keys, Filter.Contains { field: Field.Body, needle: "reset by", ci: true }, b.record(1), no_rx)
+    assert !row_matches(q.keys, Filter.Contains { field: Field.Body, needle: "reset by", ci: false }, b.record(1), no_rx)
+    assert row_matches(q.keys, Filter.Token { field: Field.Body, token: "42" }, b.record(0), no_rx)
+    assert !row_matches(q.keys, Filter.Token { field: Field.Body, token: "4" }, b.record(0), no_rx)
+    assert row_matches(q.keys, Filter.Prefix { field: Field.Body, needle: "user ", ci: false }, b.record(0), no_rx)
+    assert row_matches(q.keys, Filter.IdEq { field: Field.TraceId, id: b"0123456789abcdef" }, b.record(0), no_rx)
+    assert !row_matches(q.keys, Filter.Exists(Field.TraceId), b.record(1), no_rx)
     let both = Filter.And([
         Filter.Cmp { field: Field.Service, op: Op.Eq, value: Value.Str("api") }
         Filter.Cmp { field: Field.Ts, op: Op.Ge, value: Value.Int(100) }
     ])
-    assert row_matches(ev, both, b, 0, no_rx)
-    assert !row_matches(ev, both, b, 1, no_rx)
+    assert row_matches(q.keys, both, b.record(0), no_rx)
+    assert !row_matches(q.keys, both, b.record(1), no_rx)
 }
 
-test "rewind drops rows added after a mark" {
+// ---- batches ----
+
+priv fn text_of(r: Record) -> str {
+    let out = "${r.ts} ${r.dur} ${r.num1} ${r.num2} ${std.enc.hex_str(r.trace_id)} ${std.enc.hex_str(r.span_id)} ${std.enc.hex_str(r.parent_id)} ${r.service}|${r.name}|${r.body}"
+    let attrs = r.attrs.clone()
+    attrs.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    let last = ""
+    for a in attrs {
+        // The first value of a key wins, and the sort is stable.
+        if a.key == last { continue }
+        last = a.key.clone()
+        let v = match a.val { .Str(s) => "s$s", .Int(x) => "i$x", .Float(x) => "f${std.f64.to_bits(x)}", .Bool(x) => "b$x" }
+        out.push(" ${a.key}=$v")
+    }
+    out
+}
+
+priv const WORDS: [str; 8] = ["", "a", "job 7", "user_9 x", "10.0.0.1", "GET /a/b?c=1", "\u{e9}t\u{e9} 5", "zz"]
+
+priv fn word(mut r: std.rand.Rng) -> str { WORDS[r.below(8)].clone() }
+
+priv fn random_record(mut r: std.rand.Rng, wild: bool) -> Record {
+    let out = Record { ts: r.below(50).to_i64() - 20, dur: r.below(3).to_i64(), num1: r.below(3).to_u8(), num2: r.below(2).to_u8(), service: word(mut r), name: word(mut r), body: "${word(mut r)} ${word(mut r)}" }
+    if r.below(3) == 0 { out.body = "" }
+    if r.below(2) == 0 { for _ in 0..16 { out.trace_id.push(r.below(256).to_u8() | 1) } }
+    if r.below(2) == 0 { for _ in 0..8 { out.span_id.push(r.below(256).to_u8() | 1) } }
+    if r.below(4) == 0 { for _ in 0..8 { out.parent_id.push(r.below(256).to_u8() | 1) } }
+    for _ in 0..r.below(6) {
+        let val: Value = match r.below(4) {
+            0 => .Int(r.next().to_i64())
+            1 => .Float(r.below(9).to_f64() / 4.0)
+            2 => .Bool(r.below(2) == 0)
+            _ => .Str(if wild { "v${r.next()}" } else { word(mut r) })
+        }
+        out.attrs.push(Attr { key: if wild { "k${r.below(5000)}" } else { "k${r.below(6)}" }, val })
+    }
+    out
+}
+
+test "batches give back random records, in any order and after they are joined" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let recs: Vec<Record> = Vec.from_fn(r.range_u64(1, 3000)) { _ => random_record(mut r, seed % 2 == 0) }
+    let whole = RowBuilder.new()
+    for x in recs { whole.push_record(x) }
+    let joined = RowBuilder.new()
+    let at: u64 = 0
+    while at < recs.len() {
+        let end = std.num.min(at + r.range_u64(1, 900), recs.len())
+        let part = RowBuilder.new()
+        for x in recs[at..end] { part.push_record(x) }
+        joined.append(part.finish())
+        at = end
+    }
+    for b in [whole.finish(), joined.finish()] {
+        assert b.len() == recs.len()
+        let back = b.records(Vec.from_fn(b.len()) { i => i.to_u32() })
+        let bad: u64 = 0
+        for i in 0..b.len() {
+            if i > 0 && (b.ts[i] < b.ts[i - 1] || (b.ts[i] == b.ts[i - 1] && b.seq(i) < b.seq(i - 1))) { bad += 1 }
+            if text_of(back[i]) != text_of(recs[b.seq(i)]) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}
+
+test "rows share the attributes of their group" {
     let rb = RowBuilder.new()
-    rb.push_record(Record { ts: 5, body: "keep" })
-    let m = rb.mark()
-    rb.push_record(Record { ts: 1, body: "drop", attrs: [Attr { key: "k", val: Value.Int(1) }] })
-    rb.rewind(m)
-    rb.push_record(Record { ts: 9, body: "also keep" })
+    let host = rb.key("resource.host")
+    let own = rb.key("n")
+    rb.begin(1, 0, 0, 0, [], [], [], "a", "", "")
+    rb.attr_str(host, "alone")
+    rb.end()
+    for g in 0u64..3 {
+        rb.group_start()
+        rb.group_str(host, "h$g")
+        rb.group_str(host, "later")
+        for i in 0u64..4 {
+            rb.begin(2, 0, 0, 0, [], [], [], "a", "", "")
+            rb.attr_int(own, i.to_i64())
+            // The value of the group wins.
+            rb.attr_int(host, 5)
+            rb.end()
+        }
+    }
     let b = rb.finish()
-    assert b.len() == 2
-    assert b.min_ts == 5 && b.max_ts == 9
-    assert b.record(1).body == "also keep"
+    assert b.groups == 4 && b.group_of == [0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+    assert b.cols.len() == 2 && b.group_cols.len() == 1 && b.group_cols[0].n == 3
+    assert text_of(b.record(0)).ends_with("resource.host=salone")
+    assert text_of(b.record(6)).ends_with("n=i1 resource.host=sh1")
+    let twice = RowBuilder.new()
+    twice.append(b)
+    twice.append(b)
+    let t = twice.finish()
+    for i in 0..26 { assert text_of(t.record(i)) == text_of(b.record(i % 13)) }
+}
+
+test "the tokenizer cuts what a walk over the bytes cuts" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let vars = StrList.new()
+    let want = StrList.new()
+    let m = ByteMap {}
+    let tmpl: Vec<u8> = []
+    for _ in 0..300 {
+        let text = ""
+        // Long tokens cross the words of the bit masks.
+        for _ in 0..r.below(60) { text.push(["a", "7", " ", "_", "-", "\u{e9}", "0123456789", "abcdefghijklmnopqrstuvwxyz", "\n", "/"][r.below(10)]) }
+        let d: [u8] = text
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < d.len() {
+            let from = at
+            let digit = false
+            while at < d.len() && is_token_byte(d[at]) {
+                digit = digit || (d[at] >= '0' && d[at] <= '9')
+                at += 1
+            }
+            if digit {
+                out.push_byte(VAR_MARK)
+                list_push(mut want, d[from..at])
+            } else {
+                out.push_bytes(d[from..at])
+            }
+            if at < d.len() {
+                out.push_byte(d[at])
+                at += 1
+            }
+        }
+        assert split_body(d, mut m, mut tmpl, mut vars) && tmpl == out
+    }
+    assert vars.data == want.data && vars.offs == want.offs
 }

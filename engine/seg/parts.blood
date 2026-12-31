@@ -68,26 +68,31 @@ priv fn pack(mut p: Packer, raw: [u8], cuts: [Cut], mut buf: Vec<u8>) {
 
 priv fn pack_range(mut p: Packer, raw: [u8], unit: u64) {
     if raw.len() == 0 { return }
-    if unit == 0 || raw.len() * 2 <= unit * 3 || !worth_frames(raw) {
-        pack_one(mut p, raw)
-        return
+    if unit > 0 && raw.len() >= MIN_FRAMED {
+        // Every fourth byte gives a good guess.
+        let counts: [u32; 256] = [0; 256]
+        let n = raw.len() / 4
+        for i in 0..n { counts[raw[i * 4].to_u64()] += 1 }
+        let cost = part_cost(counts)
+        if cost * 32 >= n * 31 {
+            let all: [u32; 256] = [0; 256]
+            count_bytes(raw, mut all)
+            // Random bytes. The writer cuts text with repeats in it into units too, but its bytes never look like this.
+            if part_cost(all) * 128 >= raw.len() * 127 {
+                store_raw(mut p, raw)
+                return
+            }
+        } else if raw.len() * 2 > unit * 3 && cost * 4 >= MIN_FRAMED {
+            let at: u64 = 0
+            while at < raw.len() {
+                let end = std.num.min(at + unit, raw.len())
+                pack_one(mut p, raw[at..end])
+                at = end
+            }
+            return
+        }
     }
-    let at: u64 = 0
-    while at < raw.len() {
-        let end = std.num.min(at + unit, raw.len())
-        pack_one(mut p, raw[at..end])
-        at = end
-    }
-}
-
-/// False for bytes that shrink to little, and for random bytes, which are stored raw anyway.
-priv fn worth_frames(raw: [u8]) -> bool {
-    // Every fourth byte gives a good guess.
-    let counts: [u32; 256] = [0; 256]
-    let n = raw.len() / 4
-    for i in 0..n { counts[raw[i * 4].to_u64()] += 1 }
-    let cost = part_cost(counts)
-    cost * 4 >= MIN_FRAMED && cost * 32 < n * 31
+    pack_one(mut p, raw)
 }
 
 priv fn pack_one(mut p: Packer, raw: [u8]) {
@@ -101,6 +106,10 @@ priv fn pack_one(mut p: Packer, raw: [u8]) {
         p.padded = padded
         if ok { return }
     }
+    store_raw(mut p, raw)
+}
+
+priv fn store_raw(mut p: Packer, raw: [u8]) {
     p.body.push_bytes(raw)
     // Raw parts side by side are one part.
     let k = p.lens.len()

@@ -81,8 +81,18 @@ priv fn read_run_u8(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> bo
 }
 
 /// Sets `out` to the rows of the runs in `runs`.
-priv fn rows_of_runs(g: olly.seg.RowGroup, runs: [u64], mut out: Vec<u64>) {
+priv fn rows_of_runs(mut s: Scan, seg: olly.seg.Segment, rg: u64, runs: [u64], mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let g = seg.meta.groups.get_view(rg)
+    let .Some(g) = g else { return }
     clear_bits(mut out, g.rows)
+    if g.mixed && g.runs.len() > 1 {
+        need_rank_runs(mut s, seg, rg)?
+        let hot: [bool; 256] = [false; 256]
+        for r in 0..g.runs.len() { hot[r] = olly.seg.bit(runs, r) }
+        let order = s.order.view_of()
+        bits_where(g.rows, mut out) { i => hot[order[i].to_u64()] }
+        return
+    }
     let at: u64 = 0
     for r in 0..g.runs.len() {
         let n = g.runs[r].to_u64()
@@ -119,10 +129,15 @@ priv fn need_rank_runs(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.
 
 /// Clears the rows whose rank is not in `from..to`.
 priv fn keep_ranks(mut s: Scan, seg: olly.seg.Segment, rg: u64, from: u64, to: u64, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
-    need_rank_runs(mut s, seg, rg)?
     let rows = seg.meta.groups[rg].rows
     let good: Vec<u64> = []
     clear_bits(mut good, rows)
+    if seg.meta.groups[rg].mixed {
+        set_range(mut good, from, to)
+        and_bits(mut sel, good)
+        return
+    }
+    need_rank_runs(mut s, seg, rg)?
     // Inside a run the ranks ascend, so the ranks in the range are one stretch of each run.
     let runs = seg.meta.groups[rg].runs.view_of()
     let before = count_runs(s.order, runs.len(), 0, from)
@@ -180,7 +195,8 @@ priv fn add_runs(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, 
     }
     let only_rows = !j.plan.wants.any({ x => x.kind != S_ROWS })
     let whole = covers(j.t, u.min_ts, u.max_ts)
-    if !only_rows && (bucket.is_some() || !whole) { return false }
+    // The rest needs the rows of a run side by side.
+    if !only_rows && (bucket.is_some() || !whole || (seg.meta.groups[rg].mixed && seg.meta.groups[rg].runs.len() > 1)) { return false }
     if bucket is .Some(width) && (u.max_ts.to_f64() - u.min_ts.to_f64()) / width.to_f64() > MAX_EDGES { return false }
     if !select_runs(j.f, j.q, j.pats, seg, rg, mut w.s, mut w.sel)? { return false }
     if !any_bit(w.sel) { return true }

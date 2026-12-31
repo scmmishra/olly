@@ -99,7 +99,8 @@ class Phase:
 
     def flags(self, rng):
         """The flags of the next server, and whether it may refuse writes for lack of space."""
-        memory = rng.choice([2, 4, 8, 16]) * MB
+        # A small ceiling refuses writes. Merging segments needs a large one.
+        memory = rng.choice([2, 8, 16, 128, 256]) * MB
         flags = ["--max-memory-bytes", memory]
         if self.name == "retention":
             return flags + ["--retention", RETENTION_SECONDS]
@@ -374,6 +375,15 @@ class Phase:
         self.totals["left_several_wals"] += len(wals) > 1
         self.totals["left_unfinished_flush"] += any(n.endswith(".tmp") or n.split("-")[1] in gens for n in segs)
 
+    def note_merges(self, server):
+        """Counts merged segments, and the kills that come while merges are due or running."""
+        try:
+            stats = Client(server.port, timeout=1).stats()
+        except (HttpStatus, OSError, http.client.HTTPException):
+            return
+        self.totals["merged_segments"] += stats["compacted_segments"]
+        self.totals["left_unfinished_merges"] += stats["compaction_waiting"]
+
     def damage(self, rng):
         """Leaves what a crash can leave: a torn extra write and an unfinished segment file."""
         wal = os.path.join(self.data, "wal")
@@ -428,6 +438,7 @@ class Phase:
                 t.start()
             # Half of the kills come early, where start-up work still runs.
             time.sleep(rng.uniform(0.05, 0.6) if rng.random() < 0.4 else rng.uniform(0.6, 4))
+            self.note_merges(server)
             if server.proc.poll() is not None:
                 self.fail("bad_exits", 1, f"the server died by itself with {server.proc.returncode}: {server.log()[-500:]}")
                 server.stopping.set()
@@ -506,7 +517,8 @@ def check_contract(args, totals, failures):
         return s, Client(s.port)
 
     def send(c, rows, size):
-        lines = [json.dumps({"message": "x" * size}) for _ in range(rows)]
+        # Text that repeats takes no room, so every row has its own.
+        lines = [json.dumps({"message": os.urandom(size // 2).hex()}) for _ in range(rows)]
         return c.call("POST", "/v1/ndjson", "\n".join(lines))
 
     def count(c):

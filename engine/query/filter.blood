@@ -305,8 +305,7 @@ priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Se
     if p.kind == olly.core.T_STR || p.col == olly.seg.C_NUM1 || p.col == olly.seg.C_NUM2 {
         let runs: Vec<u64> = []
         if run_hits(f, pats, seg, rg, p, mut s, mut runs)? {
-            rows_of_runs(seg.meta.groups[rg], runs, mut out)
-            return
+            return rows_of_runs(mut s, seg, rg, runs, mut out)?
         }
     }
     match p.kind {

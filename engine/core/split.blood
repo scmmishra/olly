@@ -1,0 +1,165 @@
+namespace olly.core
+
+// Body templates. A token is a maximal run of `is_token_byte` bytes. A variable is always a whole
+// token: one with an ASCII digit, or a word where many words occur (seg/merge.blood). The template is the
+// body with each variable replaced by the byte VAR_MARK. Readers may assume nothing about a variable except
+// that it is a whole token.
+// UTF-8 text never holds VAR_MARK.
+
+/// Stands for one variable inside a template.
+pub const VAR_MARK: u8 = 0xFF
+
+/// `is_token_byte` as a table.
+pub const TOKEN_BYTE: [bool; 256] = token_bytes()
+
+priv fn token_bytes() -> [bool; 256] {
+    let t: [bool; 256] = [false; 256]
+    for i in 0u64..256 { t[i] = is_token_byte(i.to_u8()) }
+    t
+}
+
+/// Working space of `split_body`: one bit per byte of the text, byte `i` at bit `i % 64` of word `i / 64`.
+pub struct ByteMap {
+    priv token: Vec<u64> = []
+    priv digit: Vec<u64> = []
+}
+
+pub fn ByteMap.new() -> ByteMap { ByteMap {} }
+
+/// Marks the token bytes and the ASCII digits of `d`.
+@overflow(wrap)
+priv fn map_bytes(mut m: ByteMap, d: [u8]) {
+    let n = d.len()
+    m.token.clear()
+    m.digit.clear()
+    let at: u64 = 0
+    while at < n {
+        let token: u64 = 0
+        let digit: u64 = 0
+        for k in 0u64..4 {
+            let from = at + k * 16
+            if from >= n { break }
+            let v = if from + 16 <= n { std.simd.u8x16.load(d, from) } else { std.simd.u8x16.load_tail(d, from, ' ') }
+            let number = std.simd.u8x16.in_range(v, '0', '9')
+            let letter = std.simd.u8x16.in_range(v | std.simd.u8x16.splat(32), 'a', 'z')
+            digit |= number.bitmask().to_u64() << (k * 16)
+            token |= (number | letter | (v == std.simd.u8x16.splat('_')) | std.simd.u8x16.in_range(v, 128, 255)).bitmask().to_u64() << (k * 16)
+        }
+        m.token.push(token)
+        m.digit.push(digit)
+        at += 64
+    }
+}
+
+/// The first digit at or after `at`, or `len`.
+@inline
+@overflow(wrap)
+priv fn next_digit(w: [u64], at: u64, len: u64) -> u64 {
+    if at >= len { return len }
+    let k = at >> 6
+    let x = w[k] >> (at & 63)
+    if x != 0 { return at + x.trailing_zeros() }
+    k += 1
+    while k < w.len() {
+        if w[k] != 0 { return (k << 6) + w[k].trailing_zeros() }
+        k += 1
+    }
+    len
+}
+
+/// The first byte after `at` that is no token byte, or `len`.
+@inline
+@overflow(wrap)
+priv fn token_end(w: [u64], at: u64, len: u64) -> u64 {
+    let k = at >> 6
+    let x = ~w[k] >> (at & 63)
+    if x != 0 { return std.num.min(at + x.trailing_zeros(), len) }
+    k += 1
+    while k < w.len() {
+        if w[k] != std.u64.MAX { return std.num.min((k << 6) + (~w[k]).trailing_zeros(), len) }
+        k += 1
+    }
+    len
+}
+
+/// Start of the token that byte `at` belongs to.
+@inline
+@overflow(wrap)
+priv fn token_start(w: [u64], at: u64) -> u64 {
+    let k = at >> 6
+    let x = ~w[k] << (63 - (at & 63))
+    if x != 0 { return at + 1 - x.leading_zeros() }
+    loop {
+        if k == 0 { return 0 }
+        k -= 1
+        if w[k] != std.u64.MAX { return (k << 6) + 64 - (~w[k]).leading_zeros() }
+    }
+}
+
+/// Copies `src[from..to]` to `dst[at..]`. It writes up to 15 bytes too many, for which `dst` must have room.
+@inline
+@overflow(wrap)
+priv fn copy_wide(mut dst: [u8], at: u64, src: [u8], from: u64, to: u64) {
+    let k = from
+    while k < to && k + 16 <= src.len() {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, k), mut dst, at + k - from)
+        k += 16
+    }
+    while k < to {
+        dst[at + k - from] = src[k]
+        k += 1
+    }
+}
+
+/// Writes the template of `body` to `tmpl` and appends its variables to `vars`. False for a body that holds
+/// VAR_MARK, and then what it wrote means nothing.
+@overflow(wrap)
+pub fn split_body(body: [u8], mut m: ByteMap, mut tmpl: Vec<u8>, mut vars: StrList) -> bool {
+    let n = body.len()
+    if std.bytes.find_byte(body, 0, n, VAR_MARK) < n { return false }
+    map_bytes(mut m, body)
+    let base = vars.data.len()
+    // Neither can take more bytes than the body, but for the room that `copy_wide` needs.
+    tmpl.resize_u8(n + 16, 0)
+    vars.data.resize_u8(base + n + 16, 0)
+    let text = tmpl.slice_mut(0, n + 16)
+    let data = vars.data.slice_mut(base, base + n + 16)
+    let copied: u64 = 0
+    let to_text: u64 = 0
+    let to_data: u64 = 0
+    let at = next_digit(m.digit, 0, n)
+    while at < n {
+        let from = token_start(m.token, at)
+        let end = token_end(m.token, at, n)
+        copy_wide(mut text, to_text, body, copied, from)
+        to_text += from - copied
+        text[to_text] = VAR_MARK
+        to_text += 1
+        copy_wide(mut data, to_data, body, from, end)
+        to_data += end - from
+        vars.offs.push((base + to_data).to_u32())
+        copied = end
+        at = next_digit(m.digit, end, n)
+    }
+    copy_wide(mut text, to_text, body, copied, n)
+    tmpl.truncate(to_text + n - copied)
+    vars.data.truncate(base + to_data)
+    true
+}
+
+/// Number of variables in a template.
+@inline
+pub fn marks_in(t: [u8]) -> u64 { std.bytes.count_byte(t, VAR_MARK) }
+
+/// Appends template `t` with its marks replaced by the variables from `v` on, and moves `v` past them.
+pub fn fill_template(t: [u8], vars: StrList, mut v: u64, mut out: Vec<u8>) {
+    let from: u64 = 0
+    loop {
+        let mark = std.bytes.find_byte(t, from, t.len(), VAR_MARK)
+        out.push_bytes(t[from..mark])
+        if mark == t.len() { return }
+        out.push_bytes(vars.entry(v))
+        v += 1
+        from = mark + 1
+    }
+}

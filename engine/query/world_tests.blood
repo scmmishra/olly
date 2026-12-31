@@ -4,54 +4,95 @@ namespace olly.query
 
 /// Sources of a query. Ends in `close_world`.
 priv struct World {
-    mem: Vec<std.sync.Shared<olly.core.RowBuf>>
     segs: Vec<std.sync.Shared<olly.seg.SegFile>>
 }
 
 priv fn close_world(move w: World) needs { std.sys.Fs } {
-    let World { mem, segs } = w
-    for b in move mem { std.sync.Shared.release(move b) }
+    let World { segs } = w
     for s in move segs { std.sync.Shared.release_with(move s) { move f => olly.seg.SegFile.close(move f) } }
 }
 
-/// A batch of records whose `seq` count up from `recs[0].seq`.
+/// A batch of records whose `seq` count up from `recs[0].seq`. Resource and scope attributes go to groups, except
+/// in some batches.
 priv fn batch_of(recs: [olly.core.Record]) -> olly.core.RowBuf {
     let rb = olly.core.RowBuilder.new()
-    for r in recs { rb.push_record(r) }
+    let grouped = recs.len() % 4 != 3
+    let last = ""
+    for r in recs {
+        let own = r.clone()
+        let shared = r.clone()
+        own.attrs.retain { a => !(grouped && is_shared(a.key)) }
+        shared.attrs.retain { a => grouped && is_shared(a.key) }
+        let text = ""
+        for a in shared.attrs { text.push("${a.key}=${value_text(a.val)};") }
+        if grouped && (text != last || rb.len() == 0) {
+            rb.group_start()
+            for a in shared.attrs {
+                let k = rb.key(a.key)
+                match a.val {
+                    .Str(s) => rb.group_str(k, s)
+                    .Int(v) => rb.group_num(k, olly.core.T_INT, v.to_u64())
+                    .Float(v) => rb.group_num(k, olly.core.T_FLOAT, std.f64.to_bits(v))
+                    .Bool(v) => rb.group_num(k, olly.core.T_BOOL, if v { 1 } else { 0 })
+                }
+            }
+            last = text
+        }
+        rb.push_record(own)
+    }
     let b = rb.finish()
     b.base_seq = if recs.len() == 0 { 0 } else { recs[0].seq }
     b
 }
 
-priv fn write_seg(dir: std.r#test.TempDir, name: str, signal: olly.core.Signal, bufs: [olly.core.RowBuf], rg_rows: u64) -> std.sync.Shared<olly.seg.SegFile> needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+priv fn value_text(v: olly.core.Value) -> str {
+    match v {
+        .Str(s) => "s$s"
+        .Int(x) => "i$x"
+        .Float(x) => "f${std.f64.to_bits(x)}"
+        .Bool(x) => "b$x"
+    }
+}
+
+priv fn is_shared(key: str) -> bool { key.starts_with("resource.") || key.starts_with("scope.") }
+
+/// The batch as a segment in memory.
+priv fn batch_seg(signal: olly.core.Signal, move b: olly.core.RowBuf) -> std.sync.Shared<olly.seg.SegFile> {
+    let first = b.base_seq
+    std.sync.Shared.new(olly.seg.NewBatch.of(signal, move b).number(first))
+}
+
+priv fn write_seg(dir: std.r#test.TempDir, name: str, signal: olly.core.Signal, bufs: [olly.core.RowBuf], rg_rows: u64) -> std.sync.Shared<olly.seg.SegFile> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let path = dir.join(name)?
     // Readers may not count on any order of the rows, so some files have them shuffled.
     let shuffle = if name.len() % 2 == 0 && bufs.len() > 0 { bufs[0].len() % 200 } else { 0 }
-    let _ = olly.seg.write_segment_with(path, signal, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions { rg_rows, shuffle })?
+    let _ = olly.seg.write_batches(path, signal, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions { rg_rows, shuffle })?
     std.sync.Shared.new(olly.seg.SegFile.new(olly.seg.Segment.open(path)?))
 }
 
 /// One segment holding all records.
-priv fn one_segment(dir: std.r#test.TempDir, recs: [olly.core.Record], rg_rows: u64) -> World needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+priv fn one_segment(dir: std.r#test.TempDir, recs: [olly.core.Record], rg_rows: u64) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let one = write_seg(dir, "one.seg", olly.core.Signal.Logs, [batch_of(recs)], rg_rows)?
     let segs: Vec<std.sync.Shared<olly.seg.SegFile>> = Vec.new_linear()
     segs.push_linear(one)
-    World { mem: Vec.new_linear(), segs }
+    World { segs }
 }
 
-/// Cuts the records into runs and gives each run to a random batch or segment, so sources overlap in time.
-priv fn scatter(dir: std.r#test.TempDir, recs: [olly.core.Record], signal: olly.core.Signal, seed: u64) -> World needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+/// Cuts the records into runs and gives each run to a random batch or segment, so sources overlap in time. Every
+/// fourth seed has batches only, and every fourth has files only.
+priv fn scatter(dir: std.r#test.TempDir, recs: [olly.core.Record], signal: olly.core.Signal, seed: u64) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let r = std.rand.seeded(seed)
-    let n_segs = r.below(5)
+    let n_segs = if seed % 4 == 0 { 0 } else if seed % 4 == 1 { 1 + r.below(4) } else { r.below(5) }
+    let targets = if seed % 4 == 1 { n_segs } else { n_segs + 1 }
     let parts: Vec<Vec<olly.core.RowBuf>> = Vec.from_fn(n_segs + 1) { _ => [] }
     let longest = r.range_u64(1, 60)
     let at: u64 = 0
     while at < recs.len() {
         let n = std.num.min(r.range_u64(1, longest), recs.len() - at)
-        parts[r.below(n_segs + 1)].push(batch_of(recs[at..at + n]))
+        parts[r.below(targets)].push(batch_of(recs[at..at + n]))
         at += n
     }
-    let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+    let w = World { segs: Vec.new_linear() }
     errdefer close_world(move w)
     for i in 0..n_segs {
         if parts[i].len() == 0 { continue }
@@ -59,7 +100,7 @@ priv fn scatter(dir: std.r#test.TempDir, recs: [olly.core.Record], signal: olly.
         w.segs.push_linear(write_seg(dir, "s$i-$seed.seg", signal, parts[i], rg_rows)?)
     }
     let rest = std.mem.take(mut parts[n_segs])
-    for b in move rest { w.mem.push_linear(std.sync.Shared.new(move b)) }
+    for b in move rest { w.segs.push_linear(batch_seg(signal, move b)) }
     w
 }
 
@@ -81,10 +122,10 @@ priv fn agrees(q: olly.core.Query, recs: [olly.core.Record], w: World, cutoff_ts
     let ok = try {
         let pats = olly.api.Patterns.compile(q.patterns)?
         if q.aggs.len() == 0 {
-            olly.oracle.same_rows(run_rows(q, pats, w.mem.view_linear(), w.segs.view_linear(), ctl)?, olly.oracle.run_rows(recs, q, cutoff_ts)?)
+            olly.oracle.same_rows(run_rows(q, pats, w.segs.view_linear(), ctl)?, olly.oracle.run_rows(recs, q, cutoff_ts)?)
         } else {
             let want = olly.oracle.run_groups(recs, q, cutoff_ts)?
-            let got = run_groups(q, pats, w.mem.view_linear(), w.segs.view_linear(), ctl)?
+            let got = run_groups(q, pats, w.segs.view_linear(), ctl)?
             accept_estimates(q, want, mut got)
             olly.oracle.same_groups(q, recs.len(), got, want)
         }

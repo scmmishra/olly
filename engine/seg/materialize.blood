@@ -41,7 +41,7 @@ pub fn Segment.materialize(s: Segment, rg: u64, rows: [u32], mut sc: Scratch) ->
 
 /// The columns of a row group in up to `most` ranges `from..to` of column ids that take about as long to fetch.
 pub fn Segment.split_columns(s: Segment, rg: u64, most: u64) -> Vec<(u32, u32)> {
-    if most <= 1 || rg >= s.meta.groups.len() { return [(0, std.u32.MAX)] }
+    if most <= 1 || rg >= s.meta.groups.len() || s.is_batch() { return [(0, std.u32.MAX)] }
     let g = s.meta.groups.get_view(rg)
     let .Some(g) = g else { return [] }
     // The body takes longest and is a range of its own, between the other core columns and the attributes.
@@ -79,6 +79,7 @@ pub fn Segment.materialize_at(s: Segment, rg: u64, rows: [u32], ranks: [u32], co
     if ranks.len() != rows.len() { fail bad("a rank is missing") }
     for r in rows { if r >= n { fail bad("row index out of range") } }
     for r in ranks { if r >= n { fail bad("row index out of range") } }
+    if s.batch is .Some(p) { return p.rows.with { b => b.records(rows) } }
     let out: Vec<olly.core.Record> = Vec.from_fn(rows.len()) { _ => olly.core.Record { ts: 0 } }
     if rows.len() == 0 { return out }
     fill_records(s, mut fetch_of(rg, n, rows), mut fetch_of(rg, n, ranks), cols, mut sc, mut out) catch {
@@ -222,7 +223,7 @@ priv fn fetch_trace(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u
     at += n * 16
     let ids = pick_ints(mut sc.z, mut at, f.rows)?
     for k in 0..f.picks.len() {
-        let e = int_at(mut sc.z, mut ids, f.picks[k].to_u64())?
+        let e = int_at(mut sc.z, ids, f.picks[k].to_u64())?
         if e > n { fail bad("value out of range") }
         if e < n { put(k, lazy_get(mut sc.z, dict + e * 16, 16)?) }
     }
@@ -254,7 +255,7 @@ priv fn fetch_parents(s: Segment, c: Chunk, from: u64, mut f: Fetch, mut sc: Scr
     for k in 0..f.picks.len() {
         let i = f.places[k]
         if i == NO_PLACE { continue }
-        let code = int_at(mut sc.z, mut codes, i)?
+        let code = int_at(mut sc.z, codes, i)?
         if code != 0 {
             let other = row_before(f.picks[k].to_u64(), code - 1)
             if other >= f.rows { fail bad("parent row has no span id") }
@@ -263,7 +264,7 @@ priv fn fetch_parents(s: Segment, c: Chunk, from: u64, mut f: Fetch, mut sc: Scr
         }
         let frame = i / FRAME_ROWS
         let used = end_of(mut sc.z, ends, frame)?
-        for j in frame * FRAME_ROWS..i { if int_at(mut sc.z, mut codes, j)? == 0 { used += 1 } }
+        for j in frame * FRAME_ROWS..i { if int_at(mut sc.z, codes, j)? == 0 { used += 1 } }
         if used >= n { fail bad("too few listed ids") }
         put(k, lazy_get(mut sc.z, list + used * 8, 8)?)
     }
@@ -321,7 +322,7 @@ priv fn dict_ids(mut z: Lazy, f: Fetch, mut out: Vec<u64>) -> ListPick fails { S
     let _ = pick_ints(mut z, mut at, n + 1)?
     let ids = pick_ints(mut z, mut at, f.rows)?
     for r in f.picks {
-        let e = int_at(mut z, mut ids, r.to_u64())?
+        let e = int_at(mut z, ids, r.to_u64())?
         if e > n { fail bad("value out of range") }
         out.push(e)
     }
@@ -359,7 +360,7 @@ priv fn fetch_derived(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: 
     let m = lazy_u32(mut sc.z, mut at)?
     let map = pick_ints(mut sc.z, mut at, m)?
     let ids: Vec<u64> = []
-    for e in f.source_ids { ids.push(int_at(mut sc.z, mut map, e)?) }
+    for e in f.source_ids { ids.push(int_at(mut sc.z, map, e)?) }
     put_entries(mut sc.z, mut list, ids, put)?
 }
 
@@ -412,13 +413,13 @@ priv fn fetch_flat(c: Chunk, from: u64, f: Fetch, mut sc: Scratch, put: (u64, [u
 priv fn fetch_split(np: u64, from: u64, f: Fetch, mut sc: Scratch, put: (u64, [u8]) -> ()) fails { SegError } {
     if f.places.all({ x => x == NO_PLACE }) { return }
     let at = from
-    let templates = StrList.new()
+    let templates = olly.core.StrList.new()
     let n = lazy_u32(mut sc.z, mut at)?
     if n > np { fail bad("more templates than rows") }
     let list = pick_list(mut sc.z, at, n)?
     for e in 0..n {
         let (to, len) = list_at(mut sc.z, mut list, e)?
-        list_push(mut templates, lazy_get(mut sc.z, to, len)?)
+        olly.core.list_push(mut templates, lazy_get(mut sc.z, to, len)?)
     }
     at = list_end(mut sc.z, mut list)?
     let p = pick_ints(mut sc.z, mut at, np)?
@@ -434,7 +435,7 @@ priv fn fetch_bodies(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (
         fetch_strs(s, c, mut f, mut sc, put)?
         return
     }
-    let templates = StrList.new()
+    let templates = olly.core.StrList.new()
     s.read_templates(f.rg, mut sc, mut templates)?
     let ids: Vec<u32> = []
     let .Some(d) = s.chunk(f.rg, C_BODY_IDS) else { fail bad("no template ids") }

@@ -3,34 +3,6 @@ namespace olly.seg
 // Decoded columns of one row group, and the byte layouts they come from.
 // Every decoder checks lengths and index ranges, so a bad chunk fails and never traps.
 
-/// A list of byte strings: entry `e` is `data[offs[e]..offs[e + 1]]`.
-pub struct StrList {
-    pub data: Vec<u8>
-    /// `len() + 1` offsets. Empty only in a list that was never filled.
-    pub offs: Vec<u32>
-}
-
-pub fn StrList.new() -> StrList { StrList { data: [], offs: [0] } }
-
-@inline
-pub fn StrList.len(l: StrList) -> u64 { l.offs.len() - 1 }
-
-@inline
-pub fn StrList.entry(l: StrList, e: u64) -> [u8] from { l } {
-    l.data.view_range(l.offs[e].to_u64(), l.offs[e + 1].to_u64())
-}
-
-priv fn list_clear(mut l: StrList) {
-    l.data.clear()
-    l.offs.truncate(1)
-}
-
-@inline
-priv fn list_push(mut l: StrList, s: [u8]) {
-    l.data.push_bytes(s)
-    l.offs.push(l.data.len().to_u32())
-}
-
 /// Integer column. `vals` has one entry per row, 0 where the row has no value.
 pub struct IntCol {
     pub vals: Vec<i64> = []
@@ -102,13 +74,13 @@ pub fn TraceCol.get(c: TraceCol, i: u64) -> [u8] from { c } {
 /// from empty strings. `present` is filled in the plain form only, `ids` in the dictionary form only.
 pub struct StrCol {
     pub is_dict: bool = true
-    pub list: StrList
+    pub list: olly.core.StrList
     pub ids: Vec<u32> = []
     pub present: Vec<u64> = []
     pub n_present: u64 = 0
 }
 
-pub fn StrCol.new() -> StrCol { StrCol { list: StrList.new() } }
+pub fn StrCol.new() -> StrCol { StrCol { list: olly.core.StrList.new() } }
 
 /// The value of row `i`, or `.None` when the row has none.
 pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
@@ -160,7 +132,7 @@ pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
 /// Bounds what a small damaged chunk can expand to.
 priv const MAX_PREFIX: u64 = 256
 
-priv fn put_list(mut out: Vec<u8>, l: StrList, mut tmp: Vec<u64>, mut cuts: Vec<Cut>) {
+priv fn put_list(mut out: Vec<u8>, l: olly.core.StrList, mut tmp: Vec<u64>, mut cuts: Vec<Cut>) {
     tmp.clear()
     for e in 0..l.len() { tmp.push((l.offs[e + 1] - l.offs[e]).to_u64()) }
     put_lens(mut out, tmp, mut cuts)
@@ -173,7 +145,7 @@ priv fn put_lens(mut out: Vec<u8>, lens: [u64], mut cuts: Vec<Cut>) {
     put_ends(mut out, lens.len()) { i => lens[i] }
 }
 
-priv fn get_list(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
+priv fn get_list(d: [u8], mut at: u64, n: u64, mut out: olly.core.StrList) fails { SegError } {
     // Restores the "never empty" rule of `offs` when a read fails half way.
     get_list_inner(d, mut at, n, mut out) catch {
         SegError { msg } => {
@@ -185,7 +157,7 @@ priv fn get_list(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegErro
     }
 }
 
-priv fn get_list_inner(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
+priv fn get_list_inner(d: [u8], mut at: u64, n: u64, mut out: olly.core.StrList) fails { SegError } {
     get_u32s(d, mut at, n, 0xFFFF_FFFF, mut out.offs)?
     let _ = take(d, mut at, frames_in(n) * 4)?
     let total: u64 = 0
@@ -203,7 +175,7 @@ priv fn get_list_inner(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { S
 
 /// Moves the `np` packed values at the front of `v` to the rows set in `present`.
 priv fn spread<T: std.Copy>(mut v: Vec<T>, present: [u64], rows: u64, np: u64, zero: T) {
-    set_len(mut v, rows, zero)
+    olly.core.set_len(mut v, rows, zero)
     if np == rows { return }
     let j = np
     let i = rows
@@ -374,7 +346,7 @@ priv fn decode_parents(d: [u8], rows: u64, np: u64, spans: IdCol, mut out: IdCol
     let codes: Vec<u64> = []
     get_ints(d, mut at, np, 0, mut codes)?
     done(d, at)?
-    fill_all(mut out.data, rows * 8, 0u8)
+    olly.core.fill_all(mut out.data, rows * 8, 0u8)
     let dst = out.data.slice_mut(0, rows * 8)
     let used: u64 = 0
     let j: u64 = 0
@@ -426,7 +398,7 @@ priv fn decode_dict(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegErr
 
 /// Decodes a Derived chunk up to the part that needs the other column. Returns the id of that column
 /// and fills `map`, which gives the entry of a row from its entry there.
-priv fn decode_derived(d: [u8], rows: u64, mut list: StrList, mut map: Vec<u32>) -> u32 fails { SegError } {
+priv fn decode_derived(d: [u8], rows: u64, mut list: olly.core.StrList, mut map: Vec<u32>) -> u32 fails { SegError } {
     let at: u64 = 0
     let from = take_u32(d, mut at)?.to_u32()
     let n = take_u32(d, mut at)?
@@ -442,14 +414,14 @@ priv fn decode_derived(d: [u8], rows: u64, mut list: StrList, mut map: Vec<u32>)
 /// Fills `out` from the bytes `map` of a DerivedBytes chunk. `from` is the other column.
 priv fn map_bytes(from: StrCol, map: [u8], mut out: Vec<u8>) fails { SegError } {
     if !from.is_dict || map.len() != from.list.len() + 1 { fail bad("derived column does not match its source") }
-    set_len(mut out, from.ids.len(), 0u8)
+    olly.core.set_len(mut out, from.ids.len(), 0u8)
     for i in 0..from.ids.len() { out[i] = map[from.ids[i].to_u64()] }
 }
 
 /// Finishes `decode_derived`: `from` is the other column.
 priv fn map_ids(from: StrCol, map: [u32], np: u64, mut out: StrCol) fails { SegError } {
     if !from.is_dict || map.len() != from.list.len() + 1 { fail bad("derived column does not match its source") }
-    set_len(mut out.ids, from.ids.len(), 0u32)
+    olly.core.set_len(mut out.ids, from.ids.len(), 0u32)
     for i in 0..from.ids.len() { out.ids[i] = map[from.ids[i].to_u64()] }
     out.is_dict = true
     out.present.clear()
@@ -466,7 +438,7 @@ priv fn decode_flat(enc: Enc, d: [u8], rows: u64, np: u64, mut out: StrCol) fail
     if enc == Enc.Plain {
         get_list(d, mut at, np, mut out.list)?
     } else if enc == Enc.Ipv4 {
-        list_clear(mut out.list)
+        olly.core.list_clear(mut out.list)
         get_ipv4(take(d, mut at, np * 4)?, np, mut out.list)
     } else if enc == Enc.Split {
         get_split(d, mut at, np, mut out.list)?
@@ -474,7 +446,7 @@ priv fn decode_flat(enc: Enc, d: [u8], rows: u64, np: u64, mut out: StrCol) fail
         let prefix = take_bytes(d, mut at)?
         if prefix.len() > MAX_PREFIX { fail bad("prefix is too long") }
         if enc == Enc.Numbered {
-            list_clear(mut out.list)
+            olly.core.list_clear(mut out.list)
             get_numbered(d, mut at, np, prefix, mut out.list)?
         } else {
             get_prefixed(d, mut at, np, prefix, mut out.list)?
@@ -483,7 +455,7 @@ priv fn decode_flat(enc: Enc, d: [u8], rows: u64, np: u64, mut out: StrCol) fail
     done(d, at)?
     if np < rows {
         // Offsets of `np` entries become offsets of `rows` entries: a missing row repeats its start.
-        set_len(mut out.list.offs, rows + 1, 0u32)
+        olly.core.set_len(mut out.list.offs, rows + 1, 0u32)
         let end = out.list.data.len().to_u32()
         let j = np
         let i = rows
@@ -520,27 +492,27 @@ priv fn decode_numbers(d: [u8], rows: u64, np: u64, mut out: NumberCol) fails { 
     }
 }
 
-priv fn get_prefixed(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: StrList) fails { SegError } {
-    let tails = StrList.new()
+priv fn get_prefixed(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: olly.core.StrList) fails { SegError } {
+    let tails = olly.core.StrList.new()
     get_list(d, mut at, n, mut tails)?
     check_list_size(tails.data.len() + n * prefix.len())?
-    list_clear(mut out)
+    olly.core.list_clear(mut out)
     out.data.reserve_u8(tails.data.len() + n * prefix.len())
     for i in 0..n {
         out.data.push_bytes(prefix)
-        list_push(mut out, tails.entry(i))
+        olly.core.list_push(mut out, tails.entry(i))
     }
 }
 
-priv fn get_split(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegError } {
-    let templates = StrList.new()
+priv fn get_split(d: [u8], mut at: u64, n: u64, mut out: olly.core.StrList) fails { SegError } {
+    let templates = olly.core.StrList.new()
     let count = take_u32(d, mut at)?
     if count > n { fail bad("more templates than rows") }
     get_list(d, mut at, count, mut templates)?
     let ids: Vec<u32> = []
     get_u32s(d, mut at, n, count, mut ids)?
-    let vars = StrList.new()
-    get_vars(d, mut at, count, ids, mut slots_new(), mut StrList.new(), mut vars)?
+    let vars = olly.core.StrList.new()
+    get_vars(d, mut at, count, ids, mut slots_new(), mut olly.core.StrList.new(), mut vars)?
     // Every mark of a template is replaced, so this is a little too much.
     let total = vars.data.len()
     for e in ids {
@@ -550,18 +522,18 @@ priv fn get_split(d: [u8], mut at: u64, n: u64, mut out: StrList) fails { SegErr
     // The marks in the templates decide how many variables are taken.
     first_vars(templates, ids, vars.len(), mut [])?
     check_list_size(total)?
-    list_clear(mut out)
+    olly.core.list_clear(mut out)
     out.data.reserve_u8(total)
     let v: u64 = 0
     for e in ids {
-        fill_template(templates.entry(e.to_u64()), vars, mut v, mut out.data)
+        olly.core.fill_template(templates.entry(e.to_u64()), vars, mut v, mut out.data)
         out.offs.push(out.data.len().to_u32())
     }
 }
 
 /// Appends `n` values, each `prefix` and a number, to `out`.
 @overflow(wrap)
-priv fn get_numbered(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: StrList) fails { SegError } {
+priv fn get_numbered(d: [u8], mut at: u64, n: u64, prefix: [u8], mut out: olly.core.StrList) fails { SegError } {
     let nums: Vec<u64> = []
     get_ints(d, mut at, n, 0, mut nums)?
     let base = out.data.len()
@@ -631,7 +603,7 @@ priv fn push_ipv4(mut out: Vec<u8>, ip: u32) {
     out.truncate(at + end - 1)
 }
 
-priv fn get_ipv4(p: [u8], n: u64, mut out: StrList) {
+priv fn get_ipv4(p: [u8], n: u64, mut out: olly.core.StrList) {
     for i in 0..n {
         let ip = p[i].to_u32() | (p[n + i].to_u32() << 8) | (p[2 * n + i].to_u32() << 16) | (p[3 * n + i].to_u32() << 24)
         push_ipv4(mut out.data, ip)
@@ -693,9 +665,9 @@ priv const POWERS: [u64; 20] = [
 
 /// Every row holds `value`.
 priv fn const_str(value: [u8], rows: u64, mut out: StrCol) {
-    list_clear(mut out.list)
-    list_push(mut out.list, value)
-    fill_all(mut out.ids, rows, 0u32)
+    olly.core.list_clear(mut out.list)
+    olly.core.list_push(mut out.list, value)
+    olly.core.fill_all(mut out.ids, rows, 0u32)
     out.present.clear()
     out.is_dict = true
     out.n_present = rows
@@ -703,8 +675,8 @@ priv fn const_str(value: [u8], rows: u64, mut out: StrCol) {
 
 /// No row has a value.
 priv fn empty_str(rows: u64, mut out: StrCol) {
-    list_clear(mut out.list)
-    fill_all(mut out.ids, rows, 0u32)
+    olly.core.list_clear(mut out.list)
+    olly.core.fill_all(mut out.ids, rows, 0u32)
     out.present.clear()
     out.is_dict = true
     out.n_present = 0

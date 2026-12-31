@@ -1,0 +1,136 @@
+namespace olly.core
+
+// Lists of byte strings, and numbering of distinct ones.
+
+/// A list of byte strings: entry `e` is `data[offs[e]..offs[e + 1]]`.
+pub struct StrList {
+    pub data: Vec<u8>
+    /// `len() + 1` offsets. Empty only in a list that was never filled.
+    pub offs: Vec<u32>
+}
+
+pub fn StrList.new() -> StrList { StrList { data: [], offs: [0] } }
+
+@inline
+pub fn StrList.len(l: StrList) -> u64 { l.offs.len() - 1 }
+
+@inline
+pub fn StrList.entry(l: StrList, e: u64) -> [u8] from { l } {
+    l.data.view_range(l.offs[e].to_u64(), l.offs[e + 1].to_u64())
+}
+
+pub fn list_clear(mut l: StrList) {
+    l.data.clear()
+    l.offs.truncate(1)
+}
+
+@inline
+pub fn list_push(mut l: StrList, s: [u8]) {
+    l.data.push_bytes(s)
+    l.offs.push(l.data.len().to_u32())
+}
+
+/// Appends all entries of `from`.
+pub fn list_append(mut l: StrList, from: StrList) { list_append_range(mut l, from, 0, from.len()) }
+
+/// Appends the entries `a..b` of `from`.
+@overflow(wrap)
+pub fn list_append_range(mut l: StrList, from: StrList, a: u64, b: u64) {
+    if a == b { return }
+    let start = from.offs[a]
+    let shift = l.data.len().to_u32() - start
+    l.data.push_bytes(from.data.view_range(start.to_u64(), from.offs[b].to_u64()))
+    l.offs.reserve(b - a)
+    for k in a + 1..b + 1 { l.offs.push(from.offs[k] + shift) }
+}
+
+/// Makes `v` exactly `n` long. New elements are `fill`; existing ones keep their old value.
+pub fn set_len<T: std.Copy>(mut v: Vec<T>, n: u64, fill: T) {
+    if v.len() > n { v.truncate(n) }
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    }
+}
+
+pub fn fill_all<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
+    set_len(mut v, n, x)
+    for i in 0..n { v[i] = x }
+}
+
+/// Bytes of memory that a vector holds, used or not.
+@inline
+pub fn held<T: std.Copy>(v: Vec<T>) -> u64 { v.cap() * std.mem.size_of<T>() }
+
+pub fn StrList.bytes(l: StrList) -> u64 { held(l.data) + held(l.offs) }
+
+/// Numbers distinct byte strings from 0 in order of first use.
+pub struct Interner {
+    /// Open addressing table of entry index + 1, 0 when free.
+    slots: Vec<u32>
+    used: Vec<u32>
+    hashes: Vec<u64>
+    pub list: StrList
+    seed: u64
+}
+
+pub fn interner_new() -> Interner { Interner { slots: [], used: [], hashes: [], list: StrList.new(), seed: std.perf.now_ns() } }
+
+/// Empties the table and makes room for `most` distinct strings. It still grows when there are more.
+pub fn interner_reset(mut t: Interner, most: u64) {
+    let want: u64 = 64
+    while want < most * 2 { want *= 2 }
+    if t.slots.len() < want {
+        t.slots = Vec.filled(want, 0u32)
+    } else {
+        for s in t.used { t.slots[s.to_u64()] = 0 }
+    }
+    t.used.clear()
+    t.hashes.clear()
+    list_clear(mut t.list)
+}
+
+/// Entry number of `s`, or `.None` when it is not in the table.
+pub fn interned(t: Interner, s: [u8]) -> Option<u64> {
+    if t.slots.len() == 0 { return .None }
+    let h = std.hash.wyhash(s, t.seed)
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    loop {
+        let e = t.slots[at].to_u64()
+        if e == 0 { return .None }
+        if t.hashes[e - 1] == h && t.list.entry(e - 1).eq(s) { return .Some(e - 1) }
+        at = (at + 1) & mask
+    }
+}
+
+/// Entry number of `s`, which is added when it is new.
+pub fn intern(mut t: Interner, s: [u8]) -> u64 {
+    if t.hashes.len() * 2 >= t.slots.len() { grow_interner(mut t) }
+    let h = std.hash.wyhash(s, t.seed)
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    loop {
+        let e = t.slots[at].to_u64()
+        if e == 0 { break }
+        if t.hashes[e - 1] == h && t.list.entry(e - 1).eq(s) { return e - 1 }
+        at = (at + 1) & mask
+    }
+    list_push(mut t.list, s)
+    t.hashes.push(h)
+    t.slots[at] = t.list.len().to_u32()
+    t.used.push(at.to_u32())
+    t.list.len() - 1
+}
+
+priv fn grow_interner(mut t: Interner) {
+    let size = std.num.max(t.slots.len() * 4, 16)
+    t.slots = Vec.filled(size, 0u32)
+    t.used.clear()
+    for i in 0..t.hashes.len() {
+        let at = t.hashes[i] & (size - 1)
+        while t.slots[at] != 0 { at = (at + 1) & (size - 1) }
+        t.slots[at] = i.to_u32() + 1
+        t.used.push(at.to_u32())
+    }
+}

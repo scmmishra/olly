@@ -24,9 +24,13 @@ priv fn batch(i: u64, seq: u64) -> olly.core.RowBuf {
 
 priv fn signal_of(i: u64) -> olly.core.Signal { olly.core.Signal.from_index(i % 2) }
 
+/// Two batches are the same when they encode to the same bytes.
 priv fn same(a: olly.core.RowBuf, b: olly.core.RowBuf) -> bool {
-    a.base_seq == b.base_seq && a.min_ts == b.min_ts && a.max_ts == b.max_ts && a.offs == b.offs
-        && a.keys == b.keys && a.data.view_of().eq(b.data)
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    put_batch(mut x, a)
+    put_batch(mut y, b)
+    a.base_seq == b.base_seq && x == y
 }
 
 /// True when `r` holds batches 0, 1, 2 ... in order and nothing else.
@@ -47,7 +51,7 @@ priv fn write_groups(mut w: Wal, groups: u64, per: u64) needs { std.sys.Fs } fai
         for k in 0..per {
             let b = batch(g * per + k, seq)
             seq += b.len()
-            w.append(signal_of(g * per + k), b)
+            w.append(b.base_seq, Frame.of(signal_of(g * per + k), b))
         }
         w.write()?
         w.sync(.Stable)?
@@ -165,24 +169,22 @@ test "replay accepts any bytes" {
     }
 }
 
-/// Payload damage that carries a correct checksum must not reach the `RowBuf` accessors.
+/// Payload damage that carries a correct checksum must not reach those who read the batch.
 test "a forged payload never traps" {
-    let out = std.bytes.Bytes.new()
-    encode_entry(mut out, 1, 0, 0, olly.core.Signal.Logs, batch(4, 9))
-    let p = out.view_range(ENTRY_HEAD, out.len()).to_vec()
-    assert decode_payload(p) is .Some(_)
+    let p = Frame.of(olly.core.Signal.Logs, batch(4, 9)).payload.clone()
+    assert decode_payload(p, 9) is .Some(_)
     let rows: u64 = 0
     for at in 0..p.len() {
         for v in [0u8, 1, 2, 3, 127, 255] {
             let old = p[at]
             p[at] = v
-            if decode_payload(p) is .Some(e) {
-                for i in 0..e.rows.len() { rows += e.rows.record(i).attrs.len() }
+            if decode_payload(p, 9) is .Some(e) {
+                for r in e.rows.records(Vec.from_fn(e.rows.len()) { i => i.to_u32() }) { rows += r.attrs.len() }
             }
             p[at] = old
         }
     }
-    for n in 0..p.len() { assert decode_payload(p[..n]) is .None }
+    for n in 0..p.len() { assert decode_payload(p[..n], 9) is .None }
     assert rows > 0
 }
 
@@ -202,7 +204,7 @@ test "a failed write rolls back and the file works again" {
 }
 
 priv fn rollback_steps(mut w: Wal, short: bool) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
-    w.append(olly.core.Signal.Logs, batch(0, 0))
+    w.append(0, Frame.of(olly.core.Signal.Logs, batch(0, 0)))
     w.write()?
     w.sync(.Stable)?
     if short {
@@ -210,12 +212,12 @@ priv fn rollback_steps(mut w: Wal, short: bool) needs { std.sys.Fs, std.sim.Disk
     } else {
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: w.len + 10 })
     }
-    w.append(olly.core.Signal.Logs, batch(1, 40))
+    w.append(40, Frame.of(olly.core.Signal.Logs, batch(1, 40)))
     let r = try w.write()
     assert r.is_err() && w.is_broken()
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
     w.rollback()?
-    w.append(olly.core.Signal.Logs, batch(2, 50))
+    w.append(50, Frame.of(olly.core.Signal.Logs, batch(2, 50)))
     w.write()?
     w.sync(.Stable)?
 }
@@ -256,7 +258,7 @@ priv fn sweep_run(mut w: Wal, acked: Atomic<u64>) needs { std.sys.Fs } fails { s
         for k in 0..3 {
             let b = batch(g * 3 + k, seq)
             seq += b.len()
-            w.append(signal_of(g * 3 + k), b)
+            w.append(b.base_seq, Frame.of(signal_of(g * 3 + k), b))
         }
         w.write()?
         w.sync(.Stable)?
@@ -278,4 +280,69 @@ test "a newest file with bytes but no header is damaged, not half made" {
     let d: Vec<u8> = Vec.filled(HEADER_LEN + 1, 7u8)
     assert scan(d, 1, true).ending == Ending.Corrupt && scan(d, 1, true).bad == 1
     assert scan(d.view_of()[..HEADER_LEN], 1, true).ending == Ending.Torn
+}
+
+// ---- entries of many rows ----
+
+priv fn large_batch(n: u64) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    for i in 0..n {
+        if i % 100 == 0 {
+            rb.group_start()
+            rb.group_str(rb.key("resource.host"), "h${i / 100}")
+        }
+        rb.push_record(olly.core.Record {
+            ts: 1000 + (std.hash.mix64(i) % 1000).to_i64(), dur: (i % 7).to_i64(), num2: (i % 3).to_u8(), service: "svc-${i % 4}", name: "INFO"
+            body: "request ${std.hash.mix64(i)} took ${i % 90} ms", span_id: b"12345678"
+            attrs: [olly.core.Attr { key: "user", val: .Str("u${std.hash.mix64(i)}") }, olly.core.Attr { key: "ratio", val: .Float(i.to_f64() / 4.0) }]
+        })
+    }
+    rb.finish()
+}
+
+test "a large batch with groups, plain strings and rows out of order comes back" {
+    let b = large_batch(3000)
+    assert b.seqs.len() == 3000 && b.groups == 30 && b.cols.any({ c => c.ty == olly.core.T_STR && !c.strs.is_dict })
+    b.base_seq = 7
+    let back = decode_payload(Frame.of(olly.core.Signal.Traces, b).payload, 7)
+    assert back is .Some(e) && e.signal == olly.core.Signal.Traces && same(e.rows, b)
+}
+
+test "a damaged large payload never traps, whatever it claims" (seed: u64, mut t: std.Tape) {
+    let good = Frame.of(olly.core.Signal.Logs, large_batch(400)).payload
+    let rows: u64 = 0
+    for _ in 0..200 {
+        let p = good.clone()
+        for _ in 0..1 + t.pick(3) {
+            // Lengths and counts are four bytes wide. Large ones claim gigabytes.
+            let at = t.pick(p.len() - 4)
+            for k in 0u64..(if t.bool() { 4u64 } else { 1u64 }) { p[at + k] = if t.bool() { 255 } else { t.pick(256).to_u8() } }
+        }
+        if t.bool() { p.truncate(t.pick(p.len())) }
+        // The checksum catches this in a file. Here it must only be harmless.
+        if decode_payload(p, 0) is .Some(e) { rows += e.rows.records(Vec.from_fn(e.rows.len()) { i => i.to_u32() }).len() }
+    }
+    assert rows <= 200 * 400
+}
+
+test "a torn and a damaged large entry in a file" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(encode_header(3, 0, false))
+    let ends: Vec<u64> = []
+    for i in 0..3 {
+        encode_entry(mut out, 3, out.len(), HEADER_LEN, i * 500, Frame.of(olly.core.Signal.Logs, large_batch(500)))
+        ends.push(out.len())
+    }
+    let whole = scan(out, 3, true)
+    assert whole.ending == Ending.Clean && whole.entries.len() == 3 && whole.next_seq == 1500
+    for cut in [1u64, 40, 1000, (ends[2] - ends[1]) / 2, ends[2] - ends[1] - 1] {
+        let r = scan(out.view_range(0, ends[1] + cut), 3, true)
+        assert r.ending == Ending.Torn && r.entries.len() == 2 && r.good_len == ends[1]
+    }
+    for at in [ends[0] + ENTRY_HEAD, ends[0] + ENTRY_HEAD + 3, ends[0] + 700, ends[1] - 1] {
+        let d = out.view_of().to_vec()
+        d[at] ^= 0x10
+        let r = scan(d, 3, false)
+        assert r.ending == Ending.Corrupt && r.bad == 1 && r.entries.len() == 2
+    }
 }

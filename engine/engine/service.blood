@@ -20,6 +20,9 @@ pub struct Config {
     pub ttl_ns: i64 = 0
     /// True syncs the WAL with `SyncMode.Stable` (power-loss safe). False uses `SyncMode.Ordered`.
     pub stable_sync: bool = true
+    /// Small neighbouring segments are merged in the background while the result has at most this many rows. 0 turns
+    /// it off.
+    pub compact_rows: u64 = 524_288
     /// Default memory budget of one query.
     pub query_memory_bytes: u64 = 268_435_456
     /// Rows a live-tail subscriber may have waiting before newer rows are dropped. Whatever this says,
@@ -59,6 +62,8 @@ pub struct TailBatch {
 pub struct TickReport {
     pub flushed_generations: u64 = 0
     pub written_segments: u64 = 0
+    /// Segments that were merged into one.
+    pub compacted_segments: u64 = 0
     pub deleted_segments: u64 = 0
 }
 
@@ -76,6 +81,8 @@ pub struct Stats {
     pub flush_errors: u64 = 0
     pub integrity_errors: u64 = 0
     pub deleted_segments: u64 = 0
+    /// Segments that merges replaced.
+    pub compacted_segments: u64 = 0
     pub queries: u64 = 0
     pub query_errors: u64 = 0
     pub tail_dropped: u64 = 0
@@ -85,6 +92,8 @@ pub struct Stats {
     pub frozen_generations: u64 = 0
     pub segments: u64 = 0
     pub segment_rows: u64 = 0
+    /// 1 while small segments wait to be merged, or are being merged.
+    pub compaction_waiting: u64 = 0
     pub wal_bytes: u64 = 0
     pub segment_bytes: u64 = 0
     pub active_queries: u64 = 0
@@ -118,8 +127,9 @@ pub shareable service Engine {
 
     fn tail_close(id: u64)
 
-    /// One round of background work: flush the oldest frozen memtable, apply TTL and the disk ceiling.
-    /// A background loop calls it a few times per second, and again at once after a round that flushed.
+    /// One round of background work: flush the oldest frozen memtable, apply TTL and the disk ceiling, and when
+    /// nothing was left to flush, merge some small segments.
+    /// A background loop calls it a few times per second, and again at once after a round that flushed or merged.
     /// Two loops flush two memtables at the same time. Safe to call from tests.
     fn tick() -> TickReport fails { std.sys.IoError }
 

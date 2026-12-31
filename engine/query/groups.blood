@@ -12,26 +12,26 @@ namespace olly.query
 pub const MAX_GROUPS: u64 = 1_000_000
 
 /// Runs an aggregation query. `pats` holds the compiled `q.patterns`.
-/// `mem` must hold batches of `q.signal` only; segments of another signal are skipped.
-pub fn run_groups(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> olly.core.GroupsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
-    run_groups_stats(q, pats, mem, segs, ctl)?.0
+/// Segments of another signal are skipped.
+pub fn run_groups(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> olly.core.GroupsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+    run_groups_stats(q, pats, segs, ctl)?.0
 }
 
 /// `run_groups`, plus what it read.
-pub fn run_groups_stats(q: olly.core.Query, pats: olly.api.Patterns, mem: [std.sync.Shared<olly.core.RowBuf>], segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> (olly.core.GroupsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+pub fn run_groups_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> (olly.core.GroupsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     check_filter(q, q.filter)?
     check_aggs(q)?
     let g = guard_of(q, ctl)
     check_limits(g)?
     let t = span_of(q, ctl)
     let f = arrange(q.filter)
-    let (units, opened) = plan_units(planner(q, f, pats, segs, t), mem)?
+    let (units, opened) = plan_units(planner(q, f, pats, segs, t))?
     let plan = agg_plan(q)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let scanned: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let pool: std.sync.Mutex<Option<Partial>> = std.sync.Mutex.new(Option<Partial>.None)
     let grid = grid_plan(q, plan, units, t)
-    let job = GroupJob { q, f, pats, mem, segs, units, t, g, plan, grid }
+    let job = GroupJob { q, f, pats, segs, units, t, g, plan, grid }
     let ended = std.tasks.par_map_dynamic(worker_ids(units.len()), 1) { _ => try group_worker(job, pool, next, scanned) }
     let merged = std.sync.Mutex.into_inner(move pool)
     for r in move ended { r? }
@@ -77,7 +77,6 @@ priv struct GroupJob {
     q: view olly.core.Query
     f: view olly.core.Filter
     pats: view olly.api.Patterns
-    mem: [std.sync.Shared<olly.core.RowBuf>]
     segs: [std.sync.Shared<olly.seg.SegFile>]
     units: [Unit]
     t: Span
@@ -210,86 +209,8 @@ priv fn merge_two(j: GroupJob, move into: Partial, move from: Partial) -> Partia
 
 priv fn group_unit(j: GroupJob, u: Unit, mut w: GroupScan, mut t: Partial, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
     check_limits(j.g)?
-    if u.mem {
-        (j.mem[u.src.to_u64()].with { b => try add_batch(j, u, b, mut w, mut t) })?
-    } else {
-        let _ = scanned.fetch_add(1, .Relaxed)
-        (j.segs[u.src.to_u64()].with { f => try add_group(j, u, f.seg, mut w, mut t) })?
-    }
-}
-
-// ---- memtable batches, row by row ----
-
-priv fn add_batch(j: GroupJob, u: Unit, b: olly.core.RowBuf, mut w: GroupScan, mut t: Partial) fails { olly.core.QueryError } {
-    let ev = olly.core.RowEval.new(j.q.keys, b)
-    w.rows.clear()
-    select_batch(j.f, ev, j.pats, b, u, j.t, mut w.rows)
-    for r in w.rows {
-        let i = r.to_u64()
-        w.key.clear()
-        for k in j.q.group_by {
-            match k {
-                .Bucket(width) => put_int(mut w.key, bucket_of(b.ts(i), width))
-                .Field(f) => put_batch_value(ev, b, i, f, mut w.key)
-            }
-        }
-        let g = add_group_key(j.g, mut t, w.key)?
-        fit_states(j.plan, mut t)
-        for s in 0..j.plan.wants.len() {
-            let want = j.plan.wants[s]
-            if want.kind == S_ROWS {
-                t.states[s].counts[g] += 1
-                continue
-            }
-            w.key.clear()
-            put_batch_value(ev, b, i, want.field, mut w.key)
-            add_entry(want.kind, w.key, g, j.plan.seed, mut t.states[s])
-        }
-    }
-}
-
-/// Appends the encoded value of a field of a batch row.
-priv fn put_batch_value(ev: olly.core.RowEval, b: olly.core.RowBuf, i: u64, f: olly.core.Field, mut out: Vec<u8>) {
-    match f {
-        .Ts => put_int(mut out, b.ts(i))
-        .Dur => put_int(mut out, b.dur(i))
-        .Num1 => put_int(mut out, b.num1(i).to_i64())
-        .Num2 => put_int(mut out, b.num2(i).to_i64())
-        .TraceId => put_id_or_none(mut out, b.trace_id(i))
-        .SpanId => put_id_or_none(mut out, b.span_id(i))
-        .ParentId => put_id_or_none(mut out, b.parent_id(i))
-        .Service | .Name | .Body => if olly.core.row_str(ev, b, i, f) is .Some(s) { put_str(mut out, s) } else { out.push(E_NONE) }
-        .Attr(k) => {
-            let id = ev.key_ids[k.to_u64()]
-            if id >= 0 && b.attr_find(i, id.to_u16()) is .Some(a) {
-                match a.ty {
-                    olly.core.T_STR => put_str(mut out, b.attr_str(a))
-                    olly.core.T_INT => put_int(mut out, b.attr_int(a))
-                    olly.core.T_FLOAT => put_float(mut out, b.attr_f64(a))
-                    _ => put_bool(mut out, b.attr_bool(a))
-                }
-            } else {
-                out.push(E_NONE)
-            }
-        }
-    }
-}
-
-priv fn put_id_or_none(mut out: Vec<u8>, id: [u8]) { if id.len() == 0 { out.push(E_NONE) } else { put_id(mut out, id) } }
-
-/// Adds one encoded value to a state.
-priv fn add_entry(kind: u8, e: [u8], g: u64, seed: u64, mut s: State) {
-    let tag = e[0]
-    if tag == E_NONE { return }
-    if kind == S_PRESENT {
-        s.counts[g] += 1
-    } else if kind == S_DISTINCT {
-        s.set.add(g.to_u32(), hash_entry(e, seed))
-    } else if tag == E_INT || tag == E_FLOAT {
-        let x = if tag == E_INT { std.bytes.load_i64_le(e, 1).to_f64() } else { std.f64.from_bits(std.bytes.load_u64_le(e, 1)) }
-        if x.is_nan() { return }
-        if kind == S_NUMBERS { add_num(mut s.nums[g], x) } else { s.quants.add(g, x) }
-    }
+    let _ = scanned.fetch_add(1, .Relaxed)
+    (j.segs[u.src.to_u64()].with { f => try add_group(j, u, f.seg, mut w, mut t) })?
 }
 
 // ---- row groups, column by column ----

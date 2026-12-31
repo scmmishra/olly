@@ -80,13 +80,13 @@ priv fn same_record(a: olly.core.Record, b: olly.core.Record) -> bool {
 }
 
 /// The row of every rank of a row group.
-priv fn rank_rows(s: Segment, rg: u64) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+priv fn rank_rows(s: Segment, rg: u64) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     let sc = Scratch.new()
     if need_order(s, rg, mut sc)? { sc.row_of.clone() } else { Vec.from_fn(s.meta.groups[rg].rows) { i => i.to_u32() } }
 }
 
 /// Every record of the segment, row group by row group, each in (ts, seq) order.
-priv fn read_all(s: Segment) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+priv fn read_all(s: Segment) -> Vec<olly.core.Record> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     let out: Vec<olly.core.Record> = []
     let sc = Scratch.new()
     for rg in 0..s.group_count() {
@@ -107,9 +107,9 @@ priv fn same_all(got: Vec<olly.core.Record>, want: Vec<olly.core.Record>) -> boo
 }
 
 /// Writes, reopens and compares every row with the input.
-priv fn check_round(bufs: Vec<olly.core.RowBuf>, lo: i64, hi: i64, rg_rows: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+priv fn check_round(bufs: Vec<olly.core.RowBuf>, lo: i64, hi: i64, rg_rows: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     let want = expected(bufs, lo, hi)
-    let st = write_segment_with("/t.seg", olly.core.Signal.Traces, 9, bufs, lo, hi, WriteOptions { rg_rows })?
+    let st = write_batches("/t.seg", olly.core.Signal.Traces, 9, bufs, lo, hi, WriteOptions { rg_rows })?
     if want.len() == 0 { return st.rows == 0 && !std.sys.Fs.exists("/t.seg")? && !std.sys.Fs.exists("/t.seg.tmp")? }
     let s = Segment.open("/t.seg")?
     defer Segment.close(move s)
@@ -131,7 +131,7 @@ priv fn sample_bufs(n: u64) -> Vec<olly.core.RowBuf> {
 }
 
 test "segments round-trip every row" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let bufs = sample_bufs(400)
         assert check_round(bufs, std.i64.MIN, std.i64.MAX, RG_ROWS)?
         assert check_round(bufs, std.i64.MIN, std.i64.MAX, 100)?
@@ -141,7 +141,7 @@ test "segments round-trip every row" {
 }
 
 test "ts_lo and ts_hi select rows, and an empty selection writes nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let bufs = sample_bufs(60)
         assert check_round(bufs, 5_001, 6_000, 10)?
         assert check_round([], 0, 10, 10)?
@@ -157,7 +157,7 @@ test "one Segment serves several worker threads through Shared" {
         let path = t.join("a.seg")?
         let bufs = sample_bufs(500)
         let want = expected(bufs, std.i64.MIN, std.i64.MAX)
-        let _ = write_segment_with(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 64 })?
+        let _ = write_batches(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 64 })?
         let opened = Segment.open(path)?
         let groups: Vec<u64> = Vec.from_fn(opened.group_count()) { i => i }
         let s = std.sync.Shared.new(move opened)
@@ -169,7 +169,7 @@ test "one Segment serves several worker threads through Shared" {
     }
 }
 
-priv fn group_matches(s: Segment, rg: u64, rg_rows: u64, want: Vec<olly.core.Record>) -> bool needs { std.sys.Fs } {
+priv fn group_matches(s: Segment, rg: u64, rg_rows: u64, want: Vec<olly.core.Record>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let rows: Vec<u32> = Vec.from_fn(s.meta.groups[rg].rows) { i => i.to_u32() }
     let got: Vec<olly.core.Record> = try { s.materialize(rg, rows, mut Scratch.new())? } catch { _ => return false }
     got.sort_by { a, b => cmp_rec(a, b) }
@@ -177,4 +177,139 @@ priv fn group_matches(s: Segment, rg: u64, rg_rows: u64, want: Vec<olly.core.Rec
         if !same_record(got[i], want[rg * rg_rows + i]) { return false }
     }
     true
+}
+
+// ---- batches in memory ----
+
+/// Reads every column of a segment through every reader, and puts the values back together.
+priv fn read_columns(s: Segment, rg: u64) -> Vec<olly.core.Record> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let sc = Scratch.new()
+    let rows = s.meta.groups[rg].rows
+    let out: Vec<olly.core.Record> = Vec.from_fn(rows) { _ => olly.core.Record { ts: 0 } }
+    let ts: Vec<i64> = []
+    s.read_ts(rg, mut sc, mut ts)?
+    let seq: Vec<u64> = []
+    let same: Vec<i64> = []
+    let row_of = rank_rows(s, rg)?
+    s.read_times(rg, Vec.from_fn(rows) { i => i.to_u32() }, mut sc, mut same, mut seq)?
+    for i in 0..rows {
+        out[i].ts = ts[i]
+        assert same[i] == ts[row_of[i].to_u64()]
+        out[row_of[i].to_u64()].seq = seq[i]
+    }
+    let ints = IntCol {}
+    s.read_int(rg, C_DUR, mut sc, mut ints)?
+    let one: Vec<u8> = []
+    let two: Vec<u8> = []
+    s.read_u8(rg, C_NUM1, mut sc, mut one)?
+    s.read_u8(rg, C_NUM2, mut sc, mut two)?
+    let trace = TraceCol {}
+    s.read_trace(rg, mut sc, mut trace)?
+    let span = IdCol {}
+    let parent = IdCol {}
+    s.read_id(rg, C_SPAN, mut sc, mut span)?
+    s.read_id(rg, C_PARENT, mut sc, mut parent)?
+    let service = StrCol.new()
+    let name = StrCol.new()
+    s.read_str(rg, C_SERVICE, mut sc, mut service)?
+    s.read_str(rg, C_NAME, mut sc, mut name)?
+    let body = BodyCol.new()
+    s.read_body(rg, mut sc, mut body)?
+    let bodies = olly.core.StrList.new()
+    body.append_all(mut bodies)
+    for i in 0..rows {
+        out[i].dur = ints.vals[i]
+        out[i].num1 = one[i]
+        out[i].num2 = two[i]
+        out[i].trace_id = trace.get(i).to_vec()
+        if bit(span.present, i) { out[i].span_id = span.data.view_range(i * 8, i * 8 + 8).to_vec() }
+        if bit(parent.present, i) { out[i].parent_id = parent.data.view_range(i * 8, i * 8 + 8).to_vec() }
+        if service.get(i) is .Some(x) { out[i].service = std.text.from_utf8_lossy(x) }
+        if name.get(i) is .Some(x) { out[i].name = std.text.from_utf8_lossy(x) }
+        if bodies.len() > 0 { out[i].body = std.text.from_utf8_lossy(bodies.entry(i)) }
+    }
+    for k in 0..s.meta.attrs.len() {
+        let col = C_ATTRS + k.to_u32()
+        let key = s.meta.attrs[k].key.clone()
+        match s.meta.attrs[k].ty {
+            olly.core.T_INT => {
+                s.read_int(rg, col, mut sc, mut ints)?
+                for i in 0..rows { if bit(ints.present, i) { out[i].attrs.push(olly.core.Attr { key: key.clone(), val: .Int(ints.vals[i]) }) } }
+            }
+            olly.core.T_FLOAT => {
+                let c = FloatCol {}
+                s.read_float(rg, col, mut sc, mut c)?
+                for i in 0..rows { if bit(c.present, i) { out[i].attrs.push(olly.core.Attr { key: key.clone(), val: .Float(c.vals[i]) }) } }
+            }
+            olly.core.T_BOOL => {
+                let c = BoolCol {}
+                s.read_bool(rg, col, mut sc, mut c)?
+                for i in 0..rows { if bit(c.present, i) { out[i].attrs.push(olly.core.Attr { key: key.clone(), val: .Bool(bit(c.vals, i)) }) } }
+            }
+            _ => {
+                let c = StrCol.new()
+                s.read_str(rg, col, mut sc, mut c)?
+                for i in 0..rows { if c.get(i) is .Some(x) { out[i].attrs.push(olly.core.Attr { key: key.clone(), val: .Str(std.text.from_utf8_lossy(x)) }) } }
+            }
+        }
+    }
+    out
+}
+
+/// Two groups of rows with shared attributes, and rows without a group. Some keys are stated by groups and by rows.
+priv fn grouped_buf(n: u64) -> olly.core.RowBuf {
+    let rb = olly.core.RowBuilder.new()
+    let host = rb.key("resource.host")
+    let zone = rb.key("resource.zone")
+    let level = rb.key("resource.level")
+    let user = rb.key("user")
+    for i in 0..n {
+        if i % 20 == 5 {
+            rb.group_start()
+            if i % 40 == 5 { rb.group_str(host, "h${i % 3}") }
+            rb.group_str(zone, if i % 60 == 5 { "" } else { "z" })
+            rb.group_num(level, olly.core.T_INT, i % 7)
+        }
+        let id: Vec<u8> = if i % 3 == 0 { le8(i + 1) } else { [] }
+        let trace: Vec<u8> = if i % 4 == 1 { std.bytes.of_str("0123456789abcde${i % 10}") } else { [] }
+        rb.begin((n + 20 - (i * 7) % 20).to_i64(), (i % 5).to_i64(), (i % 3).to_u8(), 0, trace, id, id, "s${i % 2}", if i % 6 == 0 { "" } else { "n" }, if i % 5 == 0 { "" } else { "job $i took ${i % 9} ms" })
+        if i % 2 == 0 { rb.attr_str(host, "own") }
+        rb.attr_str(user, "user-${std.hash.mix64(i)}")
+        if i % 3 == 0 { rb.attr_f64(level, 0.5) }
+        rb.attr_bool(zone, i % 2 == 0)
+        rb.end()
+    }
+    rb.finish()
+}
+
+test "a batch reads like a segment file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let all = sample_bufs(300)
+        all.push(grouped_buf(700))
+        all.push(grouped_buf(3000))
+        for b in all {
+            let one: Vec<olly.core.RowBuf> = [b.clone()]
+            let want = expected(one, std.i64.MIN, std.i64.MAX)
+            let batch = NewBatch.of(olly.core.Signal.Logs, b.clone())
+            assert batch.bytes() > b.byte_len()
+            let f = batch.number(b.base_seq)
+            defer f.close()
+            assert f.seg.rows() == b.len() && f.seg.group_count() == 1
+            let sc = Scratch.new()
+            let picked = f.seg.materialize(0, Vec.from_fn(b.len()) { i => i.to_u32() }, mut sc)?
+            assert same_all(picked, want)
+            assert same_all(read_columns(f.seg, 0)?, want)
+            assert stats_hold(f.seg, want, b.len())
+            let _ = write_batches("/m.seg", olly.core.Signal.Logs, 1, one, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 5000 })?
+            let s = Segment.open("/m.seg")?
+            defer s.close()
+            let back = read_columns(s, 0)?
+            back.sort_by { x, y => cmp_rec(x, y) }
+            assert same_all(back, want)
+            // The rows of a file as a batch again.
+            let again = s.to_rows(0, mut Scratch.new())?
+            let recs = again.records(Vec.from_fn(again.len()) { i => i.to_u32() })
+            assert same_all(recs, want)
+        }
+    }
 }

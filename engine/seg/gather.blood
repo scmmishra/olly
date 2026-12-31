@@ -1,0 +1,420 @@
+namespace olly.seg
+
+// From batches to the columns of one row group. The rows of a row group come from several batches, and a batch can
+// only be looked at alone. So every batch hands over its rows column by column, and each value goes to the place
+// of its row.
+
+/// One selected row: row `row` of batch `buf`.
+@derive(Copy)
+priv struct RowRef {
+    ts: i64
+    seq: u64
+    buf: u32
+    row: u32
+}
+
+priv const NOWHERE: u32 = 0xFFFF_FFFF
+
+/// The rows that one batch gives to a row group.
+priv struct Piece {
+    buf: u64
+    /// Rows of the batch, ascending.
+    rows: Vec<u32>
+    /// Where each goes: its rank and its row in the row group.
+    ranks: Vec<u32>
+    places: Vec<u32>
+    /// Place of each row of the batch from `rows[0]` on, NOWHERE for one that is not among `rows`. Empty when
+    /// `rows` lie far apart.
+    place_of: Vec<u32>
+}
+
+/// An attribute column of a batch that holds values of column `col` of the segment.
+@derive(Copy)
+priv struct ColRef {
+    col: u32
+    piece: u32
+    /// Index in `RowBuf.cols`, or with `shared` in `RowBuf.group_cols`.
+    at: u32
+    shared: bool
+}
+
+/// The attribute columns of a segment, and which of them the columns of every batch are.
+priv struct FilePlan {
+    attrs: Vec<Column>
+    own: Vec<Vec<u32>>
+    shared: Vec<Vec<u32>>
+}
+
+/// Values of one column on their way into row order.
+priv struct Got {
+    /// Place of each value, and the value: a number, an entry of a dictionary or an index in `texts`.
+    at: Vec<u32>
+    vals: Vec<u64>
+    texts: olly.core.StrList
+    /// After `settle`: the rows that have a value, ascending, and their values.
+    rows: Vec<u32>
+    nums: Vec<u64>
+    slot: Vec<u32>
+    /// Indexes of the values that one piece gives.
+    which: Vec<u32>
+}
+
+priv fn got_new() -> Got { Got { which: [], at: [], vals: [], texts: olly.core.StrList.new(), rows: [], nums: [], slot: [] } }
+
+priv fn got_clear(mut g: Got) {
+    g.at.clear()
+    g.vals.clear()
+    olly.core.list_clear(mut g.texts)
+}
+
+/// Puts the collected values in row order.
+@overflow(wrap)
+priv fn settle(mut g: Got, rows: u64) {
+    let n = g.at.len()
+    g.rows.clear()
+    if n == rows {
+        olly.core.set_len(mut g.nums, rows, 0u64)
+        g.rows.reserve(rows)
+        for i in 0..rows { g.rows.push(i.to_u32()) }
+        for i in 0..n { g.nums[g.at[i].to_u64()] = g.vals[i] }
+        return
+    }
+    g.nums.clear()
+    if n * 16 < rows {
+        let order: Vec<u64> = Vec.from_fn(n) { i => (g.at[i].to_u64() << 32) | i }
+        order.sort_u64()
+        for x in order {
+            g.rows.push((x >> 32).to_u32())
+            let v = g.vals[x & 0xFFFF_FFFF]
+            g.nums.push(v)
+        }
+        return
+    }
+    olly.core.fill_all(mut g.slot, rows, NOWHERE)
+    for i in 0..n { g.slot[g.at[i].to_u64()] = i.to_u32() }
+    g.rows.reserve(n)
+    g.nums.reserve(n)
+    for r in 0..rows {
+        let i = g.slot[r]
+        if i == NOWHERE { continue }
+        g.rows.push(r.to_u32())
+        let v = g.vals[i.to_u64()]
+        g.nums.push(v)
+    }
+}
+
+/// Finds the attribute columns of the segment, in (key bytes, type) order.
+priv fn plan_columns(bufs: [Shared<olly.core.RowBuf>]) -> FilePlan {
+    let ids = olly.core.interner_new()
+    let own: Vec<Vec<u32>> = []
+    let shared: Vec<Vec<u32>> = []
+    for s in bufs {
+        s.with { b =>
+            own.push([column_number(mut ids, b, c) for c in b.cols])
+            shared.push([column_number(mut ids, b, c) for c in b.group_cols])
+        }
+    }
+    // Sorted by key and then by type, because the type comes after a byte that no key holds.
+    let order: Vec<u64> = Vec.from_fn(ids.list.len()) { i => i }
+    order.sort_by { a, b => key_cmp(ids.list.entry(a), ids.list.entry(b)) }
+    let place: Vec<u32> = Vec.filled(order.len(), 0u32)
+    let attrs: Vec<Column> = []
+    for i in 0..order.len() {
+        place[order[i]] = C_ATTRS + i.to_u32()
+        let e = ids.list.entry(order[i])
+        attrs.push(Column { key: std.text.from_utf8_lossy(e[..e.len() - 1]), ty: e[e.len() - 1] })
+    }
+    for m in mut own { for c in mut m { c = place[c.to_u64()] } }
+    for m in mut shared { for c in mut m { c = place[c.to_u64()] } }
+    FilePlan { attrs, own, shared }
+}
+
+/// The number of a column in `ids`, whose entries are the key and then a byte with the type.
+priv fn column_number(mut ids: olly.core.Interner, b: olly.core.RowBuf, c: olly.core.AttrCol) -> u32 {
+    let text = std.bytes.of_str(b.keys[c.key.to_u64()])
+    text.push_byte(c.ty)
+    olly.core.intern(mut ids, text).to_u32()
+}
+
+priv fn key_cmp(a: [u8], b: [u8]) -> Ordering {
+    let c = std.bytes.cmp(a[..a.len() - 1], b[..b.len() - 1])
+    if c is .Equal { a[a.len() - 1].cmp(b[b.len() - 1]) } else { c }
+}
+
+/// Selects the rows with `lo <= ts < hi` in (ts, seq) order.
+priv fn select_rows(bufs: [Shared<olly.core.RowBuf>], lo: i64, hi: i64) -> Vec<RowRef> {
+    let first: Vec<u64> = [s.with({ b => b.base_seq }) for s in bufs]
+    let order: Vec<u64> = Vec.from_fn(bufs.len()) { i => i }
+    order.sort_by { a, b => first[a].cmp(first[b]) }
+    let refs: Vec<RowRef> = []
+    for k in order {
+        bufs[k].with { b =>
+            if b.len() == 0 || b.max_ts < lo || b.min_ts >= hi { return }
+            refs.reserve(b.len())
+            for i in 0..b.len() {
+                let ts = b.ts[i]
+                if ts >= lo && ts < hi { refs.push(RowRef { ts, seq: b.seq(i), buf: k.to_u32(), row: i.to_u32() }) }
+            }
+        }
+    }
+    let sorted = true
+    for i in 1..std.num.max(refs.len(), 1) { sorted = sorted && refs[i].ts >= refs[i - 1].ts }
+    // Batches are in seq order here and their rows in (ts, seq) order, so a stable sort by ts alone is enough.
+    if !sorted { refs.sort_by_key { r => r.ts } }
+    let ordered = true
+    for i in 1..std.num.max(refs.len(), 1) { ordered = ordered && !(refs[i].ts == refs[i - 1].ts && refs[i].seq < refs[i - 1].seq) }
+    // Only batches with overlapping seq ranges get here.
+    if !ordered { refs.sort_by { a, b => if a.ts == b.ts { a.seq.cmp(b.seq) } else { a.ts.cmp(b.ts) } } }
+    refs
+}
+
+/// Splits the rows of a row group, which are in rank order, by their batches. The places are not known yet.
+priv fn cut_pieces(sorted: [RowRef], mut piece_of: Vec<u32>, bufs: u64) -> Vec<Piece> {
+    olly.core.fill_all(mut piece_of, bufs, NOWHERE)
+    let out: Vec<Piece> = []
+    for i in 0..sorted.len() {
+        let b = sorted[i].buf.to_u64()
+        if piece_of[b] == NOWHERE {
+            piece_of[b] = out.len().to_u32()
+            out.push(Piece { buf: b, rows: [], ranks: [], places: [], place_of: [] })
+        }
+        let p = piece_of[b].to_u64()
+        out[p].rows.push(sorted[i].row)
+        out[p].ranks.push(i.to_u32())
+    }
+    out
+}
+
+/// Fills in the places, once the row of every rank is known.
+priv fn place_pieces(mut pieces: Vec<Piece>, row_of: [u32]) {
+    for p in mut pieces {
+        p.places = [row_of[r.to_u64()] for r in p.ranks]
+        let first = p.rows[0].to_u64()
+        let span = p.rows[p.rows.len() - 1].to_u64() + 1 - first
+        if span > p.rows.len() * 8 { continue }
+        p.place_of = Vec.filled(span, NOWHERE)
+        for i in 0..p.rows.len() { p.place_of[p.rows[i].to_u64() - first] = p.places[i] }
+    }
+}
+
+/// Lists the attribute columns of the pieces, those of one column of the segment side by side.
+priv fn list_columns(plan: FilePlan, pieces: Vec<Piece>) -> Vec<ColRef> {
+    let out: Vec<ColRef> = []
+    for i in 0..pieces.len() {
+        let b = pieces[i].buf
+        for k in 0..plan.own[b].len() { out.push(ColRef { col: plan.own[b][k], piece: i.to_u32(), at: k.to_u32(), shared: false }) }
+        for k in 0..plan.shared[b].len() { out.push(ColRef { col: plan.shared[b][k], piece: i.to_u32(), at: k.to_u32(), shared: true }) }
+    }
+    out.sort_by_key { c => c.col }
+    out
+}
+
+@inline
+priv fn column_at(b: olly.core.RowBuf, c: ColRef) -> view olly.core.AttrCol from { b } {
+    if c.shared { b.group_cols[c.at.to_u64()] } else { b.cols[c.at.to_u64()] }
+}
+
+/// Finds the values that column `r` of `b` has in the rows of `p`: appends the place of each to `at`, and sets
+/// `which` to their indexes in the column.
+@overflow(wrap)
+priv fn find_values(p: Piece, b: olly.core.RowBuf, r: ColRef, mut at: Vec<u32>, mut which: Vec<u32>) {
+    let n = p.rows.len()
+    let c = if r.shared { b.group_cols.get_view(r.at.to_u64()) } else { b.cols.get_view(r.at.to_u64()) }
+    let .Some(c) = c else { return }
+    which.clear()
+    which.reserve(n)
+    at.reserve(n)
+    if r.shared {
+        let val_of: Vec<u32> = Vec.filled(b.groups, NOWHERE)
+        for k in 0..c.n { val_of[if c.rows.len() == 0 { k } else { c.rows[k].to_u64() }] = k.to_u32() }
+        for i in 0..n {
+            let k = val_of[b.group_of[p.rows[i].to_u64()].to_u64()]
+            if k == NOWHERE { continue }
+            at.push(p.places[i])
+            which.push(k)
+        }
+        return
+    }
+    if c.rows.len() == 0 {
+        at.append_copy(p.places)
+        which.append_copy(p.rows)
+        return
+    }
+    let first = p.rows[0]
+    if p.place_of.len() > 0 {
+        for k in c.lower_bound(first.to_u64())..c.lower_bound(p.rows[n - 1].to_u64() + 1) {
+            let place = p.place_of[(c.rows[k] - first).to_u64()]
+            if place == NOWHERE { continue }
+            at.push(place)
+            which.push(k.to_u32())
+        }
+        return
+    }
+    for i in 0..n {
+        if c.find(p.rows[i].to_u64()) is .Some(k) {
+            at.push(p.places[i])
+            which.push(k.to_u32())
+        }
+    }
+}
+
+/// Collects a column of numbers.
+priv fn gather_nums(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, refs: [ColRef], ty: u8, rows: u64, mut g: Got) {
+    got_clear(mut g)
+    // Integers are biased, see ints.blood.
+    let flip = if ty == olly.core.T_INT { SIGN } else { 0 }
+    for r in refs {
+        let p = pieces.get_view(r.piece.to_u64())
+        let .Some(p) = p else { continue }
+        bufs[p.buf].with { b =>
+            let nums = column_at(b, r).nums.view_of()
+            find_values(p, b, r, mut g.at, mut g.which)
+            for k in g.which { g.vals.push(nums[k.to_u64()] ^ flip) }
+        }
+    }
+    settle(mut g, rows)
+}
+
+/// Collects a column of strings. True: the distinct ones are in `dict` and `g.nums` are entries of it. False:
+/// `g.nums` are indexes in `g.texts`.
+priv fn gather_strs(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, refs: [ColRef], rows: u64, mut dict: olly.core.Interner, mut g: Got) -> bool {
+    got_clear(mut g)
+    olly.core.interner_reset(mut dict, 0)
+    let known = true
+    for r in refs { known = known && bufs[pieces[r.piece.to_u64()].buf].with({ b => column_at(b, r).strs.is_dict }) }
+    let map: Vec<u32> = []
+    for r in refs {
+        let p = pieces.get_view(r.piece.to_u64())
+        let .Some(p) = p else { continue }
+        bufs[p.buf].with { b =>
+            let c = column_at(b, r)
+            find_values(p, b, r, mut g.at, mut g.which)
+            if !known {
+                for k in g.which {
+                    g.vals.push(g.texts.len())
+                    olly.core.list_push(mut g.texts, c.strs.get(k.to_u64()))
+                }
+                return
+            }
+            let ids = c.strs.ids.view_of()
+            olly.core.fill_all(mut map, c.strs.list.len(), NOWHERE)
+            for k in g.which {
+                let e = ids[k.to_u64()].to_u64()
+                if map[e] == NOWHERE { map[e] = olly.core.intern(mut dict, c.strs.list.entry(e)).to_u32() }
+                g.vals.push(map[e].to_u64())
+            }
+        }
+    }
+    settle(mut g, rows)
+    known
+}
+
+/// Collects `service` or `name` like `gather_strs`. An empty string counts as missing.
+priv fn gather_core(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, col: u32, rows: u64, mut dict: olly.core.Interner, mut g: Got) {
+    got_clear(mut g)
+    olly.core.interner_reset(mut dict, 0)
+    let map: Vec<u32> = []
+    for p in pieces {
+        bufs[p.buf].with { b =>
+            let list = if col == C_SERVICE { b.service.list.offs.view_of() } else { b.name.list.offs.view_of() }
+            let ids = if col == C_SERVICE { b.service.ids.view_of() } else { b.name.ids.view_of() }
+            let data = if col == C_SERVICE { b.service.list.data.view_of() } else { b.name.list.data.view_of() }
+            olly.core.fill_all(mut map, list.len() - 1, NOWHERE)
+            for i in 0..p.rows.len() {
+                let e = ids[p.rows[i].to_u64()].to_u64()
+                if list[e] == list[e + 1] { continue }
+                if map[e] == NOWHERE { map[e] = olly.core.intern(mut dict, data[list[e].to_u64()..list[e + 1].to_u64()]).to_u32() }
+                g.at.push(p.places[i])
+                g.vals.push(map[e].to_u64())
+            }
+        }
+    }
+    settle(mut g, rows)
+}
+
+/// Collects a column that every row has, by row: `get(batch, row)`.
+priv fn gather_each(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, rows: u64, get: (olly.core.RowBuf, u64) -> u64, mut out: Vec<u64>) {
+    olly.core.set_len(mut out, rows, 0u64)
+    for p in pieces {
+        bufs[p.buf].with { b => for i in 0..p.rows.len() { out[p.places[i].to_u64()] = get(b, p.rows[i].to_u64()) } }
+    }
+}
+
+/// The bodies of a row group as templates and variables.
+priv struct GotBody {
+    /// Rows that have a body, ascending, and the template of each.
+    rows: Vec<u32>
+    ids: Vec<u64>
+    /// Variables in row order.
+    vars: olly.core.StrList
+    /// Per row: its template or NOWHERE, its number of variables, and their bytes. The last two become where they start.
+    tid: Vec<u32>
+    count: Vec<u32>
+    bytes: Vec<u32>
+}
+
+priv fn got_body_new() -> GotBody { GotBody { rows: [], ids: [], vars: olly.core.StrList.new(), tid: [], count: [], bytes: [] } }
+
+/// Collects the bodies. The templates go to `dict`.
+@overflow(wrap)
+priv fn gather_body(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, rows: u64, mut dict: olly.core.Interner, mut g: GotBody) {
+    olly.core.interner_reset(mut dict, 0)
+    olly.core.fill_all(mut g.tid, rows, NOWHERE)
+    olly.core.fill_all(mut g.count, rows, 0u32)
+    olly.core.fill_all(mut g.bytes, rows, 0u32)
+    let map: Vec<u32> = []
+    for p in pieces {
+        bufs[p.buf].with { b =>
+            let none = b.templates.len()
+            olly.core.fill_all(mut map, none, NOWHERE)
+            for i in 0..p.rows.len() {
+                let r = p.rows[i].to_u64()
+                let e = b.template_ids[r].to_u64()
+                if e == none { continue }
+                if map[e] == NOWHERE { map[e] = olly.core.intern(mut dict, b.templates.entry(e)).to_u32() }
+                let to = p.places[i].to_u64()
+                g.tid[to] = map[e]
+                let from = b.first_var[r]
+                let end = b.first_var[r + 1]
+                g.count[to] = end - from
+                g.bytes[to] = b.vars.offs[end.to_u64()] - b.vars.offs[from.to_u64()]
+            }
+        }
+    }
+    g.rows.clear()
+    g.ids.clear()
+    let vars: u32 = 0
+    let bytes: u32 = 0
+    for r in 0..rows {
+        if g.tid[r] != NOWHERE {
+            g.rows.push(r.to_u32())
+            g.ids.push(g.tid[r].to_u64())
+        }
+        let n = g.count[r]
+        let k = g.bytes[r]
+        g.count[r] = vars
+        g.bytes[r] = bytes
+        vars += n
+        bytes += k
+    }
+    olly.core.set_len(mut g.vars.offs, vars.to_u64() + 1, 0u32)
+    g.vars.offs[0] = 0
+    g.vars.data.clear()
+    g.vars.data.resize_u8(bytes.to_u64(), 0)
+    for p in pieces {
+        bufs[p.buf].with { b =>
+            for i in 0..p.rows.len() {
+                let r = p.rows[i].to_u64()
+                let from = b.first_var[r].to_u64()
+                let end = b.first_var[r + 1].to_u64()
+                if from == end { continue }
+                let to = p.places[i].to_u64()
+                let start = b.vars.offs[from]
+                let at = g.bytes[to]
+                g.vars.data.copy_from_slice(at.to_u64(), b.vars.data, start.to_u64(), (b.vars.offs[end] - start).to_u64())
+                let k = g.count[to].to_u64()
+                for v in 1..end - from + 1 { g.vars.offs[k + v] = at + (b.vars.offs[from + v] - start) }
+            }
+        }
+    }
+}

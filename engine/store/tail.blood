@@ -19,7 +19,7 @@ priv struct Tails {
 /// A subscription holds at most this much memory in waiting rows.
 priv const TAIL_QUEUE_BYTES: u64 = 33_554_432
 
-priv fn open_tail(core: Core, move q: olly.core.Query) -> u64 fails { olly.core.QueryError } {
+priv fn open_tail(core: Core, move q: olly.core.Query) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     let patterns = olly.api.Patterns.compile(q.patterns) catch {
         olly.api.BadQuery { msg } => fail olly.core.QueryError.BadQuery(msg)
     }
@@ -92,7 +92,7 @@ priv fn close_tail(core: Core, id: u64) {
 
 /// Offers the batches in `fresh` to every subscription. Several callers may do this at once: whoever
 /// has the lock takes all that is there, so every subscription sees the rows in WAL order.
-priv fn feed_tails(core: Core) {
+priv fn feed_tails(core: Core) needs { std.sys.Fs, std.tasks.Tasks } {
     if core.fresh.with({ f => f.len_linear() == 0 }) { return }
     let dropped = core.tails.with { mut t => feed_all(core, mut t) }
     count_dropped(core, dropped)
@@ -103,36 +103,44 @@ priv fn count_dropped(core: Core, n: u64) {
 }
 
 /// Returns how many rows were dropped because a queue was full.
-priv fn feed_all(core: Core, mut t: Tails) -> u64 {
+priv fn feed_all(core: Core, mut t: Tails) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let fresh = core.fresh.with { mut f => std.mem.replace(mut f, Vec.new_linear()) }
+    let segs: Vec<Shared<olly.seg.SegFile>> = Vec.new_linear()
+    for b in fresh.view_linear() { segs.push_linear(b.seg.share()) }
     let n: u64 = 0
-    for s in mut t.subs {
-        for b in fresh.view_linear() {
-            if b.signal == s.query.signal { n += b.rows.with { r => feed_one(mut s, r, core.cfg.tail_queue) } }
-        }
-    }
+    for s in mut t.subs { n += feed_one(mut s, segs.view_linear(), core.cfg.tail_queue) }
+    segs.drain_with { move x => seg_release(move x) }
     batches_release(move fresh)
     n
 }
 
-/// Queues the matching rows of `b` and returns how many were dropped.
-priv fn feed_one(mut s: Sub, b: olly.core.RowBuf, max: u64) -> u64 {
-    let ev = olly.core.RowEval.new(s.query.keys, b)
+/// Rows built at a time for one subscription.
+priv const TAIL_STEP: u64 = 1024
+
+/// Queues the matching rows of the batches and returns how many were dropped.
+priv fn feed_one(mut s: Sub, segs: [Shared<olly.seg.SegFile>], max: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let dropped: u64 = 0
-    for i in 0..b.len() {
-        if olly.core.row_matches(ev, s.query.filter, b, i, { re, text => s.patterns.matches(re, text) }) {
+    // `names_known` checked the filter, and a batch is in memory, so reading it does not fail.
+    let found = olly.query.matching_rows(s.query, s.patterns, segs) ?? []
+    for (at, rows) in found {
+        let k: u64 = 0
+        while k < rows.len() {
             if s.queue.len() >= max || s.bytes >= TAIL_QUEUE_BYTES {
-                dropped += 1
-                continue
+                dropped += rows.len() - k
+                break
             }
-            let r = b.record(i)
-            let size = record_bytes(r)
-            if s.bytes + size > TAIL_QUEUE_BYTES {
-                dropped += 1
-            } else {
-                s.bytes += size
-                s.queue.push_back(move r)
+            let end = std.num.min(k + std.num.min(TAIL_STEP, max - s.queue.len()), rows.len())
+            let recs = segs[at].with { f => f.seg.batch_records(rows[k..end]) }
+            for r in move recs {
+                let size = record_bytes(r)
+                if s.bytes + size > TAIL_QUEUE_BYTES {
+                    dropped += 1
+                } else {
+                    s.bytes += size
+                    s.queue.push_back(move r)
+                }
             }
+            k = end
         }
     }
     s.dropped += dropped

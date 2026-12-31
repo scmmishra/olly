@@ -188,7 +188,7 @@ class Server:
             return json.load(reply)
 
     def settle(self):
-        """Waits until nothing is waiting for a flush. Returns the last stats."""
+        """Waits until nothing is waiting for a flush or a merge. Returns the last stats."""
         deadline = time.monotonic() + self.opts.settle_timeout
         quiet = 0
         while time.monotonic() < deadline:
@@ -196,7 +196,8 @@ class Server:
             stats = self.stats()
             if "frozen_generations" not in stats:
                 raise Failed("/stats has no frozen_generations, so it is unknown when the server is settled")
-            quiet = quiet + 1 if stats["frozen_generations"] == 0 else 0
+            # Older engines do not merge segments and have no such number.
+            quiet = quiet + 1 if stats["frozen_generations"] == 0 and stats.get("compaction_waiting", 0) == 0 else 0
             if quiet == 3:
                 return stats
             time.sleep(0.5)

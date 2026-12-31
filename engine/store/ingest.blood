@@ -1,10 +1,5 @@
 namespace olly.store
 
-/// Largest entry built by merging small batches of one commit group.
-priv const GROUP_ENTRY_BYTES: u64 = 8_388_608
-/// A batch of at least this size gets an entry of its own. Merging would copy it while every other
-/// ingest waits, and saves nothing.
-priv const OWN_ENTRY_BYTES: u64 = 65_536
 /// WAL bytes are handed to the file in writes of about this size.
 priv const WAL_WRITE_BYTES: u64 = 8_388_608
 /// A generation is also frozen at this many batches. It bounds the cost of a snapshot.
@@ -19,7 +14,10 @@ priv const MAX_BATCHES: u64 = 16384
 priv struct Waiting {
     ticket: u64
     signal: olly.core.Signal
-    rows: olly.core.RowBuf
+    batch: olly.seg.NewBatch
+    frame: olly.wal.Frame
+    /// Memory of both.
+    bytes: u64
     turn: Shared<std.sync.WaitFlag>
 }
 
@@ -27,8 +25,10 @@ priv struct Pending {
     next_ticket: u64
     /// Oldest first.
     items: Vec<Waiting>
-    /// Bytes of batches that are not committed yet. They count against the memory ceiling.
+    /// Memory of batches that are not committed yet, and of their WAL entries. It counts against the ceiling.
     bytes: u64
+    /// Bytes that their entries will take in the WAL file.
+    disk_bytes: u64
     /// Some caller has the lead, or is being woken to take it.
     led: bool
     /// Set before the flag of the ticket is raised.
@@ -48,21 +48,14 @@ priv struct Admitted {
     turn: Shared<std.sync.WaitFlag>
 }
 
-/// One WAL entry of a commit group.
-priv struct Planned {
-    signal: olly.core.Signal
-    rows: olly.core.RowBuf
-}
-
-/// Where a waiting batch went: rows `offset..` of `plan[entry]`.
+/// A caller of the group, and the sequence number of its first row.
 priv struct Place {
     ticket: u64
     turn: Shared<std.sync.WaitFlag>
-    entry: u64
-    offset: u64
+    first_seq: u64
 }
 
-priv fn ingest_batch(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck needs { std.sys.Fs, std.sys.Clock } fails { olly.engine.IngestError } {
+priv fn ingest_batch(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> olly.engine.IngestAck needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { olly.engine.IngestError } {
     let n = rows.len()
     if n == 0 { return olly.engine.IngestAck { rows: 0, first_seq: 0 } }
     let Admitted { ticket, lead, turn } = admit(core, signal, move rows)?
@@ -79,36 +72,39 @@ priv fn ingest_batch(core: Core, signal: olly.core.Signal, move rows: olly.core.
 priv const WAIT_NS: u64 = 1_000_000_000
 
 /// Sleeps until another caller has committed the batch, or commits it when the lead is passed on.
-priv fn follow(core: Core, ticket: u64, turn: Shared<std.sync.WaitFlag>) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+priv fn follow(core: Core, ticket: u64, turn: Shared<std.sync.WaitFlag>) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while !turn.with({ t => t.wait_timeout(WAIT_NS) }) {}
     let o = core.pending.with { mut p => p.outcomes.remove(ticket) } ?? Outcome.Lead
     if o is .Lead { lead_group(core, ticket) } else { o }
 }
 
-priv fn lead_group(core: Core, ticket: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+priv fn lead_group(core: Core, ticket: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let mine = core.writer.with { mut w => commit_group(core, mut w, ticket) }
     feed_tails(core)
     merge_small(core)
     mine
 }
 
-/// Checks the ceilings and queues the batch. Both happen under one lock, so batches that arrive
-/// together cannot all pass on the same free space.
+/// Summarises the batch, checks the ceilings and queues it. The last two happen under one lock, so batches that
+/// arrive together cannot all pass on the same free space.
 priv fn admit(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf) -> Admitted fails { olly.engine.IngestError } {
-    let bytes = rows.byte_len()
-    let max_disk = if core.cfg.evict_oldest { 0 } else { core.cfg.max_disk_bytes }
-    let largest = std.num.min(core.cfg.max_memory_bytes, olly.wal.MAX_ENTRY_BYTES / 2)
-    if bytes > largest {
-        fail olly.engine.IngestError.TooLarge("the batch holds $bytes bytes of rows and the limit is $largest: send smaller batches")
-    }
     // Segment time ranges are half-open, so this timestamp could not be flushed.
     if rows.max_ts == std.i64.MAX { fail olly.engine.IngestError.Io("a timestamp is out of range") }
+    let frame = olly.wal.Frame.of(signal, rows)
+    let disk_bytes = frame.entry_len()
+    let batch = olly.seg.NewBatch.of(signal, move rows)
+    let bytes = batch.bytes()
+    let max_disk = if core.cfg.evict_oldest { 0 } else { core.cfg.max_disk_bytes }
+    let largest = std.num.min(core.cfg.max_memory_bytes, olly.wal.MAX_ENTRY_BYTES / 2)
+    if bytes + disk_bytes > largest {
+        fail olly.engine.IngestError.TooLarge("the batch holds $bytes bytes of rows and the limit is $largest: send smaller batches")
+    }
     let r: Result<Admitted, olly.engine.IngestError> = core.pending.with { mut p =>
         let (mem, disk) = core.view.with { v => (view_mem_bytes(v), v.wal_bytes + v.seg_bytes) }
-        if max_disk > 0 && disk + p.bytes + bytes > max_disk {
+        if max_disk > 0 && disk + p.disk_bytes + disk_bytes > max_disk {
             return .Err(olly.engine.IngestError.DiskFull("the disk ceiling is reached"))
         }
-        if mem + p.bytes + bytes > core.cfg.max_memory_bytes {
+        if mem + core.compact_bytes.load(.SeqCst) + p.bytes + bytes + disk_bytes > core.cfg.max_memory_bytes {
             return .Err(olly.engine.IngestError.Busy("the memory ceiling is reached"))
         }
         let ticket = p.next_ticket
@@ -116,14 +112,15 @@ priv fn admit(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf)
         let turn = Shared.new(std.sync.WaitFlag.new())
         p.next_ticket += 1
         p.led = true
-        p.bytes += bytes
-        p.items.push_linear(Waiting { ticket, signal, rows: move rows, turn: turn.share() })
+        p.bytes += bytes + disk_bytes
+        p.disk_bytes += disk_bytes
+        p.items.push_linear(Waiting { ticket, signal, batch: move batch, frame: move frame, bytes: bytes + disk_bytes, turn: turn.share() })
         .Ok(Admitted { ticket, lead, turn: move turn })
     }
     match move r {
         .Ok(a) => a
         .Err(e) => {
-            count_refusal(core, e, bytes)
+            count_refusal(core, e, disk_bytes)
             fail e
         }
     }
@@ -142,55 +139,28 @@ priv fn count_refusal(core: Core, e: olly.engine.IngestError, bytes: u64) {
 priv fn commit_group(core: Core, mut w: Writer, ticket: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
     let items = core.pending.with { mut p => std.mem.replace(mut p.items, Vec.new_linear()) }
     let bytes: u64 = 0
-    let batches = items.len_linear()
-    for i in items.view_linear() { bytes += i.rows.byte_len() }
-    let places: Vec<Place> = Vec.new_linear()
-    let plan = plan_group(move items, mut places)
-    let r = try write_group(core, mut w, mut plan)
-    let why = if r is .Err(e) { Option<olly.engine.IngestError>.Some(count_failure(core, e, batches, bytes)) } else { Option<olly.engine.IngestError>.None }
+    let disk_bytes: u64 = 0
+    for i in items.view_linear() {
+        bytes += i.bytes
+        disk_bytes += i.frame.entry_len()
+    }
+    let r = try write_group(core, mut w, mut items)
+    let why = if r is .Err(e) { Option<olly.engine.IngestError>.Some(count_failure(core, e, items.len_linear(), disk_bytes)) } else { Option<olly.engine.IngestError>.None }
     let ok = why.is_none()
-    if ok { count_success(core, plan, batches) }
-    let first: Vec<u64> = []
+    if ok { count_success(core, items) }
+    let places: Vec<Place> = Vec.new_linear()
     let stored: Vec<Batch> = Vec.new_linear()
-    let wal_bytes: u64 = 0
-    for e in move plan {
-        let Planned { signal, rows } = move e
-        first.push(rows.base_seq)
-        if ok {
-            wal_bytes += olly.wal.entry_len(rows)
-            stored.push_linear(batch_new(signal, move rows))
-        }
+    items.drain_with { move item =>
+        let Waiting { ticket, batch, turn, .. } = move item
+        let first_seq = batch.rows.base_seq
+        places.push_linear(Place { ticket, turn: move turn, first_seq })
+        if ok { stored.push_linear(batch_new(move batch, first_seq)) }
     }
     queue_fresh(core, stored)
-    let mine = settle(core, move places, first, why, bytes, ticket, move stored, wal_bytes)
+    let mine = settle(core, move places, why, bytes, disk_bytes, ticket, move stored)
     // The rows are stored either way. A failed rotation is tried again after the next commit.
     if ok && generation_is_full(core) { rotate(core, mut w) ?? () }
     mine
-}
-
-/// Merges small batches of the same signal into shared WAL entries. Batches keep their order.
-priv fn plan_group(move items: Vec<Waiting>, mut places: Vec<Place>) -> Vec<Planned> {
-    let plan: Vec<Planned> = []
-    // Per signal: the entry that still takes rows.
-    let open: [Option<u64>; 2] = [.None, .None]
-    items.drain_with { move item =>
-        let Waiting { ticket, signal, rows, turn } = move item
-        let s = signal.index()
-        let own = rows.byte_len() >= OWN_ENTRY_BYTES
-        if !own && open[s] is .Some(e) {
-            let have = plan[e].rows.len()
-            if plan[e].rows.byte_len() + rows.byte_len() <= GROUP_ENTRY_BYTES && keys_fit(plan[e].rows, rows) {
-                append_rows(mut plan[e].rows, rows)
-                places.push_linear(Place { ticket, turn: move turn, entry: e, offset: have })
-                return
-            }
-        }
-        // Sequence numbers follow the order of the plan, so rows never move in front of this entry.
-        open[s] = if own { Option<u64>.None } else { Option<u64>.Some(plan.len()) }
-        places.push_linear(Place { ticket, turn: move turn, entry: plan.len(), offset: 0 })
-        plan.push(Planned { signal, rows: move rows })
-    }
-    plan
 }
 
 /// Makes the WAL accept entries again after a failed write or a failed rotation.
@@ -199,16 +169,17 @@ priv fn repair_wal(core: Core, mut w: Writer) needs { std.sys.Fs } fails { std.s
     if w.must_rotate { rotate(core, mut w)? }
 }
 
-/// Assigns sequence numbers, writes the entries and syncs once. On failure nothing is stored.
-priv fn write_group(core: Core, mut w: Writer, mut plan: Vec<Planned>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Assigns sequence numbers, writes the entries and syncs once. On failure nothing
+/// is stored.
+priv fn write_group(core: Core, mut w: Writer, mut items: Vec<Waiting>) needs { std.sys.Fs } fails { std.sys.IoError } {
     repair_wal(core, mut w)?
     // A failed group burns its numbers. Its entries may still be on disk when the rollback fails too,
     // so reusing the numbers could give two rows the same one.
-    for e in mut plan {
-        e.rows.base_seq = w.next_seq
-        w.next_seq += e.rows.len()
+    for i in 0..items.len_linear() {
+        items[i].batch.rows.base_seq = w.next_seq
+        w.next_seq += items[i].batch.rows.len()
     }
-    let r = try write_entries(core, mut w.wal, plan)
+    let r = try write_entries(core, mut w.wal, items)
     if r is .Err(e) {
         // When this fails the file stays marked as broken, and the next commit tries again.
         w.wal.rollback() ?? ()
@@ -216,9 +187,9 @@ priv fn write_group(core: Core, mut w: Writer, mut plan: Vec<Planned>) needs { s
     }
 }
 
-priv fn write_entries(core: Core, mut wal: olly.wal.Wal, plan: Vec<Planned>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for e in plan {
-        wal.append(e.signal, e.rows)
+priv fn write_entries(core: Core, mut wal: olly.wal.Wal, items: Vec<Waiting>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in items.view_linear() {
+        wal.append(e.batch.rows.base_seq, e.frame)
         if wal.buffered() >= WAL_WRITE_BYTES { wal.write()? }
     }
     if wal.buffered() > 0 { wal.write()? }
@@ -247,17 +218,17 @@ priv fn count_failure(core: Core, e: std.sys.IoError, batches: u64, bytes: u64) 
     if full { olly.engine.IngestError.DiskFull("no space left: $why") } else { olly.engine.IngestError.Io(why) }
 }
 
-priv fn count_success(core: Core, plan: Vec<Planned>, batches: u64) {
+priv fn count_success(core: Core, items: Vec<Waiting>) {
     core.failed_write.store(0, .SeqCst)
     core.needs_room.store(0, .SeqCst)
     core.counters.with { mut c =>
         c.wal_syncs += 1
-        c.ingest_batches += batches
-        for e in plan {
-            c.ingest_bytes += e.rows.byte_len()
+        c.ingest_batches += items.len_linear()
+        for e in items.view_linear() {
+            c.ingest_bytes += e.frame.entry_len()
             match e.signal {
-                .Logs => c.ingest_rows_logs += e.rows.len()
-                .Traces => c.ingest_rows_traces += e.rows.len()
+                .Logs => c.ingest_rows_logs += e.batch.rows.len()
+                .Traces => c.ingest_rows_traces += e.batch.rows.len()
             }
         }
     }
@@ -266,19 +237,20 @@ priv fn count_success(core: Core, plan: Vec<Planned>, batches: u64) {
 /// Makes `stored` visible, gives every caller of the group its result, passes the lead on, and returns
 /// the result of `ticket`. `stored` is empty when the group failed.
 priv fn settle(
-    core: Core, move places: Vec<Place>, first: Vec<u64>, why: Option<olly.engine.IngestError>, bytes: u64, ticket: u64,
-    move stored: Vec<Batch>, wal_bytes: u64,
+    core: Core, move places: Vec<Place>, why: Option<olly.engine.IngestError>, bytes: u64, disk_bytes: u64, ticket: u64,
+    move stored: Vec<Batch>,
 ) -> Outcome needs { std.sys.Clock } {
     let mine = Outcome.Lead
     let now = std.sys.Clock.now()
     let next = core.pending.with { mut p =>
-        core.view.with { mut v => append_batches(mut v, move stored, wal_bytes, now) }
+        core.view.with { mut v => append_batches(mut v, move stored, if why.is_none() { disk_bytes } else { 0 }, now) }
         p.bytes -= bytes
+        p.disk_bytes -= disk_bytes
         for x in places.view_linear() {
             let o = if why is .Some(e) {
                 Outcome.Failed { why: e.clone() }
             } else {
-                Outcome.Stored { first_seq: first[x.entry] + x.offset }
+                Outcome.Stored { first_seq: x.first_seq }
             }
             if x.ticket == ticket { mine = o } else { p.outcomes.insert(x.ticket, o) }
         }

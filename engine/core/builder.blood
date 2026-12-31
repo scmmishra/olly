@@ -1,0 +1,566 @@
+namespace olly.core
+
+// Building a batch. Rows come in any order. `finish` puts them in (ts, seq) order.
+
+/// Largest number of distinct attribute keys in one batch.
+pub const MAX_KEYS: u64 = 65535
+
+priv const NO_COL: u32 = 0xFFFF_FFFF
+
+/// The columns of one attribute key, by type.
+@derive(Copy)
+priv struct KeyCols {
+    cols: [u32; 4]
+    /// 1 + the last row, or group, that has the key.
+    seen: u32
+}
+
+priv const NO_COLS: KeyCols = KeyCols { cols: [NO_COL; 4], seen: 0 }
+
+/// A column being built. The distinct strings are in `dict`, or once it is plain, all strings in `col.strs.list`.
+priv struct ColBuild {
+    col: AttrCol
+    dict: Interner
+}
+
+/// The attribute columns of the rows, or those of the groups.
+priv struct ColSet {
+    cols: Vec<ColBuild>
+    by_key: Vec<KeyCols>
+}
+
+/// Per row: `begin`, then any `attr_*` calls, then `end`. When several rows share attributes: `group_start`, the
+/// `group_*` calls, then the rows of that group.
+pub struct RowBuilder {
+    priv buf: RowBuf
+    priv ids: Map<Vec<u8>, u16>
+    /// The key that came after each key last time. Rows mostly repeat the keys of the row before.
+    priv next_key: Vec<u16>
+    priv last_key: u64
+    priv own: ColSet
+    priv shared: ColSet
+    priv services: Interner
+    priv names: Interner
+    priv templates: Interner
+    priv tmpl: Vec<u8>
+    priv map: ByteMap
+    /// Bytes of the strings so far.
+    priv text_bytes: u64
+}
+
+priv fn col_set_new() -> ColSet { ColSet { cols: [], by_key: [] } }
+
+pub fn RowBuilder.new() -> RowBuilder {
+    RowBuilder {
+        buf: RowBuf.new(), ids: Map.new(), next_key: [], last_key: 0, own: col_set_new(), shared: col_set_new()
+        services: interner_new(), names: interner_new(), templates: interner_new(), tmpl: [], map: ByteMap {}, text_bytes: 0
+    }
+}
+
+pub fn RowBuilder.len(rb: RowBuilder) -> u64 { rb.buf.ts.len() }
+
+/// Bytes of the strings in the builder. Offsets into them are u32, so callers must keep this below 4 GiB.
+pub fn RowBuilder.text_bytes(rb: RowBuilder) -> u64 { rb.text_bytes }
+
+/// The number of an attribute key in this batch. `.None` when the batch already has `MAX_KEYS` others.
+pub fn RowBuilder.try_key(mut rb: RowBuilder, key: [u8]) -> Option<u16> {
+    let n = rb.buf.keys.len()
+    if rb.last_key < rb.next_key.len() {
+        let guess = rb.next_key[rb.last_key]
+        if guess < n {
+            let have: [u8] = rb.buf.keys[guess.to_u64()]
+            if have.eq(key) {
+                rb.last_key = guess.to_u64()
+                return .Some(guess)
+            }
+        }
+    }
+    let id = n.to_u16()
+    if rb.ids.index_of_slice_opt(key) is .Some(at) {
+        id = rb.ids.values_view()[at]
+    } else {
+        if n >= MAX_KEYS { return .None }
+        rb.ids.insert(key.to_vec(), id)
+        rb.buf.keys.push(std.text.from_utf8_lossy(key))
+        rb.next_key.push(0)
+        rb.own.by_key.push(NO_COLS)
+        rb.shared.by_key.push(NO_COLS)
+    }
+    if rb.last_key < rb.next_key.len() { rb.next_key[rb.last_key] = id }
+    rb.last_key = id.to_u64()
+    .Some(id)
+}
+
+/// Like `try_key`, for callers that use few keys. Past `MAX_KEYS` it answers the last one, which belongs to another key.
+pub fn RowBuilder.key(mut rb: RowBuilder, key: [u8]) -> u16 { rb.try_key(key) ?? (MAX_KEYS - 1).to_u16() }
+
+/// Length to keep of a `service` or `name` value: at most 65535 bytes, never splitting a UTF-8 character.
+priv fn cut_len(s: [u8]) -> u64 { if s.len() <= 65535 { s.len() } else { std.bytes.utf8_safe_prefix_len(s, 65535) } }
+
+pub fn RowBuilder.has_groups(rb: RowBuilder) -> bool { rb.buf.groups > 0 }
+
+/// Starts a new group. The rows from here on belong to it.
+pub fn RowBuilder.group_start(mut rb: RowBuilder) {
+    // Rows without a group get one without attributes.
+    if rb.buf.groups == 0 && rb.len() > 0 { rb.buf.groups = 1 }
+    if rb.buf.group_of.len() < rb.len() { set_len(mut rb.buf.group_of, rb.len(), 0u32) }
+    rb.buf.groups += 1
+}
+
+/// Appends the id of a new row, which is `n` bytes, or empty.
+@inline
+priv fn push_id(mut ids: Vec<u8>, id: [u8], n: u64, row: u64) {
+    if id.len() != n {
+        if ids.len() > 0 { ids.resize_u8((row + 1) * n, 0) }
+        return
+    }
+    if ids.len() < row * n { ids.resize_u8(row * n, 0) }
+    ids.push_bytes(id)
+}
+
+/// Appends a value to a column that stays empty while all values are 0.
+@inline
+priv fn push_num<T: std.Copy + std.Eq>(mut v: Vec<T>, x: T, zero: T, row: u64) {
+    if v.len() == 0 {
+        if x == zero { return }
+        set_len(mut v, row, zero)
+    }
+    v.push(x)
+}
+
+/// Starts a row. `trace` is 16 bytes or empty; `span` and `parent` are 8 bytes or empty. An id of zeros counts as
+/// missing. `service` and `name` are cut at 65535 bytes.
+pub fn RowBuilder.begin(
+    mut rb: RowBuilder, ts: i64, dur: i64, num1: u8, num2: u8,
+    trace: [u8], span: [u8], parent: [u8], service: [u8], name: [u8], body: [u8],
+) {
+    let row = rb.len()
+    rb.buf.ts.push(ts)
+    push_num(mut rb.buf.dur, dur, 0, row)
+    push_num(mut rb.buf.num1, num1, 0, row)
+    push_num(mut rb.buf.num2, num2, 0, row)
+    push_id(mut rb.buf.trace, trace, 16, row)
+    push_id(mut rb.buf.span, span, 8, row)
+    push_id(mut rb.buf.parent, parent, 8, row)
+    push_core(mut rb.services, mut rb.buf.service.ids, service[..cut_len(service)])
+    push_core(mut rb.names, mut rb.buf.name.ids, name[..cut_len(name)])
+    push_body(mut rb, body)
+    if rb.buf.groups > 0 { rb.buf.group_of.push((rb.buf.groups - 1).to_u32()) }
+    rb.text_bytes += body.len()
+}
+
+/// Appends a service or a name. Often it is the one of the row before.
+@inline
+priv fn push_core(mut t: Interner, mut ids: Vec<u32>, s: [u8]) {
+    if ids.len() > 0 {
+        let last = ids[ids.len() - 1]
+        if t.list.entry(last.to_u64()).eq(s) {
+            ids.push(last)
+            return
+        }
+    }
+    ids.push(intern(mut t, s).to_u32())
+}
+
+/// Stands for "no body" until the number of templates is known.
+priv const NO_BODY: u32 = 0xFFFF_FFFF
+
+priv fn push_body(mut rb: RowBuilder, body: [u8]) {
+    if body.len() == 0 {
+        rb.buf.template_ids.push(NO_BODY)
+        return
+    }
+    let vars = rb.buf.vars.offs.len()
+    if !split_body(body, mut rb.map, mut rb.tmpl, mut rb.buf.vars) {
+        // Not UTF-8, which no decoder lets through.
+        rb.buf.vars.offs.truncate(vars)
+        rb.buf.vars.data.truncate(rb.buf.vars.offs[vars - 1].to_u64())
+        let _ = split_body(std.text.from_utf8_lossy(body), mut rb.map, mut rb.tmpl, mut rb.buf.vars)
+    }
+    rb.buf.template_ids.push(intern(mut rb.templates, rb.tmpl).to_u32())
+}
+
+/// The column of (`key`, `ty`) for a new value at `row`, or `.None` when `row` has the key already: the first
+/// value wins.
+@inline
+priv fn ColSet.place(mut s: ColSet, key: u16, ty: u8, row: u64) -> Option<u64> {
+    let k = key.to_u64()
+    if s.by_key[k].seen == row.to_u32() + 1 { return .None }
+    s.by_key[k].seen = row.to_u32() + 1
+    let c = s.by_key[k].cols[ty.to_u64()]
+    if c == NO_COL {
+        c = s.cols.len().to_u32()
+        s.by_key[k].cols[ty.to_u64()] = c
+        s.cols.push(ColBuild { col: AttrCol { key, ty, strs: Strs.new() }, dict: interner_new() })
+    }
+    let at = c.to_u64()
+    s.cols[at].col.rows.push(row.to_u32())
+    .Some(at)
+}
+
+/// A dictionary column becomes plain when it has this many values, or twice, four times, ... as many, and more than
+/// three quarters of them differ.
+priv const CHECK_VALUES: u64 = 1024
+
+@inline
+priv fn ColSet.add_str(mut s: ColSet, key: u16, row: u64, v: [u8]) {
+    let .Some(at) = s.place(key, T_STR, row) else { return }
+    if !s.cols[at].col.strs.is_dict {
+        list_push(mut s.cols[at].col.strs.list, v)
+        return
+    }
+    let e = intern(mut s.cols[at].dict, v).to_u32()
+    s.cols[at].col.strs.ids.push(e)
+    let n = s.cols[at].col.strs.ids.len()
+    if n >= CHECK_VALUES && n & (n - 1) == 0 && s.cols[at].dict.list.len() * 4 > n * 3 { make_plain(mut s.cols[at]) }
+}
+
+priv fn make_plain(mut c: ColBuild) {
+    for id in c.col.strs.ids { list_push(mut c.col.strs.list, c.dict.list.entry(id.to_u64())) }
+    c.col.strs.is_dict = false
+    c.col.strs.ids = []
+    c.dict = interner_new()
+}
+
+@inline
+priv fn ColSet.add_num(mut s: ColSet, key: u16, ty: u8, row: u64, x: u64) {
+    if s.place(key, ty, row) is .Some(at) { s.cols[at].col.nums.push(x) }
+}
+
+/// True when the group of the current row has the key. Its value comes first, so it wins.
+@inline
+priv fn in_group(rb: RowBuilder, key: u16) -> bool { rb.buf.groups > 0 && rb.shared.by_key[key.to_u64()].seen == rb.buf.groups }
+
+pub fn RowBuilder.attr_str(mut rb: RowBuilder, key: u16, v: [u8]) {
+    rb.text_bytes += v.len()
+    if !in_group(rb, key) { rb.own.add_str(key, rb.buf.ts.len() - 1, v) }
+}
+
+/// An attribute that is not a string, with its value as in `AttrCol.nums`.
+pub fn RowBuilder.attr_num(mut rb: RowBuilder, key: u16, ty: u8, bits: u64) {
+    if !in_group(rb, key) { rb.own.add_num(key, ty, rb.buf.ts.len() - 1, bits) }
+}
+
+pub fn RowBuilder.attr_int(mut rb: RowBuilder, key: u16, v: i64) { rb.attr_num(key, T_INT, v.to_u64()) }
+
+pub fn RowBuilder.attr_f64(mut rb: RowBuilder, key: u16, v: f64) { rb.attr_num(key, T_FLOAT, std.f64.to_bits(v)) }
+
+pub fn RowBuilder.attr_bool(mut rb: RowBuilder, key: u16, v: bool) { rb.attr_num(key, T_BOOL, if v { 1 } else { 0 }) }
+
+/// Adds an attribute to the group that `group_start` started.
+pub fn RowBuilder.group_str(mut rb: RowBuilder, key: u16, v: [u8]) {
+    rb.text_bytes += v.len()
+    rb.shared.add_str(key, rb.buf.groups - 1, v)
+}
+
+/// See `attr_num`.
+pub fn RowBuilder.group_num(mut rb: RowBuilder, key: u16, ty: u8, bits: u64) { rb.shared.add_num(key, ty, rb.buf.groups - 1, bits) }
+
+/// Ends a row.
+@inline
+pub fn RowBuilder.end(mut rb: RowBuilder) { rb.last_key = 0 }
+
+/// Appends a decoded record. For tests and tools; decoders write fields directly.
+/// An attribute whose key does not fit (`MAX_KEYS`) is left out.
+pub fn RowBuilder.push_record(mut rb: RowBuilder, r: Record) {
+    rb.begin(r.ts, r.dur, r.num1, r.num2, r.trace_id, r.span_id, r.parent_id, r.service, r.name, r.body)
+    for a in r.attrs {
+        if rb.try_key(a.key) is .Some(k) {
+            match a.val {
+                .Str(s) => rb.attr_str(k, s)
+                .Int(v) => rb.attr_int(k, v)
+                .Float(v) => rb.attr_f64(k, v)
+                .Bool(v) => rb.attr_bool(k, v)
+            }
+        }
+    }
+    rb.end()
+}
+
+/// Appends the rows of a finished batch. Its sequence numbers follow those of the rows in the builder. Together
+/// they must not have more than `MAX_KEYS` keys.
+pub fn RowBuilder.append(mut rb: RowBuilder, b: RowBuf) {
+    let shift = rb.len()
+    let n = b.len()
+    if n == 0 { return }
+    if b.seqs.len() > 0 && rb.buf.seqs.len() < shift { for i in rb.buf.seqs.len()..shift { rb.buf.seqs.push(i.to_u32()) } }
+    if rb.buf.seqs.len() > 0 || b.seqs.len() > 0 { for i in 0..n { rb.buf.seqs.push((shift + (if b.seqs.len() == 0 { i } else { b.seqs[i].to_u64() })).to_u32()) } }
+    rb.buf.ts.append_copy(b.ts)
+    append_nums(mut rb.buf.dur, b.dur, 0, shift, n)
+    append_nums(mut rb.buf.num1, b.num1, 0, shift, n)
+    append_nums(mut rb.buf.num2, b.num2, 0, shift, n)
+    append_nums(mut rb.buf.trace, b.trace, 0, shift * 16, n * 16)
+    append_nums(mut rb.buf.span, b.span, 0, shift * 8, n * 8)
+    append_nums(mut rb.buf.parent, b.parent, 0, shift * 8, n * 8)
+    append_ids(mut rb.services, mut rb.buf.service.ids, b.service)
+    append_ids(mut rb.names, mut rb.buf.name.ids, b.name)
+    let templates: Vec<u32> = Vec.from_fn(b.templates.len()) { e => intern(mut rb.templates, b.templates.entry(e)).to_u32() }
+    templates.push(NO_BODY)
+    for e in b.template_ids { rb.buf.template_ids.push(templates[e.to_u64()]) }
+    list_append(mut rb.buf.vars, b.vars)
+    let keys: Vec<u16> = [rb.key(k) for k in b.keys]
+    if b.groups > 0 || rb.buf.groups > 0 {
+        if rb.buf.groups == 0 && shift > 0 { rb.buf.groups = 1 }
+        set_len(mut rb.buf.group_of, shift, 0u32)
+        let first = rb.buf.groups
+        if b.groups == 0 { set_len(mut rb.buf.group_of, shift + n, first.to_u32()) }
+        for g in b.group_of { rb.buf.group_of.push(first.to_u32() + g) }
+        for c in b.group_cols { append_col(mut rb.shared, c, keys[c.key.to_u64()], first, b.groups) }
+        rb.buf.groups += std.num.max(b.groups, 1)
+    }
+    for c in b.cols { append_col(mut rb.own, c, keys[c.key.to_u64()], shift, n) }
+    rb.text_bytes += b.vars.data.len()
+    rb.last_key = 0
+}
+
+priv fn append_nums<T: std.Copy>(mut v: Vec<T>, more: Vec<T>, zero: T, have: u64, n: u64) {
+    if more.len() == 0 {
+        if v.len() > 0 { set_len(mut v, have + n, zero) }
+        return
+    }
+    set_len(mut v, have, zero)
+    v.append_copy(more)
+}
+
+priv fn append_ids(mut t: Interner, mut ids: Vec<u32>, from: Strs) {
+    let map: Vec<u32> = Vec.from_fn(from.list.len()) { e => intern(mut t, from.list.entry(e)).to_u32() }
+    for id in from.ids { ids.push(map[id.to_u64()]) }
+}
+
+/// Appends a column of a batch with `n` rows, whose row 0 is row `shift` here.
+priv fn append_col(mut s: ColSet, c: AttrCol, key: u16, shift: u64, n: u64) {
+    // The first row stands for all of them: no row has a key twice in a finished batch.
+    let first = if c.rows.len() == 0 { 0 } else { c.rows[0].to_u64() }
+    let .Some(at) = s.place(key, c.ty, shift + first) else {
+        return
+    }
+    if c.rows.len() == 0 {
+        for i in 1..n { s.cols[at].col.rows.push((shift + i).to_u32()) }
+    } else {
+        for r in c.rows[1..] { s.cols[at].col.rows.push(shift.to_u32() + r) }
+    }
+    if c.ty != T_STR {
+        s.cols[at].col.nums.append_copy(c.nums)
+        return
+    }
+    if s.cols[at].col.strs.is_dict && !c.strs.is_dict { make_plain(mut s.cols[at]) }
+    if s.cols[at].col.strs.is_dict {
+        append_ids(mut s.cols[at].dict, mut s.cols[at].col.strs.ids, c.strs)
+    } else {
+        for k in 0..c.n { list_push(mut s.cols[at].col.strs.list, c.strs.get(k)) }
+    }
+}
+
+// ---- finishing ----
+
+/// The batch, with its rows in (ts, seq) order.
+pub fn RowBuilder.finish(move rb: RowBuilder) -> RowBuf {
+    let RowBuilder { buf, own, shared, services, names, templates, .. } = move rb
+    let rows = buf.ts.len()
+    buf.service.list = services.list
+    buf.name.list = names.list
+    buf.templates = templates.list
+    let none = buf.templates.len().to_u32()
+    for e in mut buf.template_ids { if e == NO_BODY { e = none } }
+    buf.cols = finish_cols(move own, buf.keys, rows)
+    buf.group_cols = finish_cols(move shared, buf.keys, buf.groups)
+    let ascending = true
+    for i in 1..std.num.max(rows, 1) { ascending = ascending && buf.ts[i - 1] <= buf.ts[i] }
+    if !ascending {
+        // Rows are in seq order inside equal times, except when batches were appended.
+        let order: Vec<u32> = Vec.from_fn(rows) { i => i.to_u32() }
+        order.sort_by_key { i => buf.ts[i.to_u64()] }
+        buf = reordered(buf, order)
+    }
+    if rows > 0 {
+        buf.min_ts = buf.ts[0]
+        buf.max_ts = buf.ts[rows - 1]
+    }
+    derive(mut buf)
+    trim(mut buf)
+    buf
+}
+
+/// Fills the fields that follow from the others.
+pub fn derive(mut b: RowBuf) {
+    if b.first_var.len() != b.len() + 1 { b.first_var = first_vars(b.templates, b.template_ids) }
+    find_kinds(mut b)
+}
+
+priv fn finish_cols(move s: ColSet, keys: [str], rows: u64) -> Vec<AttrCol> {
+    let ColSet { cols, .. } = move s
+    let out: Vec<AttrCol> = []
+    for b in move cols {
+        let ColBuild { col, dict } = move b
+        col.n = col.rows.len()
+        if col.n == rows { col.rows = [] }
+        if col.strs.is_dict { col.strs.list = dict.list }
+        out.push(col)
+    }
+    out.sort_by { a, b =>
+        let c = std.bytes.cmp(keys[a.key.to_u64()], keys[b.key.to_u64()])
+        if c is .Equal { a.ty.cmp(b.ty) } else { c }
+    }
+    out
+}
+
+/// Gives back memory that growing left unused, where that is much.
+priv fn trim(mut b: RowBuf) {
+    trim_vec(mut b.ts)
+    trim_vec(mut b.seqs)
+    trim_vec(mut b.dur)
+    trim_vec(mut b.num1)
+    trim_vec(mut b.num2)
+    trim_vec(mut b.trace)
+    trim_vec(mut b.span)
+    trim_vec(mut b.parent)
+    trim_vec(mut b.template_ids)
+    trim_vec(mut b.group_of)
+    trim_strs(mut b.service)
+    trim_strs(mut b.name)
+    trim_vec(mut b.vars.data)
+    trim_vec(mut b.vars.offs)
+    trim_vec(mut b.templates.data)
+    trim_vec(mut b.templates.offs)
+    for c in mut b.cols { trim_col(mut c) }
+    for c in mut b.group_cols { trim_col(mut c) }
+}
+
+priv fn trim_col(mut c: AttrCol) {
+    trim_vec(mut c.rows)
+    trim_vec(mut c.nums)
+    trim_strs(mut c.strs)
+}
+
+priv fn trim_strs(mut s: Strs) {
+    trim_vec(mut s.ids)
+    trim_vec(mut s.list.data)
+    trim_vec(mut s.list.offs)
+}
+
+priv fn trim_vec<T: std.Copy>(mut v: Vec<T>) {
+    if v.cap() <= v.len() + v.len() / 8 + 8 { return }
+    let exact: Vec<T> = Vec.with_capacity(v.len())
+    exact.append_copy(v)
+    v = exact
+}
+
+/// Numbers the different (service, name, num1) of the rows.
+@overflow(wrap)
+priv fn find_kinds(mut b: RowBuf) {
+    // Open addressing table of kind + 1.
+    let table: [u16; 1024] = [0; 1024]
+    b.kinds.clear()
+    b.kind_of.clear()
+    b.kind_of.reserve(b.len())
+    let last: u64 = std.u64.MAX
+    let kind: u64 = 0
+    for i in 0..b.len() {
+        let num1: u8 = if b.num1.len() == 0 { 0 } else { b.num1[i] }
+        let s = b.service.ids[i]
+        let n = b.name.ids[i]
+        let key = std.hash.mix64((s.to_u64() << 32 | n.to_u64()) * 0x9E37_79B9_7F4A_7C15 + num1.to_u64())
+        if key != last || i == 0 {
+            last = key
+            let at = key & 1023
+            loop {
+                let k = table[at].to_u64()
+                if k == 0 {
+                    if b.kinds.len() == MAX_KINDS {
+                        b.kinds.clear()
+                        b.kind_of.clear()
+                        return
+                    }
+                    b.kinds.push(Kind { service: s, name: n, num1, rows: 0 })
+                    table[at] = b.kinds.len().to_u16()
+                    kind = b.kinds.len() - 1
+                    break
+                }
+                let x = b.kinds[k - 1]
+                if x.service == s && x.name == n && x.num1 == num1 {
+                    kind = k - 1
+                    break
+                }
+                at = (at + 1) & 1023
+            }
+        }
+        b.kinds[kind].rows += 1
+        b.kind_of.push(kind.to_u8())
+    }
+}
+
+/// The rows of `b` in another order: row `i` of the result is row `order[i]`.
+priv fn reordered(b: RowBuf, order: [u32]) -> RowBuf {
+    let place: Vec<u32> = Vec.filled(order.len(), 0u32)
+    for i in 0..order.len() { place[order[i].to_u64()] = i.to_u32() }
+    let first = first_vars(b.templates, b.template_ids)
+    let vars = StrList.new()
+    vars.data.reserve_u8(b.vars.data.len())
+    vars.offs.reserve(b.vars.len())
+    // Few rows are out of place, so most of the time many rows are copied at once.
+    let i: u64 = 0
+    while i < order.len() {
+        let from = order[i].to_u64()
+        let to = from + 1
+        i += 1
+        while i < order.len() && order[i].to_u64() == to {
+            to += 1
+            i += 1
+        }
+        list_append_range(mut vars, b.vars, first[from].to_u64(), first[to].to_u64())
+    }
+    RowBuf {
+        base_seq: b.base_seq
+        ts: picked(b.ts, order)
+        seqs: if b.seqs.len() == 0 { order.to_vec() } else { picked(b.seqs, order) }
+        dur: picked(b.dur, order)
+        num1: picked(b.num1, order)
+        num2: picked(b.num2, order)
+        trace: picked_ids(b.trace, 16, order)
+        span: picked_ids(b.span, 8, order)
+        parent: picked_ids(b.parent, 8, order)
+        service: Strs { ids: picked(b.service.ids, order), list: b.service.list.clone() }
+        name: Strs { ids: picked(b.name.ids, order), list: b.name.list.clone() }
+        templates: b.templates.clone()
+        template_ids: picked(b.template_ids, order)
+        vars
+        keys: b.keys.clone()
+        cols: [reordered_col(c, order, place) for c in b.cols]
+        groups: b.groups
+        group_of: picked(b.group_of, order)
+        group_cols: b.group_cols.clone()
+    }
+}
+
+priv fn picked<T: std.Copy + std.Clone>(v: Vec<T>, order: [u32]) -> Vec<T> {
+    let out: Vec<T> = []
+    if v.len() == 0 { return out }
+    out.reserve(order.len())
+    for i in order { out.push(v[i.to_u64()].clone()) }
+    out
+}
+
+priv fn picked_ids(v: Vec<u8>, n: u64, order: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if v.len() > 0 { for i in order { out.push_bytes(v[i.to_u64() * n..(i.to_u64() + 1) * n]) } }
+    out
+}
+
+priv fn reordered_col(c: AttrCol, order: [u32], place: [u32]) -> AttrCol {
+    // Which value comes at each place.
+    let from: Vec<u32> = []
+    let rows: Vec<u32> = []
+    if c.rows.len() == 0 {
+        from = order.to_vec()
+    } else {
+        let to: Vec<u64> = Vec.from_fn(c.rows.len()) { k => (place[c.rows[k].to_u64()].to_u64() << 32) | k }
+        to.sort_u64()
+        for x in to {
+            rows.push((x >> 32).to_u32())
+            from.push((x & 0xFFFF_FFFF).to_u32())
+        }
+    }
+    let strs = Strs { is_dict: c.strs.is_dict, ids: picked(c.strs.ids, from), list: StrList.new() }
+    if c.strs.is_dict { strs.list = c.strs.list.clone() } else { for k in from { list_push(mut strs.list, c.strs.list.entry(k.to_u64())) } }
+    AttrCol { key: c.key, ty: c.ty, n: c.n, rows, nums: picked(c.nums, from), strs }
+}

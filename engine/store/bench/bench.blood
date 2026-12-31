@@ -3,6 +3,7 @@ namespace olly.store.bench
 // Measures durable ingest on the real filesystem, in new directories below the one it is given. Build
 // and run:
 //   blood build olly.store.bench.main -o build/storebench && build/storebench build/scratch
+// With the second argument `stages` it measures what a row costs in each step from request to segment instead.
 
 /// Every shape runs this often, and the table shows each run.
 priv const ROUNDS: u64 = 5
@@ -117,11 +118,65 @@ priv fn tick_until(done: Atomic<bool>) needs { olly.store.Store, std.tasks.Tasks
     }
 }
 
+priv const STAGE_ROWS: u64 = 5000
+priv const STAGE_BATCHES: u64 = 100
+
+/// Prints the CPU time per row of every step, on one thread, for the rows of the benchmark generator.
+priv fn stages(dir: str, sig: olly.core.Signal) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rows = STAGE_ROWS * STAGE_BATCHES
+    let start: i64 = 1_767_139_200_000_000_000
+    let span: i64 = rows.to_i64() * 25_920_000
+    let g = olly.bench.Gen.new(1, olly.bench.GenConfig { rows, start_ts: start, span_ns: span, span_rows: rows })
+    let lim = olly.otlp.Limits { now_ns: start, lookback_ns: 2 * span }
+    let enc = olly.bench.Encoder.new()
+    let took: [u64; 4] = [0; 4]
+    let frames: u64 = 0
+    let memory: u64 = 0
+    let all: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
+    for b in 0..STAGE_BATCHES {
+        let body = std.bytes.Bytes.new()
+        g.encode(sig, olly.bench.Format.Proto, b * STAGE_ROWS, STAGE_ROWS, mut enc, mut body)
+        let t0 = std.perf.now_ns()
+        let rb = olly.core.RowBuilder.new()
+        let _ = if sig is .Logs { try olly.otlp.decode_logs_proto(body, lim, mut rb) } else { try olly.otlp.decode_traces_proto(body, lim, mut rb) }
+        let r = rb.finish()
+        let t1 = std.perf.now_ns()
+        let f = olly.wal.Frame.of(sig, r)
+        let t2 = std.perf.now_ns()
+        let batch = olly.seg.NewBatch.of(sig, move r)
+        let t3 = std.perf.now_ns()
+        took[0] += t1 - t0
+        took[1] += t2 - t1
+        took[2] += t3 - t2
+        frames += f.entry_len()
+        memory += batch.bytes()
+        batch.rows.base_seq = b * STAGE_ROWS
+        all.push_linear(Shared.new(batch.rows.clone()))
+    }
+    let t = std.perf.now_ns()
+    let path = std.path.join(dir, "stages.seg")
+    let st = try olly.seg.write_segment(path, sig, 1, all.view_linear(), std.i64.MIN, std.i64.MAX)
+    took[3] = std.perf.now_ns() - t
+    all.drain_with { move b => b.release() }
+    std.sys.Fs.remove(path)?
+    let us = [x.to_f64() / rows.to_f64() / 1000.0 for x in took]
+    std.sys.Stdio.eprintln("${sig.name()}: decode ${us[0]} us, WAL frame ${us[1]} us, summary ${us[2]} us, segment ${us[3]} us per row; WAL ${frames / rows} B, memory ${memory / rows} B, file ${st?.file_bytes.to_f64() / rows.to_f64()} B per row")
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
+        if args.len() >= 2 && args[1] == "stages" {
+            // A third argument names the only signal to measure.
+            let sigs: Vec<olly.core.Signal> = if args.len() > 2 && olly.core.Signal.parse(args[2]) is .Some(one) { [one] } else { [.Logs, .Traces] }
+            std.sys.Fs.make_dir_all(args[0])?
+            provide { std.tasks.Tasks.Deterministic } {
+                for _ in 0..3 { for sig in sigs { stages(args[0], sig)? } }
+            }
+            return 0
+        }
         if args.len() != 1 {
-            std.sys.Stdio.eprintln("usage: storebench SCRATCH_DIR")
+            std.sys.Stdio.eprintln("usage: storebench SCRATCH_DIR [stages [logs | traces]]")
             return 2
         }
         std.sys.Fs.make_dir_all(args[0])?

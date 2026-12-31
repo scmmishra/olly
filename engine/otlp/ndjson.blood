@@ -53,7 +53,8 @@ priv fn is_blank(line: [u8]) -> bool {
 priv fn ndjson_line(
     line: [u8], now_ns: i64, mut b: Batch, mut t: Texts, mut rb: olly.core.RowBuilder,
 ) fails { std.json.Bad, Reject } {
-    start_resource(mut b)
+    // Lines have no groups, only a service of their own.
+    b.service.clear()
     reset_attrs(mut b.rec)
     clear_texts(mut t)
     b.key.clear()
@@ -62,7 +63,7 @@ priv fn ndjson_line(
     ndjson_object(mut p, 1, mut l, mut b, mut t, mut rb)?
     if !p.at_end() { fail Reject { msg: "text after the JSON object" } }
     let h = Head { ts: l.ts ?? now_ns, num1: l.number ?? severity_of_text(t.name) }
-    commit(mut b, mut rb, h, t.trace, t.span, t.parent, t.name, t.body)?
+    commit(mut b, mut rb, [], h, t.trace, t.span, t.parent, t.name, t.body)?
 }
 
 /// Reads the members of an object. `b.key` holds the path of the object, and is the same afterwards.

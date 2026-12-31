@@ -11,53 +11,43 @@ priv fn sub_seed(seed: u64, i: u64) -> u64 { std.rand.splitmix_word(seed, i) }
 // ---- the engine's row evaluator against the oracle ----
 
 /// Seqs of the rows where `core/eval.blood` and the oracle disagree about `q.filter`.
-priv fn disagreements(records: Vec<olly.core.Record>, b: olly.core.RowBuf, q: olly.core.Query) -> Vec<u64> fails { olly.api.BadQuery } {
+priv fn disagreements(records: Vec<olly.core.Record>, q: olly.core.Query) -> Vec<u64> fails { olly.api.BadQuery } {
     let pats = olly.api.Patterns.compile(q.patterns)?
-    let ev = olly.core.RowEval.new(q.keys, b)
     let out: Vec<u64> = []
     for i in 0..records.len() {
-        let engine = olly.core.row_matches(ev, q.filter, b, i, { re, s => pats.matches(re, s) })
+        let engine = olly.core.row_matches(q.keys, q.filter, records[i], { re, s => pats.matches(re, s) })
         if engine != matches(records[i], q, q.filter, pats) { out.push(records[i].seq) }
     }
     out
 }
 
-priv fn row_buf(records: Vec<olly.core.Record>) -> olly.core.RowBuf {
-    let rb = olly.core.RowBuilder.new()
-    for r in records { rb.push_record(r) }
-    rb.finish()
-}
-
 /// Prints the query as JSON when the two differ, so the case can be repeated by hand (`--show-output`, not in release).
-priv fn assert_agreement(records: Vec<olly.core.Record>, b: olly.core.RowBuf, q: olly.core.Query) fails { olly.api.BadQuery } {
-    let bad = disagreements(records, b, q)?
+priv fn assert_agreement(records: Vec<olly.core.Record>, q: olly.core.Query) fails { olly.api.BadQuery } {
+    let bad = disagreements(records, q)?
     if bad.len() > 0 { let _ = dbg("seqs $bad differ for ${query_text(q)}") }
     assert bad.len() == 0
 }
 
 test "random: row_matches agrees with the oracle" (seed: u64) {
     let records = gen_records(seed, 80, signal_of(seed))
-    let b = row_buf(records)
-    assert b.len() == 80
-    for i in 0..40 { assert_agreement(records, b, gen_query(sub_seed(seed, i), records, signal_of(seed)))? }
+    assert records.len() == 80
+    for i in 0..40 { assert_agreement(records, gen_query(sub_seed(seed, i), records, signal_of(seed)))? }
 }
 
 test "random: row_matches agrees with the oracle on single nodes" (seed: u64) {
     // Without And, Or and Not around them, a wrong leaf cannot be hidden by its neighbours.
     let records = gen_records(seed, 80, signal_of(seed))
-    let b = row_buf(records)
     let r = std.rand.seeded(seed)
     for _ in 0..60 {
         let q = olly.core.Query {}
         let f = gen_leaf(mut r, mut q, records)
         q.filter = f
-        assert_agreement(records, b, q)?
+        assert_agreement(records, q)?
     }
 }
 
 test "random: row_matches agrees with the oracle on nan and infinity" (seed: u64) {
     let records = gen_records(seed, 80, signal_of(seed))
-    let b = row_buf(records)
     let ops: [olly.core.Op; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
     let odd: [f64; 4] = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, -0.0]
     let keys: [str; 4] = ["latency", "count", "ok", "http.status_code"]
@@ -67,7 +57,7 @@ test "random: row_matches agrees with the oracle on nan and infinity" (seed: u64
                 let q = olly.core.Query {}
                 let field = q.attr(key)
                 q.filter = olly.core.Filter.Cmp { field, op, value: olly.core.Value.Float(x) }
-                assert_agreement(records, b, q)?
+                assert_agreement(records, q)?
             }
         }
     }

@@ -156,7 +156,7 @@ priv fn pick_times(mut z: Lazy, rows: u64, picks: [u32], put: (u64, i64) -> ()) 
         let start = std.num.max(h.first[sec], r / FRAME_ROWS * FRAME_ROWS)
         if start >= at + vals.len() || vals.len() == 0 {
             at = start
-            int_run(mut z, mut p, at, std.num.min(r / FRAME_ROWS * FRAME_ROWS + FRAME_ROWS, rows) - at, mut vals)?
+            int_run(mut z, p, at, std.num.min(r / FRAME_ROWS * FRAME_ROWS + FRAME_ROWS, rows) - at, mut vals)?
         }
         if next < start { next = start }
         while next <= r {
@@ -186,7 +186,7 @@ priv fn time_bounds(mut z: Lazy, rows: u64, at: [i64], mut out: Vec<u64>) fails 
         let below = (t - s * SECOND).to_u64()
         if h.seconds[sec] == s && below > 0 {
             // Only the rows of this second need a look.
-            int_run(mut z, mut p, r, h.first[sec + 1] - r, mut vals)?
+            int_run(mut z, p, r, h.first[sec + 1] - r, mut vals)?
             let ns: u64 = 0
             let i: u64 = 0
             while i < vals.len() {
@@ -228,6 +228,14 @@ pub struct Minutes {
 /// Fills `out` from the footer. False when the row group has no counts per minute.
 pub fn Segment.read_minutes(s: Segment, rg: u64, mut sc: Scratch, mut out: Minutes) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
+    if s.batch is .Some(p) {
+        let .Some(m) = p.minutes else { return false }
+        out.first = m.first
+        out.count = m.count
+        out.rows.clear()
+        out.rows.append_copy(m.rows)
+        return true
+    }
     let .Some(c) = s.chunk(rg, C_MINUTES) else { return false }
     if c.enc != Enc.Minutes { fail damaged(s, rg, C_MINUTES, "wrong encoding") }
     decode_minutes(load(s, c, mut sc)?, rows, s.meta.groups[rg].runs.len(), mut out)?

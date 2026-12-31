@@ -22,6 +22,9 @@ priv layer std.sys.Fs.Limited(max: u64): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// Every hour gets a file of its own, and none is merged.
+priv fn hours_config() -> olly.engine.Config { olly.engine.Config { ttl_ns: 10_000 * HOUR, compact_rows: 0, ..test_config() } }
+
 /// Writes `n` rows of `n` different hours, and flushes them to `n` segments.
 priv fn put_hours(id0: u64, n: u64) needs { Store } fails { olly.engine.IngestError, std.sys.IoError } {
     let _ = Store.ingest(LOGS, rows_of(id0, n, T0, HOUR))?
@@ -30,12 +33,12 @@ priv fn put_hours(id0: u64, n: u64) needs { Store } fails { olly.engine.IngestEr
 
 test "more segments than the system lets a process open" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Fs.Limited(LIMIT) } {
-        provide { Store.Live(test_config()) } {
+        provide { Store.Live(hours_config()) } {
             for i in 0..5 { put_hours(i * 100, 100)? }
             assert Store.stats().segments == 500 && Store.stats().flush_errors == 0
             for _ in 0..2 { assert is_range(dump(LOGS)?, 0, 500) }
         }
-        provide { Store.Live(test_config()) } {
+        provide { Store.Live(hours_config()) } {
             assert Store.stats().segments == 500 && Store.stats().integrity_errors == 0
             assert is_range(dump(LOGS)?, 0, 500)
         }
@@ -43,7 +46,7 @@ test "more segments than the system lets a process open" {
 }
 
 test "tasks that read more segments than may be open see every row" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Fs.Limited(LIMIT), Store.Live(test_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Fs.Limited(LIMIT), Store.Live(hours_config()) } {
         for i in 0..3 { put_hours(i * 100, 100)? }
         let who: Vec<u64> = [c for c in 0..12]
         let good = std.tasks.par_map_dynamic(who, 1) { _ =>

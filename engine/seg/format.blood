@@ -1,6 +1,6 @@
 namespace olly.seg
 
-// Segment file format, version 3. All integers are little-endian.
+// Segment file format, version 4. All integers are little-endian.
 //
 //   chunk*            one per (row group, column) that has at least one value, back to back. Columns of
 //                     a row group with equal chunks share one
@@ -30,16 +30,16 @@ namespace olly.seg
 //   trace index (offset u64, length u64, xxh64 u64), text index (offset, length, raw length, xxh64: u64 each),
 //   n u32, then n attribute columns (type u8, key), sorted by (key bytes, type),
 //   n u32, then n row groups (rows u32, min_ts i64, max_ts i64, n u32, then n chunks, n u32, then n run
-//   lengths u32).
+//   lengths u32), n u32, then n files that this one replaces (gen u64, part u32, id u64), see store/compact.blood.
 // Chunk entry: column u32, encoding u8, present u32, offset u64, stored length u32,
-//   raw length u32, xxh64 u64, lo u64, hi u64, value, absent runs. Keys, values and absent runs are
-//   length u32 + bytes. The value is a constant, or the raw bytes of a small chunk, which then has no
+//   raw length u32, xxh64 u64, lo u64, hi u64, value, absent runs, filter. Keys, values, absent runs and
+//   filters are length u32 + bytes. The value is a constant, or the raw bytes of a small chunk, which then has no
 //   bytes of its own in the file.
 
 /// Rows per row group. The last row group of a segment may be shorter.
 pub const RG_ROWS: u64 = 16384
 
-priv const VERSION: u32 = 3
+priv const VERSION: u32 = 4
 priv const MAGIC: u32 = 0x4745_534F
 priv const TRAILER_LEN: u64 = 40
 
@@ -96,6 +96,8 @@ pub enum Enc {
     Order
     Time
     Minutes
+    /// A column of a batch in memory, see batch.blood. No file has it.
+    Batch
 }
 
 priv fn enc_code(e: Enc) -> u8 {
@@ -124,6 +126,7 @@ priv fn enc_code(e: Enc) -> u8 {
         .Order => 21
         .Time => 22
         .Minutes => 23
+        .Batch => 255
     }
 }
 
@@ -173,6 +176,9 @@ pub struct Chunk {
     /// Attribute columns: bitmap of the runs in which no row has a value, lowest bit first. Empty when there is
     /// none or the column has a value in every row.
     pub absent: Vec<u8>
+    /// String columns with too many values for the fingerprint, up to FILTER_VALUES: a Bloom filter over them, else
+    /// empty. See `value_filter`.
+    pub filter: Vec<u8> = []
     /// Bytes this chunk takes in the file. 0 when the footer holds all of it.
     pub stored_len: u32
     pub raw_len: u32
@@ -195,8 +201,38 @@ pub fn Chunk.offset(c: Chunk) -> u64 { c.off }
 /// The fingerprint bit of a string value. Compute it once per query, then test `chunk.lo & bit`.
 pub fn fingerprint(value: [u8]) -> u64 { 1u64 << (std.hash.xxh64(value, 0) % 64) }
 
+/// Most distinct values of a column that gets a filter.
+priv const FILTER_VALUES: u64 = 512
+priv const FILTER_PROBES: u64 = 4
+
+/// A filter of one byte per value. It lets about one in forty other values pass.
+priv fn value_filter(l: olly.core.StrList) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(l.len(), 0u8)
+    let bits = l.len() * 8
+    for e in 0..l.len() {
+        let h = std.hash.xxh64(l.entry(e), 0)
+        for i in 0..FILTER_PROBES {
+            let at = filter_bit(h, i, bits)
+            out[at / 8] |= 1u8 << (at % 8).to_u8()
+        }
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn filter_bit(h: u64, i: u64, bits: u64) -> u64 { ((h & 0xFFFF_FFFF) + i * ((h >> 32) | 1)) % bits }
+
 /// False when no row of this string chunk equals `value`. True means "maybe".
-pub fn Chunk.may_equal(c: Chunk, value: [u8]) -> bool { c.lo & fingerprint(value) != 0 }
+pub fn Chunk.may_equal(c: Chunk, value: [u8]) -> bool {
+    if c.filter.len() == 0 { return c.lo & fingerprint(value) != 0 }
+    let h = std.hash.xxh64(value, 0)
+    for i in 0..FILTER_PROBES {
+        let at = filter_bit(h, i, c.filter.len() * 8)
+        if (c.filter[at / 8] >> (at % 8).to_u8()) & 1 == 0 { return false }
+    }
+    true
+}
 
 /// An attribute column. `ty` is `olly.core.T_STR`, `T_INT`, `T_FLOAT` or `T_BOOL`.
 pub struct Column {
@@ -213,6 +249,8 @@ pub struct RowGroup {
     pub chunks: Vec<Chunk>
     /// Rows of each run, in row order.
     pub runs: Vec<u32>
+    /// The rows lie in rank order, and those of a run do not lie side by side. Only in a batch.
+    pub mixed: bool = false
 }
 
 /// The chunk of a column, or `.None` when no row of the group has a value in it.
@@ -244,6 +282,17 @@ pub struct Meta {
     priv trace_index_sum: u64
     /// Where the text index is. Its length is 0 when no row group has one.
     pub text_index: Blob
+    /// The files whose rows this one holds, when it was made by a compaction. They are gone, or about to go.
+    pub replaces: Vec<FileId> = []
+}
+
+/// Names a segment file of one signal. The name of a file can come again, but not with the same `id`.
+@derive(Copy, Eq)
+pub struct FileId {
+    pub gen: u64
+    pub part: u32
+    /// `Segment.id`
+    pub id: u64
 }
 
 /// Bytes in the file outside the row groups, stored in parts.
@@ -311,6 +360,12 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
         out.push_u32_le(g.runs.len().to_u32())
         for n in g.runs { out.push_u32_le(n) }
     }
+    out.push_u32_le(m.replaces.len().to_u32())
+    for f in m.replaces {
+        out.push_u64_le(f.gen)
+        out.push_u32_le(f.part)
+        out.push_u64_le(f.id)
+    }
     out
 }
 
@@ -326,6 +381,7 @@ priv fn put_chunk(mut out: Vec<u8>, col: u32, c: Chunk) {
     out.push_u64_le(c.hi)
     put_bytes(mut out, c.value)
     put_bytes(mut out, c.absent)
+    put_bytes(mut out, c.filter)
 }
 
 priv fn take_u8(d: [u8], mut at: u64) -> u8 fails { SegError } { take(d, mut at, 1)?[0] }
@@ -375,6 +431,7 @@ priv fn decode_footer(d: [u8], data_end: u64) -> Meta fails { SegError } {
         m.groups.push(move g)
     }
     if rows != m.rows { fail bad("row count does not match the row groups") }
+    for _ in 0..take_u32(d, mut at)? { m.replaces.push(FileId { gen: take_u64(d, mut at)?, part: take_u32(d, mut at)?.to_u32(), id: take_u64(d, mut at)? }) }
     done(d, at)?
     m
 }
@@ -425,10 +482,11 @@ priv fn decode_chunk(d: [u8], mut at: u64, rows: u64, data_end: u64) -> Chunk fa
     let hi = take_u64(d, mut at)?
     let value = take_bytes(d, mut at)?.to_vec()
     let absent = take_bytes(d, mut at)?.to_vec()
+    let filter = take_bytes(d, mut at)?.to_vec()
     if present.to_u64() > rows { fail bad("more values than rows") }
     if stored_len == 0 && enc != Enc.Const && value.len() != raw_len.to_u64() { fail bad("chunk without bytes") }
     if enc == Enc.Const && present.to_u64() != rows { fail bad("constant chunk with missing rows") }
     if raw_len.to_u64() > MAX_CHUNK_BYTES { fail bad("impossible chunk size") }
     check_span(off, stored_len.to_u64(), data_end)?
-    Chunk { enc, present, lo, hi, value, absent, stored_len, raw_len, off, sum }
+    Chunk { enc, present, lo, hi, value, absent, filter, stored_len, raw_len, off, sum }
 }

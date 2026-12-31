@@ -18,7 +18,7 @@ priv fn hits(f: olly.core.Filter, patterns: [str], recs: [olly.core.Record], w: 
     for p in patterns { q.patterns.push(p.clone()) }
     if !agrees(q, recs, w, std.i64.MIN) { return std.u64.MAX }
     let n: u64 = try {
-        run_rows(q, olly.api.Patterns.compile(q.patterns)?, w.mem, w.segs, Ctl {})?.rows.len()
+        run_rows(q, olly.api.Patterns.compile(q.patterns)?, w.segs, Ctl {})?.rows.len()
     } catch { _ => std.u64.MAX }
     n
 }
@@ -111,9 +111,9 @@ test "prefix, token, regex and equality on templates" {
 // A `str` cannot hold the byte 0xFF, so these needles are written into the prepared form directly.
 test "a needle with the variable mark matches no template" {
     let pats = olly.api.Patterns.compile([])?
-    let mark: [u8; 1] = [olly.seg.VAR_MARK]
+    let mark: [u8; 1] = [olly.core.VAR_MARK]
     // The template of "id 7 x".
-    let t: [u8; 6] = [0x69, 0x64, 0x20, olly.seg.VAR_MARK, 0x20, 0x78]
+    let t: [u8; 6] = [0x69, 0x64, 0x20, olly.core.VAR_MARK, 0x20, 0x78]
     let searches = [body_contains("", false), body_contains("id ", true), body_prefix("id ", false), body_token("id")]
     for f in searches {
         let n = prepare(f)

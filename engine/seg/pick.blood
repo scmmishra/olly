@@ -14,15 +14,9 @@ priv struct IntsPick {
     base: u64
     width: u64
     planes: bool
-    buckets: bool
     n: u64
-    /// Raw offsets of ends(n), of the values and of the spare bits. The first and last are for buckets only.
-    ends: u64 = 0
+    /// Raw offset of the values.
     at: u64
-    spare: u64 = 0
-    /// Spare bits before value `next`.
-    next: u64 = 0
-    bits: u64 = 0
 }
 
 /// Reads the head of ints(n) and moves `at` past the whole array.
@@ -30,22 +24,10 @@ priv fn pick_ints(mut z: Lazy, mut at: u64, n: u64) -> IntsPick fails { SegError
     let base = lazy_u64(mut z, mut at)?
     let form = lazy_u8(mut z, mut at)?
     if n > MAX_RG_ROWS { fail bad("impossible value count") }
-    if form != BUCKETS {
-        let (width, planes) = int_width(form)?
-        let from = at
-        at += n * width
-        return IntsPick { base, width, planes, buckets: false, n, at: from }
-    }
-    let p = IntsPick { base, width: 1, planes: false, buckets: true, n, ends: at, at: at + frames_in(n) * 4 }
-    p.spare = p.at + n
-    let bits: u64 = 0
-    if n > FRAME_ROWS {
-        bits = end_of(mut z, p.ends, frames_in(n))?
-    } else {
-        for b in lazy_get(mut z, p.at, n)? { bits += spare_bits(b.to_u64()) }
-    }
-    at = p.spare + spare_bytes(bits)
-    p
+    let (width, planes) = int_width(form)?
+    let from = at
+    at += n * width
+    IntsPick { base, width, planes, n, at: from }
 }
 
 /// Entry `f - 1` of the ends(n) at `ends`: where the first `f` frames end.
@@ -57,9 +39,8 @@ priv fn end_of(mut z: Lazy, ends: u64, f: u64) -> u64 fails { SegError } {
 
 /// Value `i`. Wraps like `get_ints`.
 @overflow(wrap)
-priv fn int_at(mut z: Lazy, mut p: IntsPick, i: u64) -> u64 fails { SegError } {
+priv fn int_at(mut z: Lazy, p: IntsPick, i: u64) -> u64 fails { SegError } {
     if i >= p.n { fail bad("value index out of range") }
-    if p.buckets { return p.base + bucket_at(mut z, mut p, i)? }
     if p.planes {
         let v: u64 = 0
         for k in 0..p.width { v |= lazy_get(mut z, p.at + k * p.n + i, 1)?[0].to_u64() << (k * 8) }
@@ -71,38 +52,12 @@ priv fn int_at(mut z: Lazy, mut p: IntsPick, i: u64) -> u64 fails { SegError } {
     p.base + v
 }
 
-@overflow(wrap)
-priv fn bucket_at(mut z: Lazy, mut p: IntsPick, i: u64) -> u64 fails { SegError } {
-    let f = i / FRAME_ROWS
-    if i < p.next || p.next < f * FRAME_ROWS {
-        p.next = f * FRAME_ROWS
-        p.bits = end_of(mut z, p.ends, f)?
-    }
-    let run = lazy_get(mut z, p.at + p.next, i + 1 - p.next)?
-    for k in 0..i - p.next { p.bits += spare_bits(run[k].to_u64()) }
-    let b = run[i - p.next].to_u64()
-    p.next = i
-    if b > MAX_BUCKET.to_u64() { fail bad("bad bucket") }
-    if b < 8 { return b }
-    let k = spare_bits(b)
-    let v = (4 | (b & 3)) << k
-    v |= spare_at(mut z, p.spare, p.bits, std.num.min(k, 32))?
-    if k > 32 { v |= spare_at(mut z, p.spare, p.bits + 32, k - 32)? << 32 }
-    v
-}
-
-/// `count` (at most 32) bits of the spare bits that start at raw offset `at`.
-@overflow(wrap)
-priv fn spare_at(mut z: Lazy, at: u64, pos: u64, count: u64) -> u64 fails { SegError } {
-    (std.bytes.load_u64_le(lazy_get(mut z, at + (pos >> 3), 8)?, 0) >> (pos & 7)) & ((1u64 << count) - 1)
-}
-
 /// Values `from..from + n` into `out`.
 @overflow(wrap)
-priv fn int_run(mut z: Lazy, mut p: IntsPick, from: u64, n: u64, mut out: Vec<u64>) fails { SegError } {
-    set_len(mut out, n, 0u64)
-    if p.buckets || (!p.planes && p.width != 0) {
-        for i in 0..n { out[i] = int_at(mut z, mut p, from + i)? }
+priv fn int_run(mut z: Lazy, p: IntsPick, from: u64, n: u64, mut out: Vec<u64>) fails { SegError } {
+    olly.core.set_len(mut out, n, 0u64)
+    if !p.planes && p.width != 0 {
+        for i in 0..n { out[i] = int_at(mut z, p, from + i)? }
         return
     }
     for i in 0..n { out[i] = p.base }
@@ -148,10 +103,10 @@ priv fn list_at(mut z: Lazy, mut l: ListPick, i: u64) -> (u64, u64) fails { SegE
         l.pos = end_of(mut z, l.ends, f)?
     }
     while l.next < i {
-        l.pos += entry_len(int_at(mut z, mut l.lens, l.next)?)?
+        l.pos += entry_len(int_at(mut z, l.lens, l.next)?)?
         l.next += 1
     }
-    (l.bytes + l.pos, entry_len(int_at(mut z, mut l.lens, i)?)?)
+    (l.bytes + l.pos, entry_len(int_at(mut z, l.lens, i)?)?)
 }
 
 priv fn entry_len(n: u64) -> u64 fails { SegError } { if n > 0xFFFF_FFFF { fail bad("string data is too long") } else { n } }
@@ -169,20 +124,20 @@ priv fn put_entries(mut z: Lazy, mut l: ListPick, ids: [u64], put: (u64, [u8]) -
 }
 
 /// Reads the head of an open Dict chunk: the entries, and the rows of each and of none.
-priv fn dict_counts(mut z: Lazy, rows: u64, mut list: StrList, mut counts: Vec<u32>) fails { SegError } {
+priv fn dict_counts(mut z: Lazy, rows: u64, mut list: olly.core.StrList, mut counts: Vec<u32>) fails { SegError } {
     let at: u64 = 0
     let n = lazy_u32(mut z, mut at)?
     if n > rows { fail bad("more dictionary entries than rows") }
     let l = pick_list(mut z, at, n)?
-    list_clear(mut list)
+    olly.core.list_clear(mut list)
     for e in 0..n {
         let (from, len) = list_at(mut z, mut l, e)?
-        list_push(mut list, lazy_get(mut z, from, len)?)
+        olly.core.list_push(mut list, lazy_get(mut z, from, len)?)
     }
     at = list_end(mut z, mut l)?
     let p = pick_ints(mut z, mut at, n + 1)?
     let nums: Vec<u64> = []
-    int_run(mut z, mut p, 0, n + 1, mut nums)?
+    int_run(mut z, p, 0, n + 1, mut nums)?
     counts.clear()
     let left = rows
     for x in nums {
@@ -224,7 +179,7 @@ priv fn pick_int_col(mut z: Lazy, at: u64, places: [u64], np: u64, put: (u64, u6
     let to = at
     let p = pick_ints(mut z, mut to, np)?
     for k in 0..places.len() {
-        if places[k] != NO_PLACE { put(k, int_at(mut z, mut p, places[k])?) }
+        if places[k] != NO_PLACE { put(k, int_at(mut z, p, places[k])?) }
     }
 }
 
@@ -248,7 +203,7 @@ priv fn pick_deltas(mut z: Lazy, rows: u64, picks: [u32], put: (u64, u64) -> ())
             let from = starts + f * 8
             acc = lazy_u64(mut z, mut from)?
             next = 0
-            int_run(mut z, mut p, f * FRAME_ROWS, std.num.min(FRAME_ROWS, rows - 1 - f * FRAME_ROWS), mut steps)?
+            int_run(mut z, p, f * FRAME_ROWS, std.num.min(FRAME_ROWS, rows - 1 - f * FRAME_ROWS), mut steps)?
         }
         while next < r - f * FRAME_ROWS {
             let x = steps[next]
@@ -282,7 +237,7 @@ priv fn pick_decimals(mut z: Lazy, from: u64, places: [u64], np: u64, put: (u64,
         if lo < odd && lazy_u32(mut z, mut x)? == i {
             put(k, lazy_u64(mut z, mut x)?)
         } else {
-            put(k, std.f64.to_bits(from_scaled((int_at(mut z, mut p, i)? ^ SIGN).to_i64(), TENS[scale])))
+            put(k, std.f64.to_bits(from_scaled((int_at(mut z, p, i)? ^ SIGN).to_i64(), TENS[scale])))
         }
     }
 }
@@ -305,7 +260,7 @@ priv struct StreamPick {
     list: ListPick = ListPick { lens: NO_INTS, ends: 0, bytes: 0 }
 }
 
-priv const NO_INTS: IntsPick = IntsPick { base: 0, width: 0, planes: false, buckets: false, n: 0, at: 0 }
+priv const NO_INTS: IntsPick = IntsPick { base: 0, width: 0, planes: false, n: 0, at: 0 }
 
 /// A stream that was not opened yet.
 priv const FORM_CLOSED: u8 = 255
@@ -341,7 +296,7 @@ priv fn stream_value(mut z: Lazy, mut s: StreamPick, i: u64, mut out: Vec<u8>) f
     if i >= s.n { fail bad("variable count does not match the templates") }
     if s.form == FORM_DECIMAL || s.form == FORM_PREFIXED {
         if s.form == FORM_PREFIXED { out.push_bytes(lazy_get(mut z, s.at, s.count)?) }
-        push_number(mut out, int_at(mut z, mut s.ints, i)?)
+        push_number(mut out, int_at(mut z, s.ints, i)?)
         return
     }
     if s.form == FORM_HEX || s.form == FORM_FIXED {
@@ -368,7 +323,7 @@ priv fn stream_value(mut z: Lazy, mut s: StreamPick, i: u64, mut out: Vec<u8>) f
 
 /// Fills `out` with the template ids of the texts in every frame that has a text of `places`. The others are 0.
 priv fn pick_template_ids(mut z: Lazy, mut p: IntsPick, places: [u64], mut out: Vec<u32>) fails { SegError } {
-    fill_all(mut out, p.n, 0u32)
+    olly.core.fill_all(mut out, p.n, 0u32)
     let vals: Vec<u64> = []
     let have = NO_PLACE
     for x in places {
@@ -376,19 +331,19 @@ priv fn pick_template_ids(mut z: Lazy, mut p: IntsPick, places: [u64], mut out: 
         if x >= p.n { fail bad("value index out of range") }
         have = x / FRAME_ROWS
         let from = have * FRAME_ROWS
-        int_run(mut z, mut p, from, std.num.min(FRAME_ROWS, p.n - from), mut vals)?
+        int_run(mut z, p, from, std.num.min(FRAME_ROWS, p.n - from), mut vals)?
         for i in 0..vals.len() { out[from + i] = std.num.min(vals[i], 0xFFFF_FFFF).to_u32() }
     }
 }
 
 /// Rebuilds texts from templates. `ids` holds the template of every text of the row group, or at least of the
 /// frames with a picked one. `places` are the picked ones, ascending. The vars layout starts at raw offset `from`; without one no template may have a mark.
-priv fn pick_texts(mut z: Lazy, from: Option<u64>, templates: StrList, ids: [u32], places: [u64], mut p: Slots, put: (u64, [u8]) -> ()) fails { SegError } {
+priv fn pick_texts(mut z: Lazy, from: Option<u64>, templates: olly.core.StrList, ids: [u32], places: [u64], mut p: Slots, put: (u64, [u8]) -> ()) fails { SegError } {
     for e in ids { if e.to_u64() > templates.len() { fail bad("template id out of range") } }
     if from is .Some(a) {
         lazy_slots(mut z, a, templates.len(), mut p)?
     } else {
-        fill_all(mut p.first, templates.len() + 1, 0u32)
+        olly.core.fill_all(mut p.first, templates.len() + 1, 0u32)
         p.count.clear()
         p.before.clear()
     }
@@ -430,7 +385,7 @@ priv fn pick_texts(mut z: Lazy, from: Option<u64>, templates: StrList, ids: [u32
         let t = templates.entry(e)
         let copied: u64 = 0
         for slot in p.first[e]..p.first[e + 1] {
-            let mark = std.bytes.find_byte(t, copied, t.len(), VAR_MARK)
+            let mark = std.bytes.find_byte(t, copied, t.len(), olly.core.VAR_MARK)
             if mark == t.len() { fail bad("variables do not match the templates") }
             text.push_bytes(t[copied..mark])
             copied = mark + 1

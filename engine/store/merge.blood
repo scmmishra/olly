@@ -4,53 +4,6 @@ namespace olly.store
 /// far below `olly.core.MAX_KEYS` and bounds the cost of a merge.
 priv const MERGE_MAX_KEYS: u64 = 4096
 
-priv fn keys_fit(a: olly.core.RowBuf, b: olly.core.RowBuf) -> bool { a.keys.len() + b.keys.len() <= MERGE_MAX_KEYS }
-
-/// Appends the rows of `src` to `dst`. Both hold at least one row and `keys_fit` holds.
-/// Row bytes are copied as they are. Only attribute key ids change, when the key lists differ.
-priv fn append_rows(mut dst: olly.core.RowBuf, src: olly.core.RowBuf) {
-    let shift = dst.data.len()
-    let same_keys = src.keys.len() <= dst.keys.len() && keys_start_with(dst.keys, src.keys)
-    dst.data.push_bytes(src.data)
-    dst.offs.reserve(src.offs.len())
-    for o in src.offs { dst.offs.push((shift + o.to_u64()).to_u32()) }
-    if !same_keys { remap_keys(mut dst, src, shift) }
-    dst.min_ts = std.num.min(dst.min_ts, src.min_ts)
-    dst.max_ts = std.num.max(dst.max_ts, src.max_ts)
-}
-
-priv fn keys_start_with(keys: [str], head: [str]) -> bool {
-    for i in 0..head.len() {
-        if keys[i] != head[i] { return false }
-    }
-    true
-}
-
-/// Rewrites the key ids of the rows copied from `src` to `dst.data[shift..]`.
-priv fn remap_keys(mut dst: olly.core.RowBuf, src: olly.core.RowBuf, shift: u64) {
-    let known: Map<str, u16> = Map.new()
-    for i in 0..dst.keys.len() { known.insert(dst.keys[i].clone(), i.to_u16()) }
-    let ids: Vec<u16> = Vec.with_capacity(src.keys.len())
-    for k in src.keys {
-        if known.get_view(k) is .Some(id) {
-            ids.push(id)
-        } else {
-            ids.push(dst.keys.len().to_u16())
-            dst.keys.push(k.clone())
-        }
-    }
-    for i in 0..src.len() {
-        let c = src.attrs(i)
-        let at = c.at
-        while src.attr_next(mut c) is .Some(a) {
-            dst.data.put_u16_le(shift + at, ids[a.key.to_u64()])
-            at = c.at
-        }
-    }
-}
-
-// ---- memtable ----
-
 /// Neighbouring memtable batches are merged while the result stays within both limits.
 priv const MERGE_ROWS: u64 = 8192
 priv const MERGE_BYTES: u64 = 4_194_304
@@ -67,7 +20,7 @@ priv struct Run {
 
 /// Merges neighbouring small batches of the active generation, so that many small commits do not leave
 /// many small batches. One caller at a time does it. No lock is held while rows are copied.
-priv fn merge_small(core: Core) {
+priv fn merge_small(core: Core) needs { std.sys.Fs } {
     if core.merging.swap(true, .SeqCst) { return }
     // Bounded, because this caller still has to answer while others keep committing.
     for _ in 0..MERGE_ROUNDS {
@@ -101,29 +54,33 @@ priv fn run_start(all: [Batch], end: u64) -> u64 {
     let start = end - 1
     let rows = all[start].len
     let bytes = all[start].bytes
-    let keys = all[start].rows.with { r => r.keys.len() }
+    let keys = all[start].keys
     while start > 0 {
         let b = all[start - 1]
         if b.signal != all[start].signal || b.base_seq + b.len != all[start].base_seq { break }
         rows += b.len
         bytes += b.bytes
-        keys += b.rows.with { r => r.keys.len() }
+        keys += b.keys
         if b.len > 2 * (rows - b.len) || rows > MERGE_ROWS || bytes > MERGE_BYTES || keys > MERGE_MAX_KEYS { break }
         start -= 1
     }
     start
 }
 
-priv fn merge_run(core: Core, move run: Run) {
+priv fn merge_run(core: Core, move run: Run) needs { std.sys.Fs } {
     let Run { gen, batches } = move run
     let all = batches.view_linear()
     let first_seq = all[0].base_seq
     let signal = all[0].signal
     let n = all.len()
-    let rows = all[0].rows.with { r => r.clone() }
-    for i in 1..n { all[i].rows.with { r => append_rows(mut rows, r) } }
+    let rb = olly.core.RowBuilder.new()
+    for b in all {
+        let rows = batch_rows(b)
+        rows.with { r => rb.append(r) }
+        rows.release()
+    }
     batches_release(move batches)
-    let merged = batch_new(signal, move rows)
+    let merged = batch_new(olly.seg.NewBatch.of(signal, rb.finish()), first_seq)
     let old = core.view.with { mut v => replace_run(mut v.active, gen, first_seq, n, move merged) }
     batches_release(move old)
 }

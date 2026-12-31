@@ -23,8 +23,9 @@ pub fn SegFile.trace_cached(f: SegFile) -> u64 {
     if f.trace.with({ mut slot => slot.is_some() }) { f.seg.meta.trace_index_len } else { 0 }
 }
 
-/// Bytes of the text index kept in memory. 0 when it is not loaded.
+/// Bytes of the text index kept in memory. 0 when it is not loaded, and for a batch, which counts it in its size.
 pub fn SegFile.text_cached(f: SegFile) -> u64 {
+    if f.seg.is_batch() { return 0 }
     f.text.with { mut slot => if slot is .Some(index) { index.bytes() } else { 0 } }
 }
 

@@ -129,14 +129,13 @@ pub layer Fake: olly.engine.Engine needs { Probe } {
     fn stats() -> olly.engine.Stats { Probe.get().stats }
 }
 
-/// Indexes of the rows of `b` that pass the filter and the time range of `q`.
+/// Places in the arrival order of the rows of `b` that pass the filter and the time range of `q`.
 priv fn matching(q: olly.core.Query, b: olly.core.RowBuf) -> Vec<u64> {
-    let ev = olly.core.RowEval.new(q.keys, b)
     let out: Vec<u64> = []
     let pats = olly.api.Patterns.compile(q.patterns) catch { _ => return out }
     for i in 0..b.len() {
-        let ts = b.ts(i)
-        if ts >= q.start && ts < q.end && olly.core.row_matches(ev, q.filter, b, i, { re, s => pats.matches(re, s) }) { out.push(i) }
+        let r = b.record(i)
+        if r.ts >= q.start && r.ts < q.end && olly.core.row_matches(q.keys, q.filter, r, { re, s => pats.matches(re, s) }) { out.push(i) }
     }
     out
 }

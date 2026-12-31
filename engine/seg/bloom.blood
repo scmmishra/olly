@@ -17,18 +17,23 @@ pub struct TraceIndex {
 @overflow(wrap)
 priv fn probe_bit(h1: u64, h2: u64, i: u64, bits: u64) -> u64 { (h1 + i * h2) % bits }
 
-/// Adds a filter over `ids` (16 bytes each) to the index.
-priv fn index_add(mut t: TraceIndex, ids: [u8]) {
+/// A filter over `ids` (16 bytes each).
+priv fn trace_filter(ids: [u8]) -> Vec<u64> {
     let n = ids.len() / 16
-    let from = t.words.len()
-    let len = words_for(n * BLOOM_BITS_PER_ID)
-    set_len(mut t.words, from + len, 0u64)
+    let out: Vec<u64> = Vec.filled(words_for(n * BLOOM_BITS_PER_ID), 0u64)
+    let bits = out.len() * 64
     for e in 0..n {
         let h1 = std.bytes.load_u64_le(ids, e * 16)
         let h2 = std.bytes.load_u64_le(ids, e * 16 + 8) | 1
-        for i in 0..BLOOM_PROBES { set_bit(mut t.words, from * 64 + probe_bit(h1, h2, i, len * 64)) }
+        for i in 0..BLOOM_PROBES { set_bit(mut out, probe_bit(h1, h2, i, bits)) }
     }
-    t.starts.push(from + len)
+    out
+}
+
+/// Adds the filter of the next row group.
+priv fn index_add(mut t: TraceIndex, filter: [u64]) {
+    for w in filter { t.words.push(w) }
+    t.starts.push(t.words.len())
 }
 
 /// False when row group `rg` has no row with trace id `id`. True means "maybe".
@@ -67,7 +72,7 @@ priv fn decode_index(d: [u8], groups: u64) -> TraceIndex fails { SegError } {
     }
     let p = take(d, mut at, total * 8)?
     done(d, at)?
-    set_len(mut t.words, total, 0u64)
+    olly.core.set_len(mut t.words, total, 0u64)
     for i in 0..total { t.words[i] = std.bytes.load_u64_le(p, i * 8) }
     t
 }

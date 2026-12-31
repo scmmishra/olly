@@ -16,19 +16,14 @@ pub fn decode_traces_proto(body: [u8], lim: Limits, mut rb: olly.core.RowBuilder
 priv fn decode_proto(d: [u8], lim: Limits, sig: olly.core.Signal, mut rb: olly.core.RowBuilder) -> Decoded fails { BadPayload } {
     let b = new_batch(lim)
     let t = new_texts()
-    let m = mark_rows(rb)
+    let own = olly.core.RowBuilder.new()
     try {
-        proto_request(d, sig, mut b, mut t, mut rb)?
+        proto_request(d, sig, mut b, mut t, mut own)?
     } catch {
-        proto.Error { at, fault } => {
-            rewind_rows(mut rb, m)
-            fail BadPayload { msg: "invalid protobuf at byte $at: $fault" }
-        },
-        Reject { msg } => {
-            rewind_rows(mut rb, m)
-            fail BadPayload { msg }
-        },
+        proto.Error { at, fault } => fail BadPayload { msg: "invalid protobuf at byte $at: $fault" }
+        Reject { msg } => fail BadPayload { msg }
     }
+    hand_over(mut rb, move own)
     finish_batch(move b)
 }
 
@@ -52,13 +47,12 @@ priv fn proto_resource_group(
     while r.next(d)? is .Some(f) {
         if f.number() == 1 { proto_resource(r.child(d, f)?, d, mut b, mut rb)? }
     }
-    let res_len = b.group.data.len()
-    let res_n = b.group.n
+    let resource = mark_attrs(b.group)
     r = r0
     while r.next(d)? is .Some(f) {
         if f.number() == 2 {
-            b.group.data.truncate(res_len)
-            b.group.n = res_n
+            cut_attrs(mut b.group, resource)
+            b.grouped = false
             proto_scope_group(r.child(d, f)?, d, sig, mut b, mut t, mut rb)?
         }
     }
@@ -113,7 +107,7 @@ priv fn proto_scope(r0: proto.Reader, d: [u8], mut b: Batch, mut rb: olly.core.R
     }
     r = r0
     while r.next(d)? is .Some(f) {
-        if f.number() == 3 { proto_attr(r, read_kv(r.child(d, f)?, d)?, d, "scope.", true, mut b, mut rb)? }
+        if f.number() == 3 { proto_kv(r, f, d, "scope.", true, mut b, mut rb)? }
     }
 }
 
@@ -154,7 +148,7 @@ priv fn proto_log(
                     }
                 }
             },
-            6 => proto_attr(r, read_kv(r.child(d, f)?, d)?, d, "", false, mut b, mut rb)?,
+            6 => proto_kv(r, f, d, "", false, mut b, mut rb)?,
             9 => trace = r.bytes_view(d, f)?,
             10 => span = r.bytes_view(d, f)?,
             11 => observed = r.fixed64(d, f)?,
@@ -164,7 +158,7 @@ priv fn proto_log(
     h.ts = to_ts(if time == 0 { observed } else { time })?
     // `t.body` holds JSON text when the body is not a string.
     let text = if t.body.len() > 0 { t.body.view_of() } else { repaired(body, mut t.body) }
-    commit(mut b, mut rb, h, trace, span, d[0..0], repaired(name, mut t.name), text)?
+    commit(mut b, mut rb, d, h, trace, span, d[0..0], repaired(name, mut t.name), text)?
 }
 
 /// Span.
@@ -191,7 +185,7 @@ priv fn proto_span(
             6 => h.num1 = small_enum(r.enum_i32(d, f)?.to_i64()),
             7 => start = r.fixed64(d, f)?,
             8 => end = r.fixed64(d, f)?,
-            9 => proto_attr(r, read_kv(r.child(d, f)?, d)?, d, "", false, mut b, mut rb)?,
+            9 => proto_kv(r, f, d, "", false, mut b, mut rb)?,
             15 => {
                 let s = r.child(d, f)?
                 while s.next(d)? is .Some(g) {
@@ -204,7 +198,7 @@ priv fn proto_span(
     }
     h.ts = to_ts(start)?
     h.dur = duration(start, end)
-    commit(mut b, mut rb, h, trace, span, parent, repaired(name, mut t.name), repaired(message, mut t.body))?
+    commit(mut b, mut rb, d, h, trace, span, parent, repaired(name, mut t.name), repaired(message, mut t.body))?
 }
 
 /// `s`, or a copy in `scratch` with invalid UTF-8 replaced.

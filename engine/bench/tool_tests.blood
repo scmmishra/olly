@@ -53,13 +53,10 @@ test "extra time moves the end of whole-range queries only" {
 
 /// How many of the first `n` rows of a stream match a query.
 priv fn matches(g: Gen, q: olly.core.Query, n: u64) -> u64 {
-    let rb = olly.core.RowBuilder.new()
-    for i in 0..n { rb.push_record(g.record(q.signal, i)) }
-    let rows = rb.finish()
-    let ev = olly.core.RowEval.new(q.keys.clone(), rows)
     let hits: u64 = 0
     for i in 0..n {
-        if rows.ts(i) >= q.start && rows.ts(i) < q.end && olly.core.row_matches(ev, q.filter, rows, i, { _, _ => false }) { hits += 1 }
+        let r = g.record(q.signal, i)
+        if r.ts >= q.start && r.ts < q.end && olly.core.row_matches(q.keys, q.filter, r, { _, _ => false }) { hits += 1 }
     }
     hits
 }

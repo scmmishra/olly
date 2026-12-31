@@ -3,10 +3,10 @@ namespace olly.seg
 // Merging templates (merge.blood) and the text index (textindex.blood).
 
 /// Templates and the text index of a one-segment file with these bodies, in row groups of `rg_rows`.
-priv fn write_bodies(bodies: Vec<str>, rg_rows: u64) -> Segment needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+priv fn write_bodies(bodies: Vec<str>, rg_rows: u64) -> Segment needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     let recs: Vec<olly.core.Record> = Vec.from_fn(bodies.len()) { i => olly.core.Record { ts: i.to_i64(), body: bodies[i].clone() } }
     let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
-    let _ = write_segment_with("/m.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows })?
+    let _ = write_batches("/m.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows })?
     let s = Segment.open("/m.seg")?
     errdefer Segment.close(move s)
     let got = read_all(s)?
@@ -14,10 +14,10 @@ priv fn write_bodies(bodies: Vec<str>, rg_rows: u64) -> Segment needs { std.sys.
     s
 }
 
-priv fn templates_of(bodies: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+priv fn templates_of(bodies: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     let s = write_bodies(bodies, RG_ROWS)?
     defer Segment.close(move s)
-    let l = StrList.new()
+    let l = olly.core.StrList.new()
     s.read_templates(0, mut Scratch.new(), mut l)?
     Vec.from_fn(l.len()) { e => l.entry(e).to_vec() }
 }
@@ -25,7 +25,7 @@ priv fn templates_of(bodies: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fail
 priv const FRUIT: [str; 8] = ["apple", "pear", "plum", "fig", "kiwi", "lime", "date", "Äpfel"]
 
 test "words that vary become variables and words that repeat split the template" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         // Eight words in one place.
         assert templates_of(Vec.from_fn(400) { i => "ate a ${FRUIT[std.hash.mix64(i) % 8]} today" })? == [b"ate a \xFF today".to_vec()]
         // Two words with many rows each.
@@ -43,7 +43,7 @@ test "words that vary become variables and words that repeat split the template"
 }
 
 test "bodies with nothing in common stay bounded" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         // Random words from a large set, so that no place repeats, and random words from two, so that every place splits.
         let words: Vec<str> = Vec.from_fn(4000) { i => std.text.join(Vec.from_fn(1 + i % 9) { k => letters(std.hash.mix64(i * 9 + k)) }, " ") }
         assert templates_of(words)?.len() == 9
@@ -71,7 +71,7 @@ priv fn draw_body(mut t: std.Tape) -> str {
 }
 
 test "the text index never denies a variable that is there" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let bodies: Vec<str> = Vec.from_fn(1 + t.pick(400)) { _ => draw_body(mut t) }
         let s = write_bodies(bodies, 1 + t.pick(200))?
         defer Segment.close(move s)
@@ -106,7 +106,7 @@ test "the text index never denies a variable that is there" (seed: u64, mut t: s
 }
 
 test "the text index rules out what is not there" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         // Row group 0: ids of 16 digits. 1: short numbers. 2: words. 3: no variables. 4: no bodies.
         let bodies: Vec<str> = Vec.from_fn(500) { i =>
             match i / 100 {
@@ -149,7 +149,7 @@ test "lowercase words of eight bytes" (seed: u64, mut t: std.Tape) {
 }
 
 test "a damaged text index never traps" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let s = write_bodies(Vec.from_fn(300) { i => "user${std.hash.mix64(i) % 90} ate ${FRUIT[i % 8]}" }, 100)?
         defer Segment.close(move s)
         let rows: Vec<u64> = [100, 100, 100]

@@ -46,7 +46,7 @@ priv struct Merger {
     hash: Vec<u64>
     /// First token of each template, plus one end entry.
     first: Vec<u32>
-    shapes: Interner
+    shapes: olly.core.Interner
     shape: Vec<u8>
     shape_of: Vec<u32>
     order: Vec<u32>
@@ -61,21 +61,21 @@ priv struct Merger {
     /// Family that each template ended in.
     family_of: Vec<u32>
     done: Vec<Family>
-    vars: StrList
+    vars: olly.core.StrList
 }
 
 priv fn merger_new() -> Merger {
     Merger {
-        at: [], len: [], hash: [], first: [], shapes: interner_new(), shape: [], shape_of: [], order: [], rows: []
-        kinds: [], one: [], slots: [], first_slot: [], todo: [], family_of: [], done: [], vars: StrList.new()
+        at: [], len: [], hash: [], first: [], shapes: olly.core.interner_new(), shape: [], shape_of: [], order: [], rows: []
+        kinds: [], one: [], slots: [], first_slot: [], todo: [], family_of: [], done: [], vars: olly.core.StrList.new()
     }
 }
 
 /// Joins the templates in `list`. `ids` holds the template of each text and `vars` the variables of all
 /// texts, in order. Both follow the change.
-priv fn merge_templates(mut m: Merger, mut list: StrList, mut ids: Vec<u64>, mut vars: StrList, cls: [u8]) {
-    find_tokens(mut m, list, cls)
-    fill_all(mut m.rows, list.len(), 0u64)
+priv fn merge_templates(mut m: Merger, mut list: olly.core.StrList, mut ids: Vec<u64>, mut vars: olly.core.StrList) {
+    find_tokens(mut m, list)
+    olly.core.fill_all(mut m.rows, list.len(), 0u64)
     for e in ids { m.rows[e] += 1 }
     split_families(mut m, list)
     list_slots(mut m, list.len())
@@ -84,20 +84,20 @@ priv fn merge_templates(mut m: Merger, mut list: StrList, mut ids: Vec<u64>, mut
     if !changed { return }
     rewrite_vars(mut m, list, ids, vars)
     std.mem.swap(mut m.vars, mut vars)
-    let joined = StrList.new()
+    let joined = olly.core.StrList.new()
     for f in m.done { join_family(m, f, list, mut joined) }
     for i in 0..ids.len() { ids[i] = m.family_of[ids[i]].to_u64() }
     list = joined
 }
 
 /// Fills the token arrays and groups the templates by their separators.
-priv fn find_tokens(mut m: Merger, list: StrList, cls: [u8]) {
+priv fn find_tokens(mut m: Merger, list: olly.core.StrList) {
     m.at.clear()
     m.len.clear()
     m.hash.clear()
     m.first.clear()
     m.shape_of.clear()
-    interner_reset(mut m.shapes, list.len())
+    olly.core.interner_reset(mut m.shapes, list.len())
     for e in 0..list.len() {
         m.first.push(m.at.len().to_u32())
         let t = list.entry(e)
@@ -106,25 +106,25 @@ priv fn find_tokens(mut m: Merger, list: StrList, cls: [u8]) {
         let at: u64 = 0
         while at < t.len() {
             let from = at
-            while at < t.len() && cls[t[at].to_u64()] == 0 { at += 1 }
+            while at < t.len() && !olly.core.TOKEN_BYTE[t[at].to_u64()] { at += 1 }
             m.shape.push_bytes(t[from..at])
             if at == t.len() { break }
             let start = at
-            while at < t.len() && cls[t[at].to_u64()] != 0 { at += 1 }
-            m.shape.push_byte(VAR_MARK)
+            while at < t.len() && olly.core.TOKEN_BYTE[t[at].to_u64()] { at += 1 }
+            m.shape.push_byte(olly.core.VAR_MARK)
             m.at.push((base + start).to_u32())
             m.len.push((at - start).to_u32())
-            m.hash.push(if t[start] == VAR_MARK { MARK_HASH } else { std.hash.wyhash(t[start..at], 0) | 1 })
+            m.hash.push(if t[start] == olly.core.VAR_MARK { MARK_HASH } else { std.hash.wyhash(t[start..at], 0) | 1 })
         }
-        m.shape_of.push(intern(mut m.shapes, m.shape).to_u32())
+        m.shape_of.push(olly.core.intern(mut m.shapes, m.shape).to_u32())
     }
     m.first.push(m.at.len().to_u32())
 }
 
-/// Hash of the token VAR_MARK. No other token has an even one.
+/// Hash of the token olly.core.VAR_MARK. No other token has an even one.
 priv const MARK_HASH: u64 = 0
 
-priv fn split_families(mut m: Merger, list: StrList) {
+priv fn split_families(mut m: Merger, list: olly.core.StrList) {
     // Templates in the order of their groups, and of the list inside a group.
     let n = m.shape_of.len()
     let ends: Vec<u64> = Vec.filled(m.shapes.list.len(), 0u64)
@@ -134,7 +134,7 @@ priv fn split_families(mut m: Merger, list: StrList) {
         total += ends[i]
         ends[i] = total - ends[i]
     }
-    fill_all(mut m.order, n, 0u32)
+    olly.core.fill_all(mut m.order, n, 0u32)
     let starts = ends.clone()
     for e in 0..n {
         let s = m.shape_of[e].to_u64()
@@ -144,7 +144,7 @@ priv fn split_families(mut m: Merger, list: StrList) {
     m.kinds.clear()
     m.todo.clear()
     m.done.clear()
-    fill_all(mut m.family_of, n, 0u32)
+    olly.core.fill_all(mut m.family_of, n, 0u32)
     for s in 0..starts.len() {
         let e = m.order[starts[s]].to_u64()
         let kinds_at = m.kinds.len()
@@ -159,7 +159,7 @@ priv fn split_families(mut m: Merger, list: StrList) {
 }
 
 /// Decides the places of one family. It ends as one template or in parts on `m.todo`.
-priv fn split_family(mut m: Merger, list: StrList, f: Family) {
+priv fn split_family(mut m: Merger, list: olly.core.StrList, f: Family) {
     let places = (m.first[m.order[f.from].to_u64() + 1] - m.first[m.order[f.from].to_u64()]).to_u64()
     let rows: u64 = 0
     for k in f.from..f.to { rows += m.rows[m.order[k].to_u64()] }
@@ -187,7 +187,7 @@ priv fn split_family(mut m: Merger, list: StrList, f: Family) {
 }
 
 /// Number of different words at place `j`, or 0 when it must be a variable.
-priv fn words_at(m: Merger, list: StrList, f: Family, j: u64) -> u64 {
+priv fn words_at(m: Merger, list: olly.core.StrList, f: Family, j: u64) -> u64 {
     let have: [u64; 4] = [0; 4]
     let n: u64 = 0
     let one = m.first[m.order[f.from].to_u64()].to_u64() + j
@@ -211,9 +211,9 @@ priv fn all_marks(m: Merger, f: Family, j: u64) -> bool {
     true
 }
 
-priv fn token(m: Merger, list: StrList, t: u64) -> [u8] from { list } { list.data.view_range(m.at[t].to_u64(), (m.at[t] + m.len[t]).to_u64()) }
+priv fn token(m: Merger, list: olly.core.StrList, t: u64) -> [u8] from { list } { list.data.view_range(m.at[t].to_u64(), (m.at[t] + m.len[t]).to_u64()) }
 
-priv fn same_words(m: Merger, list: StrList, f: Family, j: u64) -> bool {
+priv fn same_words(m: Merger, list: olly.core.StrList, f: Family, j: u64) -> bool {
     let one = token(m, list, m.first[m.order[f.from].to_u64()].to_u64() + j)
     for k in f.from + 1..f.to { if !token(m, list, m.first[m.order[k].to_u64()].to_u64() + j).eq(one) { return false } }
     true
@@ -248,14 +248,14 @@ priv fn split_at(mut m: Merger, f: Family, j: u64, places: u64) {
 }
 
 /// Appends the template of a family. `m.vars` holds the variables of the first pass.
-priv fn join_family(m: Merger, f: Family, list: StrList, mut out: StrList) {
+priv fn join_family(m: Merger, f: Family, list: olly.core.StrList, mut out: olly.core.StrList) {
     let e = m.order[f.from].to_u64()
     let at = list.offs[e].to_u64()
     for t in m.first[e].to_u64()..m.first[e + 1].to_u64() {
         let p = f.kinds_at + t - m.first[e].to_u64()
         if m.kinds[p] == P_STATIC { continue }
         out.data.push_bytes(list.data.view_range(at, m.at[t].to_u64()))
-        if m.kinds[p] == P_ONE { out.data.push_bytes(m.vars.entry(m.one[p].to_u64())) } else { out.data.push_byte(VAR_MARK) }
+        if m.kinds[p] == P_ONE { out.data.push_bytes(m.vars.entry(m.one[p].to_u64())) } else { out.data.push_byte(olly.core.VAR_MARK) }
         at = (m.at[t] + m.len[t]).to_u64()
     }
     out.data.push_bytes(list.data.view_range(at, list.offs[e + 1].to_u64()))
@@ -282,10 +282,10 @@ priv fn list_slots(mut m: Merger, templates: u64) {
 }
 
 /// Finds the variables that have one value in all rows of their family.
-priv fn find_constants(mut m: Merger, ids: [u64], vars: StrList) {
+priv fn find_constants(mut m: Merger, ids: [u64], vars: olly.core.StrList) {
     let rows: Vec<u64> = Vec.filled(m.done.len(), 0u64)
     for id in ids { rows[m.family_of[id].to_u64()] += 1 }
-    fill_all(mut m.one, m.kinds.len(), NO_VAR)
+    olly.core.fill_all(mut m.one, m.kinds.len(), NO_VAR)
     // Places that hold more than one value.
     let mixed: Vec<bool> = Vec.filled(m.kinds.len(), false)
     let v: u64 = 0
@@ -316,19 +316,38 @@ priv fn find_constants(mut m: Merger, ids: [u64], vars: StrList) {
 }
 
 /// Fills `m.vars` with the variables of all texts under the new templates.
-priv fn rewrite_vars(mut m: Merger, list: StrList, ids: [u64], vars: StrList) {
-    list_clear(mut m.vars)
+@overflow(wrap)
+priv fn rewrite_vars(mut m: Merger, list: olly.core.StrList, ids: [u64], vars: olly.core.StrList) {
+    // Templates whose variables all stay, and no other one comes in.
+    let same: Vec<bool> = Vec.filled(list.len(), true)
+    for e in 0..list.len() {
+        let first = m.first[e].to_u64()
+        let kinds_at = m.done[m.family_of[e].to_u64()].kinds_at
+        for t in first..m.first[e + 1].to_u64() { if (m.hash[t] == MARK_HASH) != (m.kinds[kinds_at + t - first] == P_VAR) { same[e] = false } }
+    }
+    olly.core.list_clear(mut m.vars)
+    m.vars.data.reserve_u8(vars.data.len())
+    m.vars.offs.reserve(vars.len())
     let v: u64 = 0
+    // Variables that wait to be copied at once.
+    let from: u64 = 0
     for id in ids {
         let first = m.first[id].to_u64()
         let kinds_at = m.done[m.family_of[id].to_u64()].kinds_at
+        if same[id] {
+            v += (m.first_slot[id + 1] - m.first_slot[id]).to_u64()
+            continue
+        }
+        olly.core.list_append_range(mut m.vars, vars, from, v)
         for k in m.first_slot[id]..m.first_slot[id + 1] {
             let t = m.slots[k.to_u64()].to_u64()
             let mark = m.hash[t] == MARK_HASH
             if m.kinds[kinds_at + t - first] == P_VAR {
-                list_push(mut m.vars, if mark { vars.entry(v) } else { list.data.view_range(m.at[t].to_u64(), (m.at[t] + m.len[t]).to_u64()) })
+                olly.core.list_push(mut m.vars, if mark { vars.entry(v) } else { list.data.view_range(m.at[t].to_u64(), (m.at[t] + m.len[t]).to_u64()) })
             }
             if mark { v += 1 }
         }
+        from = v
     }
+    olly.core.list_append_range(mut m.vars, vars, from, v)
 }

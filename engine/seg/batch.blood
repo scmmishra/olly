@@ -1,0 +1,675 @@
+namespace olly.seg
+
+// A batch in memory as a segment with one row group. Its footer, text index and trace index are made of the
+// rows, so that a query prunes, counts and reads a batch in the way it does a row group of a file.
+//
+// The rows of a batch lie in rank order. Its runs are the kinds of the rows (see `olly.core.Kind`): they do not
+// lie side by side, so `RowGroup.mixed` is set. Chunks have the encoding `Batch` and hold no bytes.
+
+/// A batch with everything that is known before it gets its sequence numbers.
+pub struct NewBatch {
+    pub rows: olly.core.RowBuf
+    priv meta: Meta
+    priv cols: Vec<BatchCol>
+    priv minutes: Option<Minutes>
+    priv trace: TraceIndex
+    priv text: TextIndex
+}
+
+/// The rows of a segment that is a batch.
+priv struct BatchPart {
+    rows: Shared<olly.core.RowBuf>
+    /// Where the values of attribute column `C_ATTRS + i` are.
+    cols: Vec<BatchCol>
+    /// Counts per kind and minute, when there are few.
+    minutes: Option<Minutes>
+}
+
+/// Indexes in `RowBuf.cols` and `RowBuf.group_cols`, NOWHERE for none.
+@derive(Copy)
+priv struct BatchCol {
+    own: u32
+    shared: u32
+}
+
+/// Summarises the rows, which are at least one.
+pub fn NewBatch.of(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> NewBatch {
+    let n = rows.len()
+    let g = RowGroup { rows: n, min_ts: rows.min_ts, max_ts: rows.max_ts, cols: [], chunks: [], runs: [k.rows for k in rows.kinds], mixed: true }
+    if g.runs.len() == 0 { g.runs.push(n.to_u32()) }
+    add_core_chunks(rows, mut g)
+    let cols: Vec<BatchCol> = []
+    let attrs: Vec<Column> = []
+    add_attr_chunks(rows, mut cols, mut attrs, mut g)
+    let runs = g.runs.len()
+    let minutes = count_minutes(rows, runs)
+    let trace = index_new()
+    index_add(mut trace, trace_filter(distinct_ids(rows.trace)))
+    let text = text_indexer_new()
+    let uses: Vec<u64> = Vec.filled(rows.templates.len() + 1, 0u64)
+    for e in rows.template_ids { uses[e.to_u64()] += 1 }
+    uses.truncate(rows.templates.len())
+    text_index_add(mut text, .Some(text_part(mut text_scratch_new(), rows.templates, uses, rows.vars)))
+    let meta = Meta {
+        signal, gen: 0, rows: n, min_ts: rows.min_ts, max_ts: rows.max_ts, min_seq: 0, max_seq: n - 1, attrs, groups: [move g]
+        trace_index_len: 0, trace_index_off: 0, trace_index_sum: 0, text_index: NO_BLOB
+    }
+    NewBatch { rows, meta, cols, minutes, trace, text: text.index }
+}
+
+/// Bytes of memory that the batch takes, summaries included.
+pub fn NewBatch.bytes(b: NewBatch) -> u64 {
+    let n = b.rows.byte_len() + b.text.bytes() + (b.trace.words.len() + b.trace.starts.len()) * 8 + b.cols.len() * std.mem.size_of<BatchCol>()
+    n += std.mem.size_of<SegFile>() + b.meta.attrs.len() * std.mem.size_of<Column>()
+    for a in b.meta.attrs { n += a.key.len() }
+    for g in b.meta.groups {
+        n += g.cols.len() * 4 + g.runs.len() * 4
+        for c in g.chunks { n += std.mem.size_of<Chunk>() + c.value.len() }
+    }
+    if b.minutes is .Some(m) { n += m.rows.len() * 4 }
+    n
+}
+
+/// Gives the rows the sequence numbers from `base_seq` on.
+pub fn NewBatch.number(move b: NewBatch, base_seq: u64) -> SegFile {
+    let NewBatch { rows, meta, cols, minutes, trace, text } = move b
+    rows.base_seq = base_seq
+    meta.min_seq = base_seq
+    meta.max_seq += base_seq
+    let seg = Segment { path: "", file_bytes: 0, id: 0, meta, fd: .None, batch: .Some(BatchPart { rows: Shared.new(move rows), cols, minutes }) }
+    SegFile { seg, trace: std.sync.Mutex.new(Option<TraceIndex>.Some(trace)), text: std.sync.Mutex.new(Option<TextIndex>.Some(text)) }
+}
+
+/// A handle to the rows of a batch, or `.None` for a segment file.
+pub fn Segment.batch_rows(s: Segment) -> Option<Shared<olly.core.RowBuf>> { if s.batch is .Some(p) { .Some(p.rows.share()) } else { .None } }
+
+/// The records of these rows of a batch. None for a segment file.
+pub fn Segment.batch_records(s: Segment, rows: [u32]) -> Vec<olly.core.Record> { if s.batch is .Some(p) { p.rows.with { b => b.records(rows) } } else { [] } }
+
+@inline
+pub fn Segment.is_batch(s: Segment) -> bool { s.batch is .Some(_) }
+
+// ---- summaries ----
+
+priv fn batch_chunk(present: u64, lo: u64, hi: u64, raw_len: u64) -> Chunk {
+    Chunk { enc: Enc.Batch, present: present.to_u32(), lo, hi, value: [], absent: [], stored_len: 0, raw_len: clamp_len(raw_len), off: 0, sum: 0 }
+}
+
+priv fn const_chunk(rows: u64, value: Vec<u8>, lo: u64, hi: u64) -> Chunk {
+    Chunk { enc: Enc.Const, present: rows.to_u32(), lo, hi, value: value.clone(), absent: [], stored_len: 0, raw_len: 0, off: 0, sum: 0 }
+}
+
+priv fn add_core_chunks(b: olly.core.RowBuf, mut g: RowGroup) {
+    let n = b.len()
+    add_chunk(mut g, C_TS, batch_chunk(n, b.min_ts.to_u64(), b.max_ts.to_u64(), n * 8))
+    add_chunk(mut g, C_SEQ, batch_chunk(n, 0, std.u64.MAX, n * 8))
+    if b.dur.len() == 0 {
+        add_chunk(mut g, C_DUR, const_chunk(n, le8(0), 0, 0))
+    } else {
+        let (lo, hi) = min_max([bias(d) for d in b.dur])
+        add_chunk(mut g, C_DUR, batch_chunk(n, lo ^ SIGN, hi ^ SIGN, n * 8))
+    }
+    add_byte_chunk(n, b.num1, C_NUM1, mut g)
+    add_byte_chunk(n, b.num2, C_NUM2, mut g)
+    add_id_chunk(n, b.trace, 16, C_TRACE, mut g)
+    add_id_chunk(n, b.span, 8, C_SPAN, mut g)
+    add_id_chunk(n, b.parent, 8, C_PARENT, mut g)
+    add_name_chunk(b.service, C_SERVICE, mut g)
+    add_name_chunk(b.name, C_NAME, mut g)
+    let none = b.templates.len().to_u32()
+    let bodies: u64 = 0
+    for e in b.template_ids { if e != none { bodies += 1 } }
+    if bodies > 0 { add_chunk(mut g, C_BODY, batch_chunk(bodies, std.u64.MAX, 0, b.templates.data.len() + b.vars.data.len())) }
+}
+
+priv fn add_byte_chunk(n: u64, vals: Vec<u8>, col: u32, mut g: RowGroup) {
+    let lo: u8 = if vals.len() == 0 { 0 } else { 255 }
+    let hi: u8 = 0
+    for v in vals {
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+    }
+    add_chunk(mut g, col, if lo == hi { const_chunk(n, [lo], lo.to_u64(), hi.to_u64()) } else { batch_chunk(n, lo.to_u64(), hi.to_u64(), n) })
+}
+
+priv fn add_id_chunk(n: u64, ids: Vec<u8>, size: u64, col: u32, mut g: RowGroup) {
+    if ids.len() == 0 { return }
+    let some: u64 = 0
+    for i in 0..n { if olly.core.id_at(ids, size, i).len() > 0 { some += 1 } }
+    if some > 0 { add_chunk(mut g, col, batch_chunk(some, 0, 0, ids.len())) }
+}
+
+priv fn add_name_chunk(s: olly.core.Strs, col: u32, mut g: RowGroup) {
+    let none = empty_entry(s.list)
+    let some = s.ids.len()
+    if none < s.list.len() { for id in s.ids { if id.to_u64() == none { some -= 1 } } }
+    if some == 0 { return }
+    let fp = list_fingerprint(s.list)
+    if s.list.len() == 1 && s.list.data.len() <= MAX_CONST_STR {
+        add_chunk(mut g, col, const_chunk(some, s.list.data.clone(), fp, 0))
+    } else {
+        add_chunk(mut g, col, batch_chunk(some, fp, 0, s.list.data.len()))
+    }
+}
+
+/// The entry that is the empty string, or the number of entries.
+priv fn empty_entry(l: olly.core.StrList) -> u64 {
+    for e in 0..l.len() { if l.offs[e] == l.offs[e + 1] { return e } }
+    l.len()
+}
+
+/// Adds a chunk for every attribute column that has a value. Both lists of columns are in (key, type) order.
+priv fn add_attr_chunks(b: olly.core.RowBuf, mut cols: Vec<BatchCol>, mut attrs: Vec<Column>, mut g: RowGroup) {
+    let in_group: Vec<u64> = Vec.filled(b.groups, 0u64)
+    for x in b.group_of { in_group[x.to_u64()] += 1 }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < b.cols.len() || j < b.group_cols.len() {
+        let side = if i == b.cols.len() { Ordering.Greater } else if j == b.group_cols.len() { Ordering.Less } else { attr_cmp(b, b.cols[i], b.group_cols[j]) }
+        let at = BatchCol { own: if side is .Greater { NOWHERE } else { i.to_u32() }, shared: if side is .Less { NOWHERE } else { j.to_u32() } }
+        let c = if at.own == NOWHERE { b.group_cols.get_view(j) } else { b.cols.get_view(i) }
+        if at.own != NOWHERE { i += 1 }
+        if at.shared != NOWHERE { j += 1 }
+        let .Some(c) = c else { continue }
+        attrs.push(Column { key: b.keys[c.key.to_u64()].clone(), ty: c.ty })
+        cols.push(at)
+        let present = if at.own == NOWHERE { 0 } else { b.cols[at.own.to_u64()].n }
+        if at.shared != NOWHERE { present += rows_in_groups(b.group_cols[at.shared.to_u64()], in_group) }
+        let (lo, hi) = attr_range(b, at)
+        let raw = attr_text(b, at) + present * 4
+        let one = at.own == NOWHERE || at.shared == NOWHERE
+        if one && present == b.len() && c.ty == olly.core.T_STR && c.strs.is_dict && c.strs.list.len() == 1 && c.strs.list.data.len() <= MAX_CONST_STR {
+            add_chunk(mut g, C_ATTRS + (cols.len() - 1).to_u32(), const_chunk(present, c.strs.list.data.clone(), lo, 0))
+        } else {
+            add_chunk(mut g, C_ATTRS + (cols.len() - 1).to_u32(), batch_chunk(present, lo, hi, raw))
+            // With values of rows and of groups in one column, the statistic says nothing.
+            let n = c.strs.list.len()
+            if one && c.ty == olly.core.T_STR && c.strs.is_dict && n > FINGERPRINT_MAX && n <= FILTER_VALUES {
+                let last = g.chunks.len() - 1
+                g.chunks[last].filter = value_filter(c.strs.list)
+            }
+        }
+    }
+}
+
+priv fn attr_cmp(b: olly.core.RowBuf, x: olly.core.AttrCol, y: olly.core.AttrCol) -> Ordering {
+    if x.key == y.key { return x.ty.cmp(y.ty) }
+    std.bytes.cmp(b.keys[x.key.to_u64()], b.keys[y.key.to_u64()])
+}
+
+/// Rows whose group has a value in `c`.
+priv fn rows_in_groups(c: olly.core.AttrCol, in_group: [u64]) -> u64 {
+    let n: u64 = 0
+    for k in 0..c.n { n += in_group[if c.rows.len() == 0 { k } else { c.rows[k].to_u64() }] }
+    n
+}
+
+/// Bytes of the strings of a column.
+priv fn attr_text(b: olly.core.RowBuf, at: BatchCol) -> u64 {
+    let n: u64 = 0
+    if at.own != NOWHERE { n += b.cols[at.own.to_u64()].strs.list.data.len() }
+    if at.shared != NOWHERE { n += b.group_cols[at.shared.to_u64()].strs.list.data.len() }
+    n
+}
+
+/// The statistic of an attribute column, see `Chunk.lo`.
+priv fn attr_range(b: olly.core.RowBuf, at: BatchCol) -> (u64, u64) {
+    let (lo, hi) = if at.own == NOWHERE { col_range(b.group_cols[at.shared.to_u64()]) } else { col_range(b.cols[at.own.to_u64()]) }
+    if at.own == NOWHERE || at.shared == NOWHERE { return (lo, hi) }
+    let (l2, h2) = col_range(b.group_cols[at.shared.to_u64()])
+    match b.cols[at.own.to_u64()].ty {
+        olly.core.T_STR => (lo | l2, 0)
+        olly.core.T_INT => (std.num.min(lo.to_i64(), l2.to_i64()).to_u64(), std.num.max(hi.to_i64(), h2.to_i64()).to_u64())
+        olly.core.T_FLOAT => float_range([lo, l2, hi, h2])
+        _ => (0, 0)
+    }
+}
+
+priv fn col_range(c: olly.core.AttrCol) -> (u64, u64) {
+    match c.ty {
+        olly.core.T_STR => (if c.strs.is_dict { list_fingerprint(c.strs.list) } else { std.u64.MAX }, 0)
+        olly.core.T_INT => {
+            let lo = c.nums[0].to_i64()
+            let hi = lo
+            for x in c.nums {
+                lo = std.num.min(lo, x.to_i64())
+                hi = std.num.max(hi, x.to_i64())
+            }
+            (lo.to_u64(), hi.to_u64())
+        }
+        olly.core.T_FLOAT => float_range(c.nums)
+        _ => (0, 0)
+    }
+}
+
+/// `ts` counted by kind and minute, like the Minutes chunk of a file. `.None` when that takes much room.
+priv fn count_minutes(b: olly.core.RowBuf, runs: u64) -> Option<Minutes> {
+    let first = floor_div(b.min_ts, MINUTE)
+    let last = floor_div(b.max_ts, MINUTE)
+    let span = (last - first).to_u64()
+    if span >= MAX_MINUTES / runs { return .None }
+    let m = Minutes { first: first * MINUTE, count: span + 1, rows: Vec.filled((span + 1) * runs, 0u32) }
+    // Rows lie in time order, so the minute seldom changes.
+    let at: u64 = 0
+    let end = first
+    for i in 0..b.len() {
+        if i == 0 || b.ts[i] - m.first >= MINUTE * (end - first + 1) {
+            end = floor_div(b.ts[i], MINUTE)
+            at = (end - first).to_u64() * runs
+        }
+        m.rows[at + (if runs == 1 { 0 } else { b.kind_of[i].to_u64() })] += 1
+    }
+    .Some(m)
+}
+
+/// The different ids among 16-byte ids. One may come twice when others lie between.
+priv fn distinct_ids(ids: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..ids.len() / 16 {
+        let id = olly.core.id_at(ids, 16, i)
+        if id.len() == 0 || (out.len() > 0 && out.view_range(out.len() - 16, out.len()).eq(id)) { continue }
+        out.push_bytes(id)
+    }
+    out
+}
+
+// ---- column reads, for the functions of the same purpose in reader.blood and runs.blood ----
+
+/// Index of the value of every row in one column of a batch, or NOWHERE.
+priv fn value_of_rows(b: olly.core.RowBuf, at: BatchCol, shared: bool, mut out: Vec<u32>) {
+    if shared {
+        let c = b.group_cols.get_view(at.shared.to_u64())
+        let .Some(c) = c else { return }
+        let val_of: Vec<u32> = Vec.filled(b.groups, NOWHERE)
+        for k in 0..c.n { val_of[if c.rows.len() == 0 { k } else { c.rows[k].to_u64() }] = k.to_u32() }
+        out.clear()
+        out.reserve(b.len())
+        for x in b.group_of { out.push(val_of[x.to_u64()]) }
+        return
+    }
+    let c = b.cols.get_view(at.own.to_u64())
+    let .Some(c) = c else { return }
+    if c.rows.len() == 0 {
+        out.clear()
+        out.reserve(b.len())
+        for i in 0..b.len() { out.push(i.to_u32()) }
+        return
+    }
+    olly.core.fill_all(mut out, b.len(), NOWHERE)
+    for k in 0..c.rows.len() { out[c.rows[k].to_u64()] = k.to_u32() }
+}
+
+/// Calls `put(row, bits)` for every value of a column of numbers.
+priv fn each_num(b: olly.core.RowBuf, at: BatchCol, put: (u64, u64) -> ()) {
+    let which: Vec<u32> = []
+    for shared in [false, true] {
+        if (if shared { at.shared } else { at.own }) == NOWHERE { continue }
+        value_of_rows(b, at, shared, mut which)
+        let nums = if shared { b.group_cols[at.shared.to_u64()].nums.view_of() } else { b.cols[at.own.to_u64()].nums.view_of() }
+        for i in 0..which.len() { if which[i] != NOWHERE { put(i, nums[which[i].to_u64()]) } }
+    }
+}
+
+priv fn batch_col(p: BatchPart, col: u32) -> BatchCol { p.cols[(col - C_ATTRS).to_u64()] }
+
+priv fn batch_int(p: BatchPart, col: u32, mut out: IntCol) {
+    p.rows.with { b =>
+        let n = b.len()
+        if col == C_DUR {
+            out.vals.clear()
+            out.vals.append_copy(b.dur)
+            fill_ones(mut out.present, n)
+            out.n_present = n
+            return
+        }
+        let at = batch_col(p, col)
+        if at.shared == NOWHERE && b.cols[at.own.to_u64()].rows.len() == 0 {
+            out.vals.clear()
+            out.vals.reserve(n)
+            for x in b.cols[at.own.to_u64()].nums { out.vals.push(x.to_i64()) }
+            fill_ones(mut out.present, n)
+            out.n_present = n
+            return
+        }
+        olly.core.fill_all(mut out.vals, n, 0i64)
+        olly.core.fill_all(mut out.present, words_for(n), 0u64)
+        out.n_present = 0
+        each_num(b, at) { i, x =>
+            out.vals[i] = x.to_i64()
+            set_bit(mut out.present, i)
+            out.n_present += 1
+        }
+    }
+}
+
+priv fn batch_float(p: BatchPart, col: u32, mut out: FloatCol) {
+    p.rows.with { b =>
+        olly.core.fill_all(mut out.vals, b.len(), 0.0f64)
+        olly.core.fill_all(mut out.present, words_for(b.len()), 0u64)
+        out.n_present = 0
+        each_num(b, batch_col(p, col)) { i, x =>
+            out.vals[i] = std.f64.from_bits(x)
+            set_bit(mut out.present, i)
+            out.n_present += 1
+        }
+    }
+}
+
+priv fn batch_bool(p: BatchPart, col: u32, mut out: BoolCol) {
+    p.rows.with { b =>
+        olly.core.fill_all(mut out.vals, words_for(b.len()), 0u64)
+        olly.core.fill_all(mut out.present, words_for(b.len()), 0u64)
+        out.n_present = 0
+        each_num(b, batch_col(p, col)) { i, x =>
+            if x != 0 { set_bit(mut out.vals, i) }
+            set_bit(mut out.present, i)
+            out.n_present += 1
+        }
+    }
+}
+
+priv fn batch_str(p: BatchPart, col: u32, mut out: StrCol) {
+    p.rows.with { b =>
+        olly.core.list_clear(mut out.list)
+        out.ids.clear()
+        out.present.clear()
+        out.is_dict = true
+        if col < C_ATTRS {
+            if col == C_SERVICE { batch_names(b.service, mut out) } else { batch_names(b.name, mut out) }
+            return
+        }
+        let at = batch_col(p, col)
+        let plain = (at.own != NOWHERE && !b.cols[at.own.to_u64()].strs.is_dict) || (at.shared != NOWHERE && !b.group_cols[at.shared.to_u64()].strs.is_dict)
+        let which: Vec<u32> = []
+        if plain {
+            batch_texts(b, at, mut out)
+            return
+        }
+        olly.core.fill_all(mut out.ids, b.len(), NOWHERE)
+        out.n_present = 0
+        for shared in [false, true] {
+            if (if shared { at.shared } else { at.own }) == NOWHERE { continue }
+            let c = if shared { b.group_cols.get_view(at.shared.to_u64()) } else { b.cols.get_view(at.own.to_u64()) }
+            let .Some(c) = c else { continue }
+            let base = out.list.len().to_u32()
+            olly.core.list_append(mut out.list, c.strs.list)
+            value_of_rows(b, at, shared, mut which)
+            for i in 0..which.len() {
+                if which[i] == NOWHERE { continue }
+                out.ids[i] = base + c.strs.ids[which[i].to_u64()]
+                out.n_present += 1
+            }
+        }
+        let none = out.list.len().to_u32()
+        for id in mut out.ids { if id == NOWHERE { id = none } }
+    }
+}
+
+/// The rows of a column of which some strings are not in a dictionary.
+priv fn batch_texts(b: olly.core.RowBuf, at: BatchCol, mut out: StrCol) {
+    let own: Vec<u32> = []
+    let shared: Vec<u32> = []
+    if at.own != NOWHERE { value_of_rows(b, at, false, mut own) }
+    if at.shared != NOWHERE { value_of_rows(b, at, true, mut shared) }
+    out.is_dict = false
+    out.n_present = 0
+    olly.core.fill_all(mut out.present, words_for(b.len()), 0u64)
+    for i in 0..b.len() {
+        if own.len() > 0 && own[i] != NOWHERE {
+            olly.core.list_push(mut out.list, b.cols[at.own.to_u64()].strs.get(own[i].to_u64()))
+        } else if shared.len() > 0 && shared[i] != NOWHERE {
+            olly.core.list_push(mut out.list, b.group_cols[at.shared.to_u64()].strs.get(shared[i].to_u64()))
+        } else {
+            olly.core.list_push(mut out.list, [])
+            continue
+        }
+        set_bit(mut out.present, i)
+        out.n_present += 1
+    }
+}
+
+/// Fills `out` from `service` or `name`, where the empty string stands for a missing one.
+priv fn batch_names(s: olly.core.Strs, mut out: StrCol) {
+    olly.core.list_append(mut out.list, s.list)
+    let empty = empty_entry(s.list).to_u32()
+    let none = s.list.len().to_u32()
+    out.ids.reserve(s.ids.len())
+    out.n_present = 0
+    for id in s.ids {
+        out.ids.push(if id == empty { none } else { id })
+        out.n_present += if id == empty { 0 } else { 1 }
+    }
+}
+
+priv fn batch_ids(ids: [u8], rows: u64, mut out: IdCol) {
+    out.data.clear()
+    out.data.push_bytes(ids)
+    out.data.resize_u8(rows * 8, 0)
+    olly.core.fill_all(mut out.present, words_for(rows), 0u64)
+    out.n_present = 0
+    for i in 0..ids.len() / 8 {
+        if std.bytes.load_u64_le(ids, i * 8) == 0 { continue }
+        set_bit(mut out.present, i)
+        out.n_present += 1
+    }
+}
+
+priv fn batch_trace(ids: [u8], rows: u64, mut out: TraceCol) {
+    out.dict.clear()
+    out.ids.clear()
+    let seen = olly.core.interner_new()
+    for i in 0..rows {
+        let id = olly.core.id_at(ids, 16, i)
+        out.ids.push(if id.len() == 0 { NOWHERE } else { olly.core.intern(mut seen, id).to_u32() })
+    }
+    out.dict.push_bytes(seen.list.data)
+    let none = seen.list.len().to_u32()
+    for id in mut out.ids { if id == NOWHERE { id = none } }
+}
+
+/// `service` or `name` of every kind.
+priv fn batch_kind_str(b: olly.core.RowBuf, col: u32, mut out: StrCol) {
+    let ids: Vec<u32> = [if col == C_SERVICE { k.service } else { k.name } for k in b.kinds]
+    olly.core.list_clear(mut out.list)
+    out.ids.clear()
+    out.present.clear()
+    out.is_dict = true
+    let list = if col == C_SERVICE { b.service.list.clone() } else { b.name.list.clone() }
+    batch_names(olly.core.Strs { ids, list }, mut out)
+}
+
+/// Sets the rows that have a variable which `find` marks.
+priv fn batch_search(b: olly.core.RowBuf, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) {
+    let hits: Vec<u64> = []
+    find(b.vars, mut hits)
+    let row: u64 = 0
+    for w in 0..hits.len() {
+        let left = hits[w]
+        while left != 0 {
+            let v = w * 64 + left.trailing_zeros()
+            left &= left - 1
+            while b.first_var[row + 1] <= v { row += 1 }
+            set_bit(mut out, row)
+        }
+    }
+}
+
+/// `RankWalk.take` for a batch, where every rank is the row of that number.
+priv fn take_batch(b: olly.core.RowBuf, mut w: RankWalk, runs: [u64], rows: [u64], most: u64, mut ranks: Vec<u32>, mut out: Vec<u32>) {
+    let (lo, hi) = w.range
+    w.left = (std.num.max(w.left.0, lo), std.num.min(w.left.1, hi))
+    let n: u64 = 0
+    while n < most && w.left.0 < w.left.1 {
+        let r = if w.desc { w.left.1 - 1 } else { w.left.0 }
+        if w.desc { w.left.1 = r } else { w.left.0 = r + 1 }
+        if runs.len() > 0 && !bit(runs, if b.kinds.len() == 0 { 0 } else { b.kind_of[r].to_u64() }) { continue }
+        if rows.len() > 0 && !bit(rows, r) { continue }
+        ranks.push(r.to_u32())
+        out.push(r.to_u32())
+        n += 1
+    }
+}
+
+// ---- from a file back to batches ----
+
+/// The rows of a row group as a batch, in (ts, seq) order. Fails when their sequence numbers lie more than 2^32 apart.
+pub fn Segment.to_rows(s: Segment, rg: u64, mut sc: Scratch) -> olly.core.RowBuf needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let n = rows_of(s, rg)?
+    // The row of every rank, since a batch has its rows in rank order.
+    let row_of: Vec<u32> = if need_order(s, rg, mut sc)? { sc.row_of.clone() } else { Vec.from_fn(n) { i => i.to_u32() } }
+    let b = olly.core.RowBuf.new()
+    let seqs: Vec<u64> = []
+    s.read_times(rg, Vec.from_fn(n) { i => i.to_u32() }, mut sc, mut b.ts, mut seqs)?
+    b.min_ts = b.ts[0]
+    b.max_ts = b.ts[n - 1]
+    let (lo, hi) = min_max(seqs)
+    if hi - lo >= 0xFFFF_FFFF { fail bad("sequence numbers are too far apart") }
+    b.base_seq = lo
+    b.seqs = [(x - lo).to_u32() for x in seqs]
+    let ints = IntCol {}
+    s.read_int(rg, C_DUR, mut sc, mut ints)?
+    if ints.vals.any({ x => x != 0 }) { b.dur = [ints.vals[r.to_u64()] for r in row_of] }
+    let bytes: Vec<u8> = []
+    s.read_u8(rg, C_NUM1, mut sc, mut bytes)?
+    if bytes.any({ x => x != 0 }) { b.num1 = [bytes[r.to_u64()] for r in row_of] }
+    s.read_u8(rg, C_NUM2, mut sc, mut bytes)?
+    if bytes.any({ x => x != 0 }) { b.num2 = [bytes[r.to_u64()] for r in row_of] }
+    if s.chunk(rg, C_TRACE).is_some() {
+        let c = TraceCol {}
+        s.read_trace(rg, mut sc, mut c)?
+        for r in row_of {
+            let id = c.get(r.to_u64())
+            if id.len() == 0 { b.trace.resize_u8(b.trace.len() + 16, 0) } else { b.trace.push_bytes(id) }
+        }
+    }
+    let ids = IdCol {}
+    if s.chunk(rg, C_SPAN).is_some() {
+        s.read_id(rg, C_SPAN, mut sc, mut ids)?
+        for r in row_of { b.span.push_bytes(ids.data.view_range(r.to_u64() * 8, r.to_u64() * 8 + 8)) }
+    }
+    if s.chunk(rg, C_PARENT).is_some() {
+        s.read_id(rg, C_PARENT, mut sc, mut ids)?
+        for r in row_of { b.parent.push_bytes(ids.data.view_range(r.to_u64() * 8, r.to_u64() * 8 + 8)) }
+    }
+    let col = StrCol.new()
+    s.read_str(rg, C_SERVICE, mut sc, mut col)?
+    b.service = names_of(col, row_of)
+    s.read_str(rg, C_NAME, mut sc, mut col)?
+    b.name = names_of(col, row_of)
+    bodies_of(s, rg, row_of, mut sc, mut b)?
+    for k in 0..s.meta.attrs.len() {
+        let id = C_ATTRS + k.to_u32()
+        if s.chunk(rg, id).is_none() { continue }
+        let key = s.meta.attrs[k].key.clone()
+        // Columns of one key lie side by side.
+        if b.keys.len() == 0 || b.keys[b.keys.len() - 1] != key { b.keys.push(key) }
+        let c = attr_col_of(s, rg, id, s.meta.attrs[k].ty, row_of, mut sc)?
+        c.key = (b.keys.len() - 1).to_u16()
+        b.cols.push(c)
+    }
+    olly.core.derive(mut b)
+    b
+}
+
+/// The values of a string column as a dictionary over all rows, with the empty string for a missing one.
+priv fn names_of(c: StrCol, row_of: [u32]) -> olly.core.Strs {
+    let t = olly.core.interner_new()
+    let map: Vec<u32> = if c.is_dict { Vec.from_fn(c.list.len()) { e => olly.core.intern(mut t, c.list.entry(e)).to_u32() } } else { [] }
+    let ids: Vec<u32> = Vec.with_capacity(row_of.len())
+    for r in row_of {
+        if c.is_dict && c.ids[r.to_u64()] < map.len() {
+            ids.push(map[c.ids[r.to_u64()].to_u64()])
+        } else if !c.is_dict && c.get(r.to_u64()) is .Some(x) {
+            ids.push(olly.core.intern(mut t, x).to_u32())
+        } else {
+            ids.push(olly.core.intern(mut t, []).to_u32())
+        }
+    }
+    olly.core.Strs { ids, list: t.list }
+}
+
+priv fn bodies_of(s: Segment, rg: u64, row_of: [u32], mut sc: Scratch, mut b: olly.core.RowBuf) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let c = BodyCol.new()
+    s.read_body(rg, mut sc, mut c)?
+    if c.is_template {
+        b.templates = c.templates.clone()
+        for r in row_of {
+            b.template_ids.push(c.ids[r.to_u64()])
+            olly.core.list_append_range(mut b.vars, c.vars, c.first_var[r.to_u64()].to_u64(), c.first_var[r.to_u64() + 1].to_u64())
+        }
+        return
+    }
+    let t = olly.core.interner_new()
+    let m = olly.core.ByteMap.new()
+    let text: Vec<u8> = []
+    let missing: Vec<u64> = []
+    for i in 0..row_of.len() {
+        if c.text.get(row_of[i].to_u64()) is .Some(x) {
+            if !olly.core.split_body(x, mut m, mut text, mut b.vars) { fail bad("a body is not UTF-8") }
+            b.template_ids.push(olly.core.intern(mut t, text).to_u32())
+        } else {
+            missing.push(i)
+            b.template_ids.push(0)
+        }
+    }
+    b.templates = t.list
+    for i in missing { b.template_ids[i] = b.templates.len().to_u32() }
+}
+
+/// One attribute column. Its `key` is not set.
+priv fn attr_col_of(s: Segment, rg: u64, col: u32, ty: u8, row_of: [u32], mut sc: Scratch) -> olly.core.AttrCol needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let c = olly.core.AttrCol { key: 0, ty, strs: olly.core.Strs.new() }
+    match ty {
+        olly.core.T_INT => {
+            let x = IntCol {}
+            s.read_int(rg, col, mut sc, mut x)?
+            for i in 0..row_of.len() {
+                let r = row_of[i].to_u64()
+                if !bit(x.present, r) { continue }
+                c.rows.push(i.to_u32())
+                c.nums.push(x.vals[r].to_u64())
+            }
+        }
+        olly.core.T_FLOAT => {
+            let x = FloatCol {}
+            s.read_float(rg, col, mut sc, mut x)?
+            for i in 0..row_of.len() {
+                let r = row_of[i].to_u64()
+                if !bit(x.present, r) { continue }
+                c.rows.push(i.to_u32())
+                c.nums.push(std.f64.to_bits(x.vals[r]))
+            }
+        }
+        olly.core.T_BOOL => {
+            let x = BoolCol {}
+            s.read_bool(rg, col, mut sc, mut x)?
+            for i in 0..row_of.len() {
+                let r = row_of[i].to_u64()
+                if !bit(x.present, r) { continue }
+                c.rows.push(i.to_u32())
+                c.nums.push(if bit(x.vals, r) { 1 } else { 0 })
+            }
+        }
+        _ => {
+            let x = StrCol.new()
+            s.read_str(rg, col, mut sc, mut x)?
+            c.strs.is_dict = x.is_dict
+            if x.is_dict { c.strs.list = x.list.clone() }
+            for i in 0..row_of.len() {
+                let r = row_of[i].to_u64()
+                if x.is_dict {
+                    if x.ids[r] == x.list.len() { continue }
+                    c.strs.ids.push(x.ids[r])
+                } else {
+                    let .Some(text) = x.get(r) else { continue }
+                    olly.core.list_push(mut c.strs.list, text)
+                }
+                c.rows.push(i.to_u32())
+            }
+        }
+    }
+    c.n = c.rows.len()
+    if c.n == 0 { fail damaged(s, rg, col, "no value in a chunk") }
+    if c.n == row_of.len() { c.rows = [] }
+    c
+}

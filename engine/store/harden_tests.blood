@@ -159,7 +159,7 @@ priv fn hold_tails(core: Core, held: std.sync.WaitFlag, go: std.sync.WaitFlag) {
 }
 
 /// Stores the rows `id0 .. id0 + 5`.
-priv fn stores(core: Core, id0: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn stores(core: Core, id0: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     (try ingest_batch(core, LOGS, rows_of(id0, 5, T0, 1))).is_ok()
 }
 
@@ -249,12 +249,12 @@ test "two generations are flushed at once, and a third tick still does its other
             let b = fork { ticks(core) }
             let two = one && waiting(2)
             let c = try run_tick(core)
-            // The copies of both count, so the ceiling holds during a flush.
+            // The rows of both count until their segments are visible.
             let mem = core.view.with { v => view_mem_bytes(v) - v.active.bytes }
             let rows = core.view.with { v => v.frozen.view_linear()[0].bytes }
             Faults.set(FaultState {})
             let n = a.join_ok() + b.join_ok()
-            (two && mem >= 4 * rows, n, c)
+            (two && mem >= 2 * rows, n, c)
         }
         assert first
         assert third is .Ok(t) && t.flushed_generations == 0 && t.deleted_segments == 1
@@ -383,7 +383,7 @@ test "sequence numbers go on without a gap when a spare comes into use" {
 // ---- ceilings ----
 
 test "a batch that can never fit is TooLarge, not Busy" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { max_memory_bytes: 5_000, ..test_config() }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { max_memory_bytes: 15_000, ..test_config() }) } {
         assert (try put(LOGS, 0, 200)) is .Err(.TooLarge(_))
         let st = Store.stats()
         assert st.rejected_busy == 0 && !st.read_only
@@ -403,7 +403,7 @@ priv fn tick_below(max: u64, done: Atomic<bool>) -> bool needs { Store } {
 }
 
 test "many callers at the memory ceiling all get through and never pass it" {
-    let max: u64 = 6_000
+    let max: u64 = 9_000
     let cfg = olly.engine.Config { max_memory_bytes: max, ..test_config() }
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(cfg) } {
         let done: Atomic<bool> = Atomic.new(false)
@@ -413,7 +413,8 @@ test "many callers at the memory ceiling all get through and never pass it" {
             let who: Vec<u64> = [c for c in 0..24]
             let _ = std.tasks.par_map_dynamic(who, 1) { c =>
                 for i in 0..30 {
-                    while (try put(LOGS, (c * 30 + i) * 4, 4)) is .Err(_) { busy.fetch_add(1, .SeqCst) }
+                    // Another error than `Busy` leaves its rows out, which the count below finds.
+                    while (try put(LOGS, (c * 30 + i) * 4, 4)) is .Err(.Busy(_)) { busy.fetch_add(1, .SeqCst) }
                 }
                 c
             }
@@ -433,7 +434,7 @@ test "many callers at the memory ceiling all get through and never pass it" {
 test "callers that race for the last memory cannot pass the ceiling together" {
     // No tick runs, so what was let in stays in memory.
     for round in 0..40 {
-        let max: u64 = 3_000 + round * 7
+        let max: u64 = 30_000 + round * 70
         provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(olly.engine.Config { max_memory_bytes: max, memtable_rows: 100_000, ..test_config() }) } {
             let sent = storm(16, 10, 0)
             assert stored(sent) < 160 && stored(sent) > 0
@@ -543,7 +544,7 @@ test "a tick finds out that writes work again" {
 
 test "a full disk that got space back is writable without a write" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, Store.Live(test_config()) } {
-        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 3000 })
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1000 })
         assert (try put(LOGS, 0, 100)) is .Err(.DiskFull(_))
         let _ = try Store.tick()
         assert Store.stats().read_only

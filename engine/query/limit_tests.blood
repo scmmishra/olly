@@ -16,11 +16,11 @@ priv fn count_by(field: olly.core.Field) -> olly.core.Query {
 priv fn errors(q: olly.core.Query, w: World, ctl: Ctl) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks, Stop } {
     let pats = olly.api.Patterns.compile([]) catch { _ => return ("?", "?") }
     let rows: str = try {
-        let _ = run_rows(q, pats, w.mem, w.segs, ctl)?
+        let _ = run_rows(q, pats, w.segs, ctl)?
         ""
     } catch { e => error_name(e) }
     let groups: str = try {
-        let _ = run_groups(q, pats, w.mem, w.segs, ctl)?
+        let _ = run_groups(q, pats, w.segs, ctl)?
         ""
     } catch { e => error_name(e) }
     (rows, groups)
@@ -60,7 +60,7 @@ test "deadline, cancel and memory stop a query" {
 
 test "a query over a million groups fails" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
         for part in 0..4 {
             let rb = olly.core.RowBuilder.new()
@@ -68,21 +68,21 @@ test "a query over a million groups fails" {
                 rb.begin((part * 250_000 + i).to_i64(), 0, 0, 0, [], [], [], "", "", "")
                 rb.end()
             }
-            w.mem.push_linear(std.sync.Shared.new(rb.finish()))
+            w.segs.push_linear(batch_seg(olly.core.Signal.Logs, rb.finish()))
         }
         let pats = olly.api.Patterns.compile([])?
-        assert run_groups(count_by(.Ts), pats, w.mem, w.segs, Ctl {})?.groups.len() == 1_000_000
+        assert run_groups(count_by(.Ts), pats, w.segs, Ctl {})?.groups.len() == 1_000_000
         let rb = olly.core.RowBuilder.new()
         rb.begin(5_000_000, 0, 0, 0, [], [], [], "", "", "")
         rb.end()
-        w.mem.push_linear(std.sync.Shared.new(rb.finish()))
-        assert (try run_groups(count_by(.Ts), pats, w.mem, w.segs, Ctl {})) is .Err(.MemoryExceeded)
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, rb.finish()))
+        assert (try run_groups(count_by(.Ts), pats, w.segs, Ctl {})) is .Err(.MemoryExceeded)
     }
 }
 
 /// `parts` batches of `each` rows. Batch `p` holds the timestamps from `p * apart` on.
 priv fn numbered(parts: u64, each: u64, apart: u64) -> World {
-    let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+    let w = World { segs: Vec.new_linear() }
     for p in 0..parts {
         let rb = olly.core.RowBuilder.new()
         for i in 0..each {
@@ -91,7 +91,7 @@ priv fn numbered(parts: u64, each: u64, apart: u64) -> World {
         }
         let b = rb.finish()
         b.base_seq = p * each + 1
-        w.mem.push_linear(std.sync.Shared.new(move b))
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, move b))
     }
     w
 }
@@ -102,12 +102,12 @@ test "groups that several workers hold count once against the group limit" {
         let w = numbered(8, 300_000, 0)
         defer close_world(move w)
         let pats = olly.api.Patterns.compile([])?
-        let got = run_groups(count_by(.Ts), pats, w.mem, w.segs, Ctl {})?
+        let got = run_groups(count_by(.Ts), pats, w.segs, Ctl {})?
         assert got.groups.len() == 300_000 && !got.groups.any({ g => g.vals[0] != .Some(8.0) })
         // Batches that share half of their groups: 1.05M distinct ones.
         let wide = numbered(6, 300_000, 150_000)
         defer close_world(move wide)
-        assert (try run_groups(count_by(.Ts), pats, wide.mem, wide.segs, Ctl {})) is .Err(.MemoryExceeded)
+        assert (try run_groups(count_by(.Ts), pats, wide.segs, Ctl {})) is .Err(.MemoryExceeded)
     }
 }
 
@@ -116,9 +116,9 @@ test "merging partials keeps every kind of state" {
         let recs: Vec<olly.core.Record> = Vec.from_fn(6000) { i =>
             olly.core.Record { ts: i.to_i64(), seq: i + 1, dur: (i * 7 % 1000).to_i64(), service: "s${i % 700}", body: if i % 3 == 0 { "" } else { "b${i % 11}" } }
         }
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
-        for p in 0..60 { w.mem.push_linear(std.sync.Shared.new(batch_of(recs[p * 100..p * 100 + 100]))) }
+        for p in 0..60 { w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[p * 100..p * 100 + 100]))) }
         let aggs: Vec<olly.core.Agg> = [
             olly.core.Agg { func: .Count }, olly.core.Agg { func: .Count, field: .Some(.Body) }, olly.core.Agg { func: .CountDistinct, field: .Some(.Body) },
             olly.core.Agg { func: .Sum, field: .Some(.Dur) }, olly.core.Agg { func: .Min, field: .Some(.Dur) }, olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.5 },
@@ -151,12 +151,12 @@ test "large rows are checked against the budget before they are built" {
         for same in [true, false] {
             let recs = wide_rows(same)
             let name = "wide-$same.seg"
-            let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+            let w = World { segs: Vec.new_linear() }
             defer close_world(move w)
             w.segs.push_linear(write_seg(dir, name, olly.core.Signal.Logs, [batch_of(recs)], 25)?)
-            let m = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+            let m = World { segs: Vec.new_linear() }
             defer close_world(move m)
-            m.mem.push_linear(std.sync.Shared.new(batch_of(recs)))
+            m.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs)))
             assert row_error(50, w, 300_000) == "memory" && row_error(50, m, 300_000) == "memory"
             assert row_error(50, w, 1_000_000) == "" && row_error(50, m, 1_000_000) == ""
             assert row_error(5, w, 300_000) == "" && row_error(5, m, 300_000) == ""
@@ -167,9 +167,9 @@ test "large rows are checked against the budget before they are built" {
 test "a group key with large values stops inside a unit" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let recs: Vec<olly.core.Record> = wide_rows(false)
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
-        w.mem.push_linear(std.sync.Shared.new(batch_of(recs)))
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs)))
         let q = count_by(.Body)
         assert errors(q, w, Ctl { max_memory_bytes: 200_000 }).1 == "memory"
         assert errors(q, w, Ctl { max_memory_bytes: 5_000_000 }).1 == ""
@@ -178,7 +178,7 @@ test "a group key with large values stops inside a unit" {
 
 test "queries that make no sense are refused" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
         let count = olly.core.Agg { func: .Count }
         let filters: Vec<olly.core.Filter> = [
@@ -299,11 +299,11 @@ test "values at the ends of i64 do not trap" {
         // The first bucket of a wide grid starts below i64.MIN. It wraps, the same way for batches and segments.
         q.group_by = [.Bucket(3_600_000_000_000)]
         let pats = olly.api.Patterns.compile([])?
-        let got = run_groups(q, pats, w.mem, w.segs, Ctl {})?
-        let m = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let got = run_groups(q, pats, w.segs, Ctl {})?
+        let m = World { segs: Vec.new_linear() }
         defer close_world(move m)
-        m.mem.push_linear(std.sync.Shared.new(batch_of(recs)))
-        assert got.groups.len() == 4 && olly.oracle.same_groups(q, 36, got, run_groups(q, pats, m.mem, m.segs, Ctl {})?)
+        m.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs)))
+        assert got.groups.len() == 4 && olly.oracle.same_groups(q, 36, got, run_groups(q, pats, m.segs, Ctl {})?)
     }
 }
 

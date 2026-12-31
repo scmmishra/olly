@@ -29,6 +29,87 @@ priv fn any_field(r0: proto.Reader, d: [u8]) -> Option<proto.Field> fails { prot
     got
 }
 
+/// Reads a length or a number below 2^35 at `at` and moves past it. Answers `NO_NUMBER` for anything else.
+@inline
+@overflow(wrap)
+priv fn short_varint(d: [u8], mut at: u64, end: u64) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while at < end && shift < 35 {
+        let c = d[at].to_u64()
+        at += 1
+        v |= (c & 127) << shift
+        if c < 128 { return v }
+        shift += 7
+    }
+    NO_NUMBER
+}
+
+priv const NO_NUMBER: u64 = std.u64.MAX
+
+/// Stages the attribute in the KeyValue message `d[from..end]` when it has the form that every exporter writes: the
+/// key, then a value that is a string, a small number that is not negative, a bool or a double. False, with nothing
+/// staged, for any other form. The general reader then decides what it means.
+@overflow(wrap)
+priv fn plain_attr(d: [u8], from: u64, end: u64, prefix: str, to_group: bool, mut b: Batch, mut rb: olly.core.RowBuilder) -> bool fails { Reject } {
+    let at = from
+    if at + 4 > end || d[at] != 0x0A { return false }
+    at += 1
+    let len = short_varint(d, mut at, end)
+    // A longer key is for the general reader to refuse.
+    if len > MAX_KEY_LEN || len > end - at { return false }
+    let key = d[at..at + len]
+    at += len
+    if at + 2 > end || d[at] != 0x12 { return false }
+    at += 1
+    if short_varint(d, mut at, end) != end - at || at == end { return false }
+    let tag = d[at]
+    at += 1
+    let bits: u64 = 0
+    let ty = olly.core.T_STR
+    if tag == 0x0A {
+        if short_varint(d, mut at, end) != end - at || !d[at..end].is_valid_utf8() { return false }
+    } else if tag == 0x18 {
+        ty = olly.core.T_INT
+        bits = short_varint(d, mut at, end)
+        if bits == NO_NUMBER || at != end { return false }
+    } else if tag == 0x10 {
+        ty = olly.core.T_BOOL
+        if at + 1 != end || d[at] > 1 { return false }
+        bits = d[at].to_u64()
+    } else if tag == 0x21 {
+        ty = olly.core.T_FLOAT
+        if at + 8 != end { return false }
+        bits = std.bytes.load_u64_le(d, at)
+    } else {
+        return false
+    }
+    if !key.is_valid_utf8() { return false }
+    let id: u16 = 0
+    if prefix.is_empty() {
+        id = intern(mut rb, key)?
+    } else {
+        set_key(mut b, prefix, key)
+        id = intern(mut rb, b.key)?
+    }
+    let x = Staged { key: id, ty, own: false, bits: if ty == olly.core.T_STR { at } else { bits }, len: if ty == olly.core.T_STR { end - at } else { 0 } }
+    if to_group {
+        b.group.size += x.len
+        b.group.list.push(x)
+    } else {
+        b.rec.size += x.len
+        b.rec.list.push(x)
+    }
+    true
+}
+
+/// Stages the attribute in the KeyValue message of field `f`.
+priv fn proto_kv(r: proto.Reader, f: proto.Field, d: [u8], prefix: str, to_group: bool, mut b: Batch, mut rb: olly.core.RowBuilder) fails { proto.Error, Reject } {
+    let len = r.bytes_view(d, f)?.len()
+    if plain_attr(d, f.end() - len, f.end(), prefix, to_group, mut b, mut rb)? { return }
+    proto_attr(r, read_kv(r.child(d, f)?, d)?, d, prefix, to_group, mut b, mut rb)?
+}
+
 /// Encodes one attribute into the current group or record. An attribute with no value is skipped.
 priv fn proto_attr(
     r: proto.Reader, kv: Kv, d: [u8], prefix: str, to_group: bool, mut b: Batch, mut rb: olly.core.RowBuilder,
@@ -52,7 +133,11 @@ priv fn proto_put(
     r: proto.Reader, v: proto.Field, d: [u8], id: u16, mut out: AttrBuf, mut text: std.bytes.Bytes,
 ) fails { proto.Error, Reject } {
     match v.number() {
-        1 => put_str(mut out, id, repaired(r.bytes_view(d, v)?, mut text)),
+        1 => {
+            let s = r.bytes_view(d, v)?
+            // The payload of a field ends where the field does.
+            if s.is_valid_utf8() { put_payload_str(mut out, id, v.end() - s.len(), s.len()) } else { put_str(mut out, id, repaired(s, mut text)) }
+        },
         2 => put_bool(mut out, id, r.bool(d, v)?),
         3 => put_int(mut out, id, r.int64(d, v)?),
         4 => put_f64(mut out, id, r.double(d, v)?),
@@ -116,26 +201,6 @@ priv fn proto_kvlist_json(r0: proto.Reader, d: [u8], depth: u64, mut out: std.by
 }
 
 priv fn too_deep() -> Reject { Reject { msg: "value is nested deeper than 32 levels" } }
-
-priv fn put_str(mut a: AttrBuf, id: u16, v: [u8]) {
-    olly.core.put_attr_str(mut a.data, id, v)
-    a.n += 1
-}
-
-priv fn put_int(mut a: AttrBuf, id: u16, v: i64) {
-    olly.core.put_attr_int(mut a.data, id, v)
-    a.n += 1
-}
-
-priv fn put_f64(mut a: AttrBuf, id: u16, v: f64) {
-    olly.core.put_attr_f64(mut a.data, id, v)
-    a.n += 1
-}
-
-priv fn put_bool(mut a: AttrBuf, id: u16, v: bool) {
-    olly.core.put_attr_bool(mut a.data, id, v)
-    a.n += 1
-}
 
 /// Appends `s` as a JSON string, with invalid UTF-8 replaced.
 priv fn push_json_text(mut out: std.bytes.Bytes, s: [u8]) {

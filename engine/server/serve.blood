@@ -125,7 +125,8 @@ priv fn tick_loop(failing: Atomic<bool>) needs { olly.engine.Engine, State, std.
         std.tasks.sleep(std.time.millis(pause)) catch { std.tasks.Cancelled { .. } => break }
         pause = TICK_MS
         try {
-            if olly.engine.Engine.tick()?.flushed_generations > 0 { pause = BUSY_TICK_MS }
+            let r = olly.engine.Engine.tick()?
+            if r.flushed_generations > 0 || r.compacted_segments > 0 { pause = BUSY_TICK_MS }
             failing.store(false, .SeqCst)
         } catch {
             std.sys.IoError { path, kind } => {

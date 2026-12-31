@@ -19,11 +19,11 @@ priv fn run_recs(n: u64, mut t: std.Tape) -> Vec<olly.core.Record> {
 }
 
 test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let n = 1 + t.pick([30u64, 6000][t.pick(2)])
         let bufs: Vec<olly.core.RowBuf> = [buf_of(run_recs(n, mut t), 3)]
         let shuffle = t.pick(3) * t.pick(300)
-        let _ = write_segment_with("/r.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { shuffle })?
+        let _ = write_batches("/r.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { shuffle })?
         let want = expected(bufs, std.i64.MIN, std.i64.MAX)
         let s = Segment.open("/r.seg")?
         defer Segment.close(move s)
@@ -43,7 +43,7 @@ test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.T
                 for i in 0..n { if whole.get(i).is_some() { some[run_of[i]] = true } }
                 for r in 0..some.len() { assert c.in_run(r) == some[r] }
             }
-            let list = StrList.new()
+            let list = olly.core.StrList.new()
             let counts: Vec<u32> = []
             if s.read_dict_counts(0, col, mut sc, mut list, mut counts)? {
                 for e in 0..list.len() + 1 {

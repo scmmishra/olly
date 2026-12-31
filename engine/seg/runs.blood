@@ -15,6 +15,13 @@ pub fn Segment.read_run_str(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut 
         const_str(c.value, runs, mut out)
         return true
     }
+    if s.batch is .Some(p) {
+        if col >= C_ATTRS { return false }
+        return p.rows.with { b =>
+            if b.kinds.len() > 0 { batch_kind_str(b, col, mut out) }
+            b.kinds.len() > 0
+        }
+    }
     if c.enc != Enc.Derived || !by_run(c) { return false }
     let map: Vec<u32> = []
     let _ = decode_derived(load(s, c, mut sc)?, rows, mut out.list, mut map)?
@@ -34,8 +41,14 @@ pub fn Segment.read_run_u8(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut o
     let runs = s.meta.groups[rg].runs.len()
     let .Some(c) = s.chunk(rg, col) else { fail damaged(s, rg, col, "chunk is missing") }
     if c.enc == Enc.Const && c.value.len() == 1 {
-        fill_all(mut out, runs, c.value[0])
+        olly.core.fill_all(mut out, runs, c.value[0])
         return true
+    }
+    if s.batch is .Some(p) {
+        if col != C_NUM1 { return false }
+        out.clear()
+        p.rows.with { b => for k in b.kinds { out.push_byte(k.num1) } }
+        return out.len() > 0
     }
     if c.enc != Enc.DerivedBytes || !by_run(c) { return false }
     let d = load(s, c, mut sc)?
@@ -55,6 +68,10 @@ pub fn Segment.read_rank_runs(s: Segment, rg: u64, mut sc: Scratch, mut out: Vec
     let runs = s.meta.groups[rg].runs.len()
     out.clear()
     if runs == 1 { return }
+    if s.batch is .Some(p) {
+        p.rows.with { b => out.push_bytes(b.kind_of) }
+        return
+    }
     let .Some(c) = s.chunk(rg, C_ORDER) else { fail damaged(s, rg, C_ORDER, "chunk is missing") }
     if c.enc != Enc.Order { fail damaged(s, rg, C_ORDER, "wrong encoding") }
     out.push_bytes(load(s, c, mut sc)?)
@@ -66,21 +83,48 @@ pub fn Segment.read_rank_runs(s: Segment, rg: u64, mut sc: Scratch, mut out: Vec
 /// For every time in `at`, which ascend: the first rank whose `ts` is not below it, or the number of rows.
 pub fn Segment.rank_bounds(s: Segment, rg: u64, at: [i64], mut sc: Scratch, mut out: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
+    if s.batch is .Some(p) {
+        out.clear()
+        p.rows.with { b => for t in at { out.push(first_at(b.ts, t)) } }
+        return
+    }
     let .Some(c) = s.chunk(rg, C_TS) else { fail damaged(s, rg, C_TS, "chunk is missing") }
     if c.enc != Enc.Time { fail damaged(s, rg, C_TS, "wrong encoding") }
     open_chunk(s, c, mut sc)?
     time_bounds(mut sc.z, rows, at, mut out)?
 }
 
+/// Index of the first of ascending times that is not below `t`.
+priv fn first_at(ts: [i64], t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = ts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ts[mid] < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
 /// `ts` and `seq` of the rows with these ranks, which ascend.
 pub fn Segment.read_times(s: Segment, rg: u64, ranks: [u32], mut sc: Scratch, mut ts: Vec<i64>, mut seq: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
     for r in ranks { if r >= rows { fail bad("row index out of range") } }
+    if s.batch is .Some(p) {
+        ts.clear()
+        seq.clear()
+        p.rows.with { b =>
+            for r in ranks {
+                ts.push(b.ts[r.to_u64()])
+                seq.push(b.seq(r.to_u64()))
+            }
+        }
+        return
+    }
     let .Some(a) = s.chunk(rg, C_TS) else { fail damaged(s, rg, C_TS, "chunk is missing") }
     let .Some(b) = s.chunk(rg, C_SEQ) else { fail damaged(s, rg, C_SEQ, "chunk is missing") }
     if a.enc != Enc.Time || b.enc != Enc.Delta { fail damaged(s, rg, C_TS, "wrong encoding") }
-    set_len(mut ts, ranks.len(), 0i64)
-    set_len(mut seq, ranks.len(), 0u64)
+    olly.core.set_len(mut ts, ranks.len(), 0i64)
+    olly.core.set_len(mut seq, ranks.len(), 0u64)
     open_chunk(s, a, mut sc)?
     pick_times(mut sc.z, rows, ranks) { k, x => ts[k] = x }?
     open_chunk(s, b, mut sc)?
@@ -138,6 +182,10 @@ priv fn load_ranks(s: Segment, rg: u64, rank: u64, mut w: RankWalk, mut sc: Scra
 /// needs the same bitmaps. Appends the ranks and their rows.
 @overflow(wrap)
 pub fn RankWalk.take(mut w: RankWalk, s: Segment, rg: u64, runs: [u64], rows: [u64], most: u64, mut sc: Scratch, mut ranks: Vec<u32>, mut out: Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    if s.batch is .Some(p) {
+        p.rows.with { b => take_batch(b, mut w, runs, rows, most, mut ranks, mut out) }
+        return
+    }
     if w.hot.len() == 0 { find_hot(s, rg, runs, rows, mut w) }
     let (lo, hi) = w.range
     let n: u64 = 0

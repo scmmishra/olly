@@ -155,6 +155,56 @@ test "gate1: paging walks memtables and segments once, while they are flushed" (
     }
 }
 
+test "gate1: answers, pages and trace lookups stay the same when segments are merged" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let signal = olly.core.Signal.from_index(seed % 2)
+        let recs = olly.oracle.gen_records(seed, 600, signal)
+        // Small limits, so that merged segments are merged again.
+        let cfg = Config { data_dir: dir.join("data")?, compact_rows: r.range_u64(150, 2000), stable_sync: false }
+        let t = Truth {}
+        let wrong: u64 = 0
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            let merged: u64 = 0
+            for round in 0..4 {
+                for i in 0..5 {
+                    let at = round * 150 + i * 30
+                    send(mut t, signal, recs[at..at + 30])?
+                    Engine.flush()?
+                }
+                let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, 500 + round), t.of(signal), signal)
+                q.aggs = []
+                q.cursor = .None
+                q.limit = 1000
+                let want = [x.seq for x in olly.oracle.run_rows(t.of(signal), q, std.i64.MIN)?.rows]
+                q.limit = 7
+                let got: Vec<u64> = []
+                loop {
+                    let page = Engine.query_rows(q)?
+                    for x in page.rows { got.push(x.seq) }
+                    q.cursor = page.next
+                    // The cursor outlives the files it came from.
+                    merged += Engine.tick()?.compacted_segments
+                    if page.next.is_none() { break }
+                }
+                assert got == want
+                while Engine.tick()?.compacted_segments > 0 { merged += 1 }
+                wrong += count_wrong(t, std.rand.splitmix_word(seed, 300 + round), QUERIES, std.i64.MIN)
+                for k in 0..10 {
+                    let x = t.of(signal)[(k * 37 + round) % t.of(signal).len()].clone()
+                    if x.trace_id.len() == 0 { continue }
+                    let by_trace = olly.core.Query { signal, start: std.i64.MIN, limit: 1000, filter: .IdEq { field: .TraceId, id: x.trace_id } }
+                    if !agrees(by_trace, t.of(signal), std.i64.MIN) { wrong += 1 }
+                }
+            }
+            assert merged > 0 && Engine.stats().integrity_errors == 0 && Engine.stats().segment_rows == 600
+        }
+        assert wrong == 0
+    }
+}
+
 test "gate1: expired rows are invisible before and after their files go" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("ollye")?

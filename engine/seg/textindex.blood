@@ -49,13 +49,13 @@ pub struct TemplateUse {
 
 pub struct TextIndex {
     /// Different templates of the segment.
-    pub templates: StrList
+    pub templates: olly.core.StrList
     priv groups: Vec<TextGroup>
     priv uses: Vec<TemplateUse>
     priv words: Vec<u64>
 }
 
-priv fn text_index_new() -> TextIndex { TextIndex { templates: StrList.new(), groups: [], uses: [], words: [] } }
+priv fn text_index_new() -> TextIndex { TextIndex { templates: olly.core.StrList.new(), groups: [], uses: [], words: [] } }
 
 pub fn TextIndex.group_count(t: TextIndex) -> u64 { t.groups.len() }
 
@@ -146,7 +146,7 @@ priv fn trigram_hash(s: [u8], i: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-priv fn token_bit(h: u64, i: u64, bits: u64) -> u64 { ((h & 0xFFFF_FFFF) + i * ((h >> 32) | 1)) % bits }
+priv fn token_bit(h: u64, i: u64, bits: u64) -> u64 { ((((h & 0xFFFF_FFFF) + i * ((h >> 32) | 1)) & 0xFFFF_FFFF) * bits) >> 32 }
 
 /// Eight bytes with their ASCII capitals made small.
 @inline
@@ -177,60 +177,85 @@ priv fn lower_hash(s: [u8]) -> u64 {
 
 // ---- writing ----
 
-/// Collects the text index of a segment.
-priv struct TextIndexer {
-    index: TextIndex
-    /// Numbers the templates of the segment.
-    known: Map<Vec<u8>, u32>
-    /// Open addressing table of the different variables of the current row group: index + 1, 0 when free.
+/// What the text index holds for one row group.
+priv struct TextPart {
+    templates: olly.core.StrList
+    /// Rows of each template.
+    rows: Vec<u64>
+    longest: u64
+    tokens: Vec<u64>
+    trigrams: Vec<u64>
+}
+
+/// Working space of `text_part`.
+priv struct TextScratch {
+    /// Variables that were seen, by the low bits of their hash: index + 1, 0 when free. A later one takes the place, so
+    /// it drops most repeated ones, not all.
     seen: Vec<u32>
     hashes: Vec<u64>
     trigrams: Vec<u64>
 }
 
-priv fn text_indexer_new() -> TextIndexer { TextIndexer { index: text_index_new(), known: Map.new(), seen: [], hashes: [], trigrams: [] } }
+priv fn text_scratch_new() -> TextScratch { TextScratch { seen: [], hashes: [], trigrams: [] } }
 
-/// Adds a row group whose body is not stored as templates.
-priv fn text_index_skip(mut x: TextIndexer) {
-    let end = x.index.uses.len()
-    x.index.groups.push(TextGroup { indexed: false, from: end, to: end, longest: 0, tokens_at: 0, tokens: 0, trigrams_at: 0, trigrams: 0 })
+/// `rows[e]` is the number of rows of template `e`.
+priv fn text_part(mut x: TextScratch, templates: olly.core.StrList, rows: Vec<u64>, vars: olly.core.StrList) -> TextPart {
+    let longest = collect_tokens(mut x, vars)
+    let tokens: Vec<u64> = Vec.filled(words_for(x.hashes.len() * TOKEN_BITS), 0u64)
+    let bits = tokens.len() * 64
+    for h in x.hashes {
+        for i in 0..TOKEN_PROBES { set_bit(mut tokens, token_bit(h, i, bits)) }
+    }
+    fold_filter(mut x.trigrams)
+    TextPart { templates: templates.clone(), rows: rows.clone(), longest, tokens, trigrams: x.trigrams.clone() }
 }
 
-/// Adds a row group. `rows[e]` is the number of rows of template `e`.
-priv fn text_index_add(mut x: TextIndexer, templates: StrList, rows: [u64], vars: StrList) {
-    let g = TextGroup { indexed: true, from: x.index.uses.len(), to: 0, longest: 0, tokens_at: x.index.words.len(), tokens: 0, trigrams_at: 0, trigrams: 0 }
-    for e in 0..templates.len() {
-        let t = templates.entry(e)
+/// Joins the parts of a segment.
+priv struct TextIndexer {
+    index: TextIndex
+    /// Numbers the templates of the segment.
+    known: Map<Vec<u8>, u32>
+}
+
+priv fn text_indexer_new() -> TextIndexer { TextIndexer { index: text_index_new(), known: Map.new() } }
+
+/// Adds the next row group. It has no part when its body is not stored as templates.
+priv fn text_index_add(mut x: TextIndexer, part: Option<TextPart>) {
+    let from = x.index.uses.len()
+    let at = x.index.words.len()
+    let .Some(p) = part else {
+        x.index.groups.push(TextGroup { indexed: false, from, to: from, longest: 0, tokens_at: 0, tokens: 0, trigrams_at: 0, trigrams: 0 })
+        return
+    }
+    for e in 0..p.templates.len() {
+        let t = p.templates.entry(e)
         let k = x.index.templates.len().to_u32()
-        if x.known.index_of_slice_opt(t) is .Some(at) {
-            k = x.known.values_view()[at]
+        if x.known.index_of_slice_opt(t) is .Some(i) {
+            k = x.known.values_view()[i]
         } else {
             x.known.insert(t.to_vec(), k)
-            list_push(mut x.index.templates, t)
+            olly.core.list_push(mut x.index.templates, t)
         }
-        x.index.uses.push(TemplateUse { template: k, rows: rows[e].to_u32() })
+        x.index.uses.push(TemplateUse { template: k, rows: p.rows[e].to_u32() })
     }
-    g.to = x.index.uses.len()
-    g.longest = collect_tokens(mut x, vars)
-    g.tokens = words_for(x.hashes.len() * TOKEN_BITS)
-    set_len(mut x.index.words, g.tokens_at + g.tokens, 0u64)
-    for h in x.hashes {
-        for i in 0..TOKEN_PROBES { set_bit(mut x.index.words, g.tokens_at * 64 + token_bit(h, i, g.tokens * 64)) }
-    }
-    g.trigrams_at = x.index.words.len()
-    fold_filter(mut x.trigrams)
-    x.index.words.append_copy(x.trigrams)
-    g.trigrams = x.trigrams.len()
-    x.index.groups.push(g)
+    x.index.words.append_copy(p.tokens)
+    x.index.words.append_copy(p.trigrams)
+    x.index.groups.push(TextGroup {
+        indexed: true, from, to: x.index.uses.len(), longest: p.longest
+        tokens_at: at, tokens: p.tokens.len(), trigrams_at: at + p.tokens.len(), trigrams: p.trigrams.len()
+    })
 }
+
+/// Most entries of `TextScratch.seen`. Clearing and walking a larger table costs more than it saves.
+priv const SEEN_MOST: u64 = 65_536
 
 /// Fills `hashes` and `trigrams` from the different variables. Returns the length of the longest plain hex one.
 @overflow(wrap)
-priv fn collect_tokens(mut x: TextIndexer, vars: StrList) -> u64 {
+priv fn collect_tokens(mut x: TextScratch, vars: olly.core.StrList) -> u64 {
     let size: u64 = 64
-    while size < vars.len() * 2 { size *= 2 }
-    fill_all(mut x.seen, size, 0u32)
-    fill_all(mut x.trigrams, TRIGRAM_WORDS, 0u64)
+    while size < vars.len() / 4 && size < SEEN_MOST { size *= 2 }
+    olly.core.fill_all(mut x.seen, size, 0u32)
+    olly.core.fill_all(mut x.trigrams, TRIGRAM_WORDS, 0u64)
     x.hashes.clear()
     let longest: u64 = 0
     for v in 0..vars.len() {
@@ -242,8 +267,7 @@ priv fn collect_tokens(mut x: TextIndexer, vars: StrList) -> u64 {
         let h = lower_hash(s)
         // The bytes decide, not the hash: a variable that is left out must have been added before.
         let at = h & (size - 1)
-        while x.seen[at] != 0 && !vars.entry(x.seen[at].to_u64() - 1).eq(s) { at = (at + 1) & (size - 1) }
-        if x.seen[at] != 0 { continue }
+        if x.seen[at] != 0 && vars.entry(x.seen[at].to_u64() - 1).eq(s) { continue }
         x.seen[at] = v.to_u32() + 1
         x.hashes.push(h)
         if is_hex(s) {
@@ -331,7 +355,7 @@ priv fn decode_text_index(d: [u8], rows: Vec<u64>) -> TextIndex fails { SegError
     }
     let w = take(d, mut at, words * 8)?
     done(d, at)?
-    set_len(mut t.words, words, 0u64)
+    olly.core.set_len(mut t.words, words, 0u64)
     for i in 0..words { t.words[i] = std.bytes.load_u64_le(w, i * 8) }
     t
 }

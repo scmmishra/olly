@@ -1,10 +1,9 @@
 namespace olly.query
 
 // The read side of the engine. `run_rows` (rows.blood) and `run_groups` (groups.blood) run an
-// `olly.core.Query` over a fixed set of memtable batches and segments, as docs/SEMANTICS.md defines it.
+// `olly.core.Query` over a fixed set of segments: files, and batches in memory (seg/batch.blood), as docs/SEMANTICS.md defines it.
 //
-// The work is cut into units (plan.blood): one row group of a segment, or a piece of a batch.
-// Units that the time range or the footer statistics rule out are dropped without reading a column.
+// The work is cut into units (plan.blood): one row group of a segment each. Units that the time range or the footer statistics rule out are dropped without reading a column.
 // Workers take the rest one by one and check the limits before each.
 
 /// Limits of one query run.
@@ -141,12 +140,23 @@ priv fn select_rows(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patt
     narrow(f, q, pats, seg, rg, mut s, mut sel)?
 }
 
-/// Appends the visible rows of batch unit `u` that pass `f`.
-priv fn select_batch(f: olly.core.Filter, ev: olly.core.RowEval, pats: olly.api.Patterns, b: olly.core.RowBuf, u: Unit, t: Span, mut out: Vec<u32>) {
-    let from = u.at.to_u64()
-    for i in from..from + u.n {
-        if t.has(b.ts(i)) && olly.core.row_matches(ev, f, b, i, { re, x => pats.matches(re, x) }) { out.push(i.to_u32()) }
+/// The rows that pass `q.filter` in each batch of `segs` that has one: the index of the batch and its rows. Every
+/// other part of `q` but the signal is ignored.
+pub fn matching_rows(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>]) -> Vec<(u64, Vec<u32>)> needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let all = Span { lo: std.i64.MIN, hi: std.i64.MAX }
+    let f = arrange(q.filter)
+    let (units, _) = plan_units(planner(q, f, pats, segs, all))?
+    let out: Vec<(u64, Vec<u32>)> = []
+    let s = new_scan()
+    let sel: Vec<u64> = []
+    for u in units {
+        next_group(mut s)
+        (segs[u.src.to_u64()].with { x => try select_rows(f, q, pats, x.seg, u, all, mut s, mut sel) })?
+        let rows: Vec<u32> = []
+        list_bits(sel, mut rows)
+        if rows.len() > 0 { out.push((u.src.to_u64(), rows)) }
     }
+    out
 }
 
 /// How many workers to start for `n` units.
@@ -159,7 +169,7 @@ priv fn worker_ids(n: u64) -> Vec<u64> needs { std.tasks.Tasks } {
 pub struct ScanStats {
     /// Segments whose footer was searched for row groups.
     pub opened: u64 = 0
-    /// Units left after pruning, in those segments and in the batches.
+    /// Units left after pruning.
     pub planned: u64 = 0
     /// Row groups whose filter was evaluated.
     pub scanned: u64 = 0

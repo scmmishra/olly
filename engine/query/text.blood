@@ -114,7 +114,7 @@ priv const SEARCH: u8 = 2
 /// Rebuild the row and ask `str_holds`.
 priv const REBUILD: u8 = 3
 
-priv fn has_mark(t: [u8]) -> bool { std.bytes.find_byte(t, 0, t.len(), olly.seg.VAR_MARK) < t.len() }
+priv fn has_mark(t: [u8]) -> bool { std.bytes.find_byte(t, 0, t.len(), olly.core.VAR_MARK) < t.len() }
 
 /// Classifies one template.
 priv fn classify(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, t: [u8]) -> u8 {
@@ -170,7 +170,7 @@ priv fn follow(t: [u8], from: u64, s: [u8], ci: bool, to_end: bool) -> u8 {
             continue
         }
         let j = run_end(s, i)
-        if t[p] == olly.seg.VAR_MARK {
+        if t[p] == olly.core.VAR_MARK {
             answer = REBUILD
             p += 1
         } else {
@@ -202,12 +202,12 @@ priv fn ends_with_part(before: [u8], part: [u8], ci: bool) -> bool {
     let k = part.len()
     if k == 0 { return true }
     if before.len() == 0 { return false }
-    if before[before.len() - 1] == olly.seg.VAR_MARK { return true }
+    if before[before.len() - 1] == olly.core.VAR_MARK { return true }
     k <= before.len() && olly.core.has_prefix(before[before.len() - k..], part, ci)
 }
 
 /// Classifies every template, and `NO_ROW` for the id that stands for a missing body.
-priv fn classify_all(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.seg.StrList) -> Vec<u8> {
+priv fn classify_all(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.core.StrList) -> Vec<u8> {
     let cls: Vec<u8> = Vec.filled(templates.len() + 1, NO_ROW)
     if !n.one_token || n.in_no_text {
         for e in 0..templates.len() { cls[e] = classify(f, n, pats, templates.entry(e)) }
@@ -219,7 +219,7 @@ priv fn classify_all(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, te
 }
 
 /// Classifies the templates in which `find` finds something. It searches all of them back to back.
-priv fn classify_with(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.seg.StrList, find: Finder, mut cls: Vec<u8>) {
+priv fn classify_with(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.core.StrList, find: Finder, mut cls: Vec<u8>) {
     let d = templates.data.view_of()
     let at: u64 = 0
     let e: u64 = 0
@@ -270,7 +270,7 @@ priv fn Finder.next(f: Finder, d: [u8], at: u64) -> u64 {
 }
 
 /// Marks the entries of `list` that match a needle with `one_token`.
-priv fn find_vars(n: Needle, list: olly.seg.StrList, mut out: Vec<u64>) {
+priv fn find_vars(n: Needle, list: olly.core.StrList, mut out: Vec<u64>) {
     clear_bits(mut out, list.len())
     let d = list.data.view_of()
     let offs = list.offs.view_of()
@@ -306,9 +306,16 @@ priv fn judge(f: olly.core.Filter, pats: olly.api.Patterns, index: olly.seg.Text
     let n = prepare(f)
     let templates = index.templates
     let cls: Vec<u8> = []
-    if only_static_piece(n, index) is .Some(i) {
+    if best_piece(n, index) is .Some(best) {
         cls = Vec.filled(templates.len() + 1, NO_ROW)
-        classify_with(f, n, pats, templates, finder(n.pieces[i].text, true), mut cls)
+        classify_with(f, n, pats, templates, finder(n.pieces[best.0].text, true), mut cls)
+        for rg in best.1 {
+            let .Some(uses) = index.uses_of(rg) else { continue }
+            for u in uses {
+                let e = u.template.to_u64()
+                if cls[e] == NO_ROW { cls[e] = classify(f, n, pats, templates.entry(e)) }
+            }
+        }
     } else {
         cls = classify_all(f, n, pats, templates)
     }
@@ -325,16 +332,17 @@ priv fn judge(f: olly.core.Filter, pats: olly.api.Patterns, index: olly.seg.Text
     Judge { n, cls, held }
 }
 
-/// A piece of the needle that no variable of the segment holds, if there is one. Then only templates that have it
-/// in their static text can match, and they are found much faster than all of them are classified.
-priv fn only_static_piece(n: Needle, index: olly.seg.TextIndex) -> Option<u64> {
+/// The piece of the needle that a variable may hold in the fewest row groups, and those row groups. In the others
+/// only templates that have it in their static text can match, and those are found much faster than all are classified.
+priv fn best_piece(n: Needle, index: olly.seg.TextIndex) -> Option<(u64, Vec<u64>)> {
     if n.in_no_text { return .None }
+    let best: Option<(u64, Vec<u64>)> = .None
     for i in 0..n.pieces.len() {
-        let live = false
-        for rg in 0..index.group_count() { live = live || (index.uses_of(rg).is_some() && piece_live(index, rg, n.pieces[i])) }
-        if !live { return .Some(i) }
+        let live = [rg for rg in 0..index.group_count() if index.uses_of(rg).is_some() && piece_live(index, rg, n.pieces[i])]
+        let better = if best is .Some(b) { live.len() < b.1.len() } else { true }
+        if better { best = .Some((i, live)) }
     }
-    .None
+    best
 }
 
 priv fn piece_live(index: olly.seg.TextIndex, rg: u64, p: Piece) -> bool { if p.whole { index.may_equal(rg, p.text) } else { index.may_contain(rg, p.text) } }

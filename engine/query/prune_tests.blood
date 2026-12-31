@@ -29,7 +29,7 @@ priv fn read_for(q: olly.core.Query, recs: [olly.core.Record], w: World) -> Scan
     if !agrees(q, recs, w, std.i64.MIN) { return wrong }
     try {
         let pats = olly.api.Patterns.compile(q.patterns)?
-        if q.aggs.len() == 0 { run_rows_stats(q, pats, w.mem, w.segs, Ctl {})?.1 } else { run_groups_stats(q, pats, w.mem, w.segs, Ctl {})?.1 }
+        if q.aggs.len() == 0 { run_rows_stats(q, pats, w.segs, Ctl {})?.1 } else { run_groups_stats(q, pats, w.segs, Ctl {})?.1 }
     } catch { _ => wrong }
 }
 
@@ -57,7 +57,7 @@ test "time range, cursor and retention prune row groups" {
         assert read_for(olly.core.Query { limit: 1000, cursor: at }, recs, w).planned == 2
         assert read_for(olly.core.Query { limit: 1000, cursor: at, order_desc: false }, recs, w).planned == 19
         let pats = olly.api.Patterns.compile([])?
-        let (res, st) = run_rows_stats(olly.core.Query { limit: 1000 }, pats, w.mem, w.segs, Ctl { cutoff_ts: 1385 })?
+        let (res, st) = run_rows_stats(olly.core.Query { limit: 1000 }, pats, w.segs, Ctl { cutoff_ts: 1385 })?
         assert st.planned == 1 && res.rows.len() == 15
     }
 }
@@ -162,11 +162,11 @@ test "a page stops at the first row group that cannot improve it" {
 }
 
 /// Ten rows per segment, `apart` ns between the first rows of two segments. The last segment is the newest.
-priv fn many_segments(dir: std.r#test.TempDir, n: u64, apart: u64) -> (World, Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+priv fn many_segments(dir: std.r#test.TempDir, n: u64, apart: u64) -> (World, Vec<olly.core.Record>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let recs: Vec<olly.core.Record> = Vec.from_fn(n * 10) { i =>
         olly.core.Record { ts: (i / 10 * apart + i % 10).to_i64(), seq: i + 1, service: "s${i / 10}", trace_id: trace_no(i / 10), body: "row $i" }
     }
-    let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+    let w = World { segs: Vec.new_linear() }
     errdefer close_world(move w)
     for s in 0..n { w.segs.push_linear(write_seg(dir, "m$s.seg", olly.core.Signal.Logs, [batch_of(recs[s * 10..s * 10 + 10])], 4)?) }
     (w, recs)
@@ -222,11 +222,12 @@ test "batches and segments share one walk" {
         // A batch newer than every segment, and one in the middle of them.
         for ts in [100_000i64, 95] {
             let more: Vec<olly.core.Record> = Vec.from_fn(10) { i => olly.core.Record { ts: ts + i.to_i64(), seq: recs.len() + i + 1 } }
-            w.mem.push_linear(std.sync.Shared.new(batch_of(more)))
+            w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(more)))
             recs.append_move(move more)
         }
         let most = 3 + std.tasks.Tasks.width()
-        assert read_for(olly.core.Query { limit: 9 }, recs, w).opened == 0
+        // The newest batch alone has the page.
+        assert read_for(olly.core.Query { limit: 9 }, recs, w).opened == 1
         assert read_for(olly.core.Query { limit: 12 }, recs, w).opened <= most
         for desc in [true, false] {
             for limit in [1u64, 15, 100, 110, 220, 500] { assert agrees(olly.core.Query { limit, order_desc: desc }, recs, w, std.i64.MIN) }
@@ -305,7 +306,7 @@ test "the text index is cached within its room, prunes row groups and answers co
         let pats = olly.api.Patterns.compile([])?
         for (needle, want) in [("is well", 500.0f64), ("quota", 1.0), ("request", 1499.0), ("zebra", 0.0)] {
             let q = olly.core.Query { filter: body_contains(needle, false), aggs: [olly.core.Agg { func: .Count }] }
-            assert run_groups(q, pats, w.mem, w.segs, Ctl {})?.groups[0].vals[0] == .Some(want)
+            assert run_groups(q, pats, w.segs, Ctl {})?.groups[0].vals[0] == .Some(want)
         }
     }
 }
@@ -328,13 +329,13 @@ test "counts without a filter read no column" {
         // The file is cut to nothing after it was opened: any read would now fail.
         overwrite(dir.join("one.seg")?, [])?
         let pats = olly.api.Patterns.compile([])?
-        let all = run_groups(q, pats, w.mem, w.segs, Ctl {})?
+        let all = run_groups(q, pats, w.segs, Ctl {})?
         assert all.groups[0].vals[0] == .Some(400.0)
         // The footer answers this filter for every row group as well.
         q.filter = cmp(.Num1, .Ge, .Int(15))
-        assert run_groups(q, pats, w.mem, w.segs, Ctl {})?.groups[0].vals[0] == .Some(100.0)
+        assert run_groups(q, pats, w.segs, Ctl {})?.groups[0].vals[0] == .Some(100.0)
         q.filter = cmp(.Dur, .Ge, .Int(1505))
-        let failed = try run_groups(q, pats, w.mem, w.segs, Ctl {})
+        let failed = try run_groups(q, pats, w.segs, Ctl {})
         assert failed is .Err(.Integrity(_)) || failed is .Err(.Io(_))
     }
 }

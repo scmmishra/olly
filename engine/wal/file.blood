@@ -96,9 +96,9 @@ pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// Adds one entry to the next `write`.
-pub fn Wal.append(mut w: Wal, signal: olly.core.Signal, rows: olly.core.RowBuf) {
+pub fn Wal.append(mut w: Wal, base_seq: u64, f: Frame) {
     let at = w.len + w.scratch.len()
-    encode_entry(mut w.scratch, w.gen, at, w.synced, signal, rows)
+    encode_entry(mut w.scratch, w.gen, at, w.synced, base_seq, f)
 }
 
 /// Bytes of entries added since the last `write`.

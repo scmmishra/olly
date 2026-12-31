@@ -346,7 +346,7 @@ test "ndjson partial success" {
     let got = decode_ndjson(text, wide(), mut rb)?
     assert got.accepted == 2 && got.rejected == 5
     let b = rb.finish()
-    assert b.record(0).body == "one" && b.record(1).body == "two" && b.ts(1) == NOW
+    assert b.record(0).body == "one" && b.record(1).body == "two" && b.record(1).ts == NOW
 }
 
 test "a bad payload leaves the builder as it was" {

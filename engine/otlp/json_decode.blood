@@ -25,19 +25,14 @@ priv fn decode_json(
     let d = repaired(body, mut fixed)
     let b = new_batch(lim)
     let t = new_texts()
-    let m = mark_rows(rb)
+    let own = olly.core.RowBuilder.new()
     try {
-        json_request(d, sig, mut b, mut t, mut rb)?
+        json_request(d, sig, mut b, mut t, mut own)?
     } catch {
-        std.json.Bad { at, expected, .. } => {
-            rewind_rows(mut rb, m)
-            fail BadPayload { msg: "invalid JSON at byte $at: expected $expected" }
-        },
-        Reject { msg } => {
-            rewind_rows(mut rb, m)
-            fail BadPayload { msg }
-        },
+        std.json.Bad { at, expected, .. } => fail BadPayload { msg: "invalid JSON at byte $at: expected $expected" }
+        Reject { msg } => fail BadPayload { msg }
     }
+    hand_over(mut rb, move own)
     finish_batch(move b)
 }
 
@@ -63,13 +58,12 @@ priv fn json_request(
         while p.next_elem_kind()? is .Some(_) {
             start_resource(mut b)
             json_resource(p, mut b, mut rb)?
-            let res_len = b.group.data.len()
-            let res_n = b.group.n
+            let resource = mark_attrs(b.group)
             p.enter_object()?
             while next_list(mut p, scopes)? {
                 while p.next_elem_kind()? is .Some(_) {
-                    b.group.data.truncate(res_len)
-                    b.group.n = res_n
+                    cut_attrs(mut b.group, resource)
+                    b.grouped = false
                     json_scope(p, mut b, mut rb)?
                     p.enter_object()?
                     while next_list(mut p, records)? {
@@ -221,7 +215,7 @@ priv fn json_log(
         }
     }
     h.ts = to_ts(if time == 0 { observed } else { time })?
-    commit(mut b, mut rb, h, t.trace, t.span, t.parent, t.name, t.body)?
+    commit(mut b, mut rb, [], h, t.trace, t.span, t.parent, t.name, t.body)?
 }
 
 priv fn json_span(
@@ -258,7 +252,7 @@ priv fn json_span(
     }
     h.ts = to_ts(start)?
     h.dur = duration(start, end)
-    commit(mut b, mut rb, h, t.trace, t.span, t.parent, t.name, t.body)?
+    commit(mut b, mut rb, [], h, t.trace, t.span, t.parent, t.name, t.body)?
 }
 
 /// Reads a span status. The message goes to `message`, the code is the answer.

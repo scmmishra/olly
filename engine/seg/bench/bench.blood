@@ -148,12 +148,12 @@ priv fn gen_batches(sig: olly.core.Signal, rows: u64) -> Vec<olly.core.RowBuf> {
 }
 
 /// Writes the generated rows of one signal as one segment and prints its columns.
-priv fn gen_table(path: str, sig: olly.core.Signal, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, olly.seg.SegError } {
+priv fn gen_table(path: str, sig: olly.core.Signal, name: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let bufs = gen_batches(sig, GEN_ROWS)
     let speed: Vec<u64> = []
     for _ in 0..7 {
         let t0 = std.perf.now_ns()
-        let _ = olly.seg.write_segment(path, sig, 1, bufs, std.i64.MIN, std.i64.MAX)?
+        let _ = olly.seg.write_batches(path, sig, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions {})?
         speed.push(GEN_ROWS * 1000 / ((std.perf.now_ns() - t0) / 1_000_000))
     }
     speed.sort_u64()
@@ -161,7 +161,7 @@ priv fn gen_table(path: str, sig: olly.core.Signal, name: str) needs { std.sys.F
     defer olly.seg.Segment.close(move s)
     let plain: u64 = 0
     let templates: u64 = 0
-    let list = olly.seg.StrList.new()
+    let list = olly.core.StrList.new()
     let scr = olly.seg.Scratch.new()
     for rg in 0..s.group_count() {
         if !s.body_is_template(rg) {
@@ -176,7 +176,7 @@ priv fn gen_table(path: str, sig: olly.core.Signal, name: str) needs { std.sys.F
     let sc = olly.seg.Scratch.new()
     let ts: Vec<i64> = []
     let body = olly.seg.BodyCol.new()
-    let text = olly.seg.StrList.new()
+    let text = olly.core.StrList.new()
     time_it("ts") { => s.read_ts(5, mut sc, mut ts)? }?
     time_it("body parts") { => s.read_body(5, mut sc, mut body)? }?
     time_it("body rebuild") { => body.append_all(mut text) }?
@@ -184,7 +184,14 @@ priv fn gen_table(path: str, sig: olly.core.Signal, name: str) needs { std.sys.F
 }
 
 /// The first argument is the file to write. With the second argument `gen` it measures the rows of the benchmark generator, else the rows made here.
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, olly.seg.SegError } {
+pub fn main() fails { std.sys.IoError, olly.seg.SegError } {
+    // With `ONE=1` in the environment everything runs on one thread.
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ONE").is_some() { provide { std.tasks.Tasks.Deterministic } { run()? } } else { provide { std.tasks.PoolTasks } { run()? } }
+    }
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let args = std.os.args()
     if args.len() == 0 {
         say("usage: segbench FILE [gen]")?
@@ -203,7 +210,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     let rows = BATCHES * BATCH_ROWS
     for _ in 0..9 {
         let t0 = std.perf.now_ns()
-        let st = olly.seg.write_segment(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX)?
+        let st = olly.seg.write_batches(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions {})?
         let ns = std.perf.now_ns() - t0
         say("write: ${rows * 1000 / (ns / 1_000_000)} rows/s, ${st.file_bytes.to_f64() / rows.to_f64()} B/row, RowBuf ${raw / rows} B/row, ${st.row_groups} groups")?
     }
@@ -214,7 +221,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     let ts: Vec<i64> = []
     let str_col = olly.seg.StrCol.new()
     let body = olly.seg.BodyCol.new()
-    let text = olly.seg.StrList.new()
+    let text = olly.core.StrList.new()
     time_it("ts") { => s.read_ts(5, mut sc, mut ts)? }?
     let ms = s.attr_col("duration_ms", olly.core.T_FLOAT) ?? 0
     let floats = olly.seg.FloatCol {}

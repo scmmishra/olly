@@ -62,16 +62,16 @@ test "groups with a sketch, groups without, and other states in one query" {
             let (service, user) = match i % 3 { 0 => ("big", k % 30_000), 1 => ("even", k % 16_384), _ => ("small", k % 100) }
             olly.core.Record { ts: i.to_i64(), seq: i + 1, service, attrs: [olly.core.Attr { key: "user", val: .Str("u$user") }, olly.core.Attr { key: "n", val: .Int(user.to_i64()) }] }
         }
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
         w.segs.push_linear(write_seg(dir, "a.seg", olly.core.Signal.Logs, [batch_of(recs[..70_000])], 16_384)?)
-        for p in 0..5 { w.mem.push_linear(std.sync.Shared.new(batch_of(recs[70_000 + p * 10_000..80_000 + p * 10_000]))) }
+        for p in 0..5 { w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[70_000 + p * 10_000..80_000 + p * 10_000]))) }
         let aggs: Vec<olly.core.Agg> = [
             olly.core.Agg { func: .CountDistinct, field: .Some(.Attr(0)) }, olly.core.Agg { func: .Count }, olly.core.Agg { func: .CountDistinct, field: .Some(.Attr(1)) },
         ]
         let q = olly.core.Query { keys: ["user", "n"], group_by: [.Field(.Service)], aggs }
         let pats = olly.api.Patterns.compile([])?
-        let got = run_groups(q, pats, w.mem, w.segs, Ctl { max_memory_bytes: 268_435_456 })?.groups
+        let got = run_groups(q, pats, w.segs, Ctl { max_memory_bytes: 268_435_456 })?.groups
         assert got.len() == 3
         for a in [0u64, 2] {
             assert off_by((got[0].vals[a] ?? 0.0).to_u64(), 30_000) <= 0.02
@@ -129,10 +129,10 @@ test "distinct counts agree however a row group stores the values" {
             if i % 7 != 0 { r.attrs.push(olly.core.Attr { key: "user", val: .Str(user) }) }
             r
         }
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
         w.segs.push_linear(write_seg(dir, "a.seg", olly.core.Signal.Logs, [batch_of(recs[..3000])], 1000)?)
-        w.mem.push_linear(std.sync.Shared.new(batch_of(recs[3000..])))
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[3000..])))
         let col = w.segs[0].with { f => f.seg.attr_col("user", olly.core.T_STR) ?? 0 }
         let encs = w.segs[0].with { f => Vec.from_fn(3) { rg => if f.seg.chunk(rg, col) is .Some(c) { c.enc } else { olly.seg.Enc.Const } } }
         assert encs[0] == olly.seg.Enc.Numbered && encs[1] != olly.seg.Enc.Numbered && encs[2] != olly.seg.Enc.Numbered

@@ -1,16 +1,14 @@
 namespace olly.query
 
-// From segments and batches to units of work. An aggregation plans everything at once (`plan_units`).
+// From segments to units of work. An aggregation plans everything at once (`plan_units`).
 // The workers of a row query share a `Walk`, which opens a segment only when the scan reaches it.
 
-/// Rows of a memtable batch in one unit.
-priv const MEM_UNIT_ROWS: u64 = 16384
-
+/// One row group.
 priv struct Unit {
-    /// True: `src` is a batch and the unit is its rows `at..at + n`. False: `src` is a segment and `at` a row group.
-    mem: bool
+    /// Index of the segment, and of the row group in it.
     src: u32
     at: u32
+    /// Its rows.
     n: u64
     min_ts: i64
     max_ts: i64
@@ -87,24 +85,6 @@ priv fn wants_trace(f: olly.core.Filter) -> bool {
     }
 }
 
-/// Pieces of the batches that overlap the time range.
-priv fn batch_units(mem: [std.sync.Shared<olly.core.RowBuf>], t: Span) -> Vec<Unit> {
-    let out: Vec<Unit> = []
-    for i in 0..mem.len() {
-        mem[i].with { b =>
-            if b.len() > 0 && meets(t, b.min_ts, b.max_ts) {
-                let at: u64 = 0
-                while at < b.len() {
-                    let n = std.num.min(b.len() - at, MEM_UNIT_ROWS)
-                    out.push(Unit { mem: true, src: i.to_u32(), at: at.to_u32(), n, min_ts: b.min_ts, max_ts: b.max_ts })
-                    at += n
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Indexes of the segments that may hold a visible row.
 priv fn segments_in_range(p: Planner) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -149,7 +129,7 @@ priv fn add_groups(p: Planner, seg: olly.seg.Segment, mut ev: Evidence, src: u64
         let g = seg.meta.groups.get_view(rg)
         let .Some(g) = g else { continue }
         if !meets(p.t, g.min_ts, g.max_ts) || verdict(p.f, p.q, p.pats, seg, rg, mut ev) == NONE { continue }
-        out.push(Unit { mem: false, src: src.to_u32(), at: rg.to_u32(), n: g.rows, min_ts: g.min_ts, max_ts: g.max_ts })
+        out.push(Unit { src: src.to_u32(), at: rg.to_u32(), n: g.rows, min_ts: g.min_ts, max_ts: g.max_ts })
     }
 }
 
@@ -177,8 +157,8 @@ priv fn judge_units(p: Planner, seg: olly.seg.Segment, index: olly.seg.TextIndex
 }
 
 /// Every unit that may hold a matching row, and how many segments were opened.
-priv fn plan_units(p: Planner, mem: [std.sync.Shared<olly.core.RowBuf>]) -> (Vec<Unit>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
-    let out = batch_units(mem, p.t)
+priv fn plan_units(p: Planner) -> (Vec<Unit>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let out: Vec<Unit> = []
     let srcs = segments_in_range(p)
     open_segments(p, srcs, mut out)?
     (out, srcs.len())
@@ -213,12 +193,11 @@ priv struct Walk {
 }
 
 /// Opens no segment yet: this only looks at the time range of each.
-priv fn start_walk(p: Planner, mem: [std.sync.Shared<olly.core.RowBuf>]) -> Walk {
-    let w = Walk { sources: std.BinaryHeap.new(), waiting: std.BinaryHeap.new(), units: batch_units(mem, p.t) }
+priv fn start_walk(p: Planner) -> Walk {
+    let w = Walk { sources: std.BinaryHeap.new(), waiting: std.BinaryHeap.new(), units: [] }
     for i in segments_in_range(p) {
         w.sources.push(Ranked { good: ~p.segs[i].with({ s => best_rank(p.q.order_desc, s.seg.meta.min_ts, s.seg.meta.max_ts) }), at: i })
     }
-    wait_from(p.q.order_desc, 0, mut w)
     w
 }
 

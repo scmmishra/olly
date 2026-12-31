@@ -41,7 +41,7 @@ test "differential: paging with cursors walks every row once" (seed: u64) {
             q.limit = i + 1
             let got: Vec<u64> = []
             loop {
-                let page = (try run_rows(q, pats, w.mem, w.segs, Ctl {})).ok()
+                let page = (try run_rows(q, pats, w.segs, Ctl {})).ok()
                 assert page.is_some()
                 let .Some(p) = page else { break }
                 for x in p.rows { got.push(x.seq) }
@@ -60,11 +60,11 @@ test "differential: large row groups and batches" (seed: u64) {
         let signal = signal_of(seed)
         // 9000 rows in a segment of three row groups, and 3000 in one batch.
         let recs = olly.oracle.gen_records(seed, 12_000, signal)
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
         let s = write_seg(dir, "big.seg", signal, [batch_of(recs[..9000])], 4000)?
         w.segs.push_linear(s)
-        w.mem.push_linear(std.sync.Shared.new(batch_of(recs[9000..])))
+        w.segs.push_linear(batch_seg(signal, batch_of(recs[9000..])))
         let bad: u64 = 0
         for i in 0..12 {
             let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, i), recs, signal)
@@ -80,15 +80,15 @@ test "differential: distinct counts above the exact limit" (seed: u64) {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let recs = olly.oracle.gen_records(seed, 40_000, signal_of(seed))
-        let w = World { mem: Vec.new_linear(), segs: Vec.new_linear() }
+        let w = World { segs: Vec.new_linear() }
         defer close_world(move w)
         w.segs.push_linear(write_seg(dir, "many.seg", signal_of(seed), [batch_of(recs[..30_000])], 7000)?)
-        w.mem.push_linear(std.sync.Shared.new(batch_of(recs[30_000..])))
+        w.segs.push_linear(batch_seg(signal_of(seed), batch_of(recs[30_000..])))
         let fields: [olly.core.Field; 4] = [.Ts, .SpanId, .TraceId, .Body]
         let aggs = [olly.core.Agg { func: .CountDistinct, field: .Some(f) } for f in fields]
         let all = olly.core.Query { signal: signal_of(seed), start: std.i64.MIN, end: std.i64.MAX, aggs }
         let pats = olly.api.Patterns.compile([])?
-        assert (run_groups(all, pats, w.mem, w.segs, Ctl {})?.groups[0].vals[0] ?? 0.0) > EXACT_DISTINCT.to_f64()
+        assert (run_groups(all, pats, w.segs, Ctl {})?.groups[0].vals[0] ?? 0.0) > EXACT_DISTINCT.to_f64()
         assert agrees(all, recs, w, std.i64.MIN)
         all.group_by = [.Field(.Service)]
         assert agrees(all, recs, w, std.i64.MIN)

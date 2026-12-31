@@ -82,7 +82,7 @@ test "each ingest route and format stores the rows, plain and compressed" {
                 assert stored[0].0 == route.signal()
                 assert stored[0].1.len() == 2
                 assert stored[0].1.record(0).service == "api"
-                assert stored[0].1.ts(1) == 2000
+                assert stored[0].1.record(1).ts == 2000
                 let c = State.counters().ingest[route.signal().index() * FORMAT_COUNT + format.index()]
                 assert c.requests == 1 && c.errors == 0 && c.bytes == body.len()
             }

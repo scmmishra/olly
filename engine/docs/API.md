@@ -449,7 +449,7 @@ Engine counters:
 | `olly_ingest_batches_total` | Batches stored |
 | `olly_ingest_rows_logs_total` | Log rows stored |
 | `olly_ingest_rows_traces_total` | Spans stored |
-| `olly_ingest_bytes_total` | Bytes of stored rows in the in-memory encoding |
+| `olly_ingest_bytes_total` | Bytes of stored batches as the WAL holds them |
 | `olly_rejected_busy_total` | Batches the engine refused at the memory ceiling |
 | `olly_rejected_disk_full_total` | Batches refused at the disk ceiling or on a full filesystem |
 | `olly_ingest_io_errors_total` | Batches that failed with another storage error |
@@ -458,6 +458,7 @@ Engine counters:
 | `olly_flush_errors_total` | Flushes that failed |
 | `olly_integrity_errors_total` | Damaged files or file parts found at startup, and queries that failed because of damage |
 | `olly_deleted_segments_total` | Segments deleted by retention or the disk ceiling |
+| `olly_compacted_segments_total` | Small segments that were merged into larger ones |
 | `olly_queries_total` | Queries started. A trace lookup counts as two. |
 | `olly_query_errors_total` | Queries that failed in the engine |
 | `olly_tail_dropped_total` | Rows dropped because a tail queue was full |
@@ -469,6 +470,7 @@ Engine gauges:
 | `olly_memtable_rows` | Rows held in memory |
 | `olly_memtable_bytes` | Bytes of rows held in memory |
 | `olly_frozen_generations` | Memtables waiting for a flush |
+| `olly_compaction_waiting` | 1 while small segments wait to be merged, or are being merged |
 | `olly_segments` | Live segments |
 | `olly_segment_rows` | Rows in live segments |
 | `olly_wal_bytes` | Bytes of WAL files |
@@ -509,9 +511,9 @@ The answer holds the engine counters and gauges as one JSON object. The names ar
 ```json
 {"ingest_batches": 3, "ingest_rows_logs": 3, "ingest_rows_traces": 1, "ingest_bytes": 306,
  "rejected_busy": 0, "rejected_disk_full": 0, "ingest_io_errors": 0, "wal_syncs": 3,
- "flushes": 0, "flush_errors": 0, "integrity_errors": 0, "deleted_segments": 0,
+ "flushes": 0, "flush_errors": 0, "integrity_errors": 0, "deleted_segments": 0, "compacted_segments": 0,
  "queries": 4, "query_errors": 0, "tail_dropped": 0, "memtable_rows": 4, "memtable_bytes": 306,
- "frozen_generations": 0, "segments": 0, "segment_rows": 0, "wal_bytes": 568, "segment_bytes": 0,
+ "frozen_generations": 0, "compaction_waiting": 0, "segments": 0, "segment_rows": 0, "wal_bytes": 568, "segment_bytes": 0,
  "active_queries": 0, "tail_subscribers": 1, "rss_bytes": 14680064, "min_ts": 1798682195898842000,
  "max_ts": 1798682195919533000, "read_only": false}
 ```
@@ -772,7 +774,7 @@ The server answers 429 when row data in memory would pass `--max-memory-bytes`. 
 
 A batch whose decoded rows alone are larger than `--max-memory-bytes` gets 413 `too_large`. A retry cannot work. Split such a batch. If `--max-memory-bytes` is smaller than the largest body, a body with a larger `Content-Length` can still get 429 before it is read.
 
-`--max-memory-bytes` limits one thing: the bytes of rows in the memtables, including batches that wait for a commit. The rows of a memtable count twice while it is flushed, because a flush copies them. It does not limit the memory of the process. These come on top: request bodies and their decoded form, query memory, caches, live-tail queues (up to 32 MiB per stream in the engine), and the buffers of a flush. `process_resident_memory_bytes` shows what the process really uses.
+`--max-memory-bytes` limits one thing: the bytes of the batches in the memtables with their indexes, and of the batches that wait for a commit. A merge of small segments counts with about 500 bytes per row, and starts only when that fits. It does not limit the memory of the process. These come on top: request bodies and their decoded form, query memory, caches, live-tail queues (up to 32 MiB per stream in the engine), and the buffers of a flush. `process_resident_memory_bytes` shows what the process really uses.
 
 ### Open files
 
@@ -834,7 +836,7 @@ pub shareable service Engine {
 | `tail_open` | Opens a subscription and returns its id. It uses only `signal` and `filter`. |
 | `tail_take` | Returns up to `max` waiting rows. It never blocks. `TailBatch` holds `rows`, `dropped` and `closed`. |
 | `tail_close` | Ends a subscription. |
-| `tick` | Flushes the oldest frozen memtable, then applies retention and the disk ceiling. **The caller must call it a few times per second, and again at once when it returned `flushed_generations` above 0.** Two tasks that call it flush two memtables at the same time. More callers do not flush faster. The engine starts no background work itself. |
+| `tick` | Flushes the oldest frozen memtable, then applies retention and the disk ceiling. When nothing was left to flush, it merges some small segments. **The caller must call it a few times per second, and again at once when it returned `flushed_generations` or `compacted_segments` above 0.** Two tasks that call it flush two memtables at the same time. More callers do not flush faster. The engine starts no background work itself. |
 | `flush` | Writes all rows in memory to segments. |
 | `stats` | Returns the counters and gauges of section 3. |
 
@@ -848,6 +850,7 @@ If `Query.timeout_ms` is 0, the library query has no deadline. The default of 60
 | `max_memory_bytes` | `u64` | 1 GiB | Ceiling for row data in memory |
 | `memtable_bytes` | `u64` | 128 MiB | The memtable is flushed at this size |
 | `memtable_rows` | `u64` | 1,000,000 | The memtable is flushed at this row count |
+| `compact_rows` | `u64` | 524,288 | Small neighbouring segments are merged while the result has at most this many rows. With a TTL the result also spans at most one hour. 0 turns it off |
 | `max_disk_bytes` | `u64` | 0 | Disk ceiling. 0 means none. |
 | `evict_oldest` | `bool` | `true` | `false` rejects writes at the disk ceiling |
 | `ttl_ns` | `i64` | 0 | Retention in nanoseconds. 0 keeps rows forever. |

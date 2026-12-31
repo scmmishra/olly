@@ -56,7 +56,7 @@ priv struct Scan {
     minutes: olly.seg.Minutes
     numbers: olly.seg.NumberCol
     /// Values of a dictionary column and their numbers of rows.
-    dict: olly.seg.StrList
+    dict: olly.core.StrList
     dict_counts: Vec<u32> = []
     /// The class of every template of the row group for the only search of a body in the query, and `NO_ROW` for
     /// a missing body. The text index gives it. Empty when it is not known.
@@ -66,7 +66,7 @@ priv struct Scan {
 priv fn new_scan() -> Scan {
     let body = olly.seg.BodyCol.new()
     body.is_template = true
-    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body, run_str: olly.seg.StrCol.new(), minutes: olly.seg.Minutes {}, numbers: olly.seg.NumberCol {}, dict: olly.seg.StrList.new() }
+    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body, run_str: olly.seg.StrCol.new(), minutes: olly.seg.Minutes {}, numbers: olly.seg.NumberCol {}, dict: olly.core.StrList.new() }
 }
 
 /// Forgets the columns of the last row group and keeps the buffers.
@@ -94,7 +94,7 @@ priv fn scan_bytes(s: Scan) -> u64 {
     n
 }
 
-priv fn list_bytes(l: olly.seg.StrList) -> u64 { l.data.len() + l.offs.len() * 4 }
+priv fn list_bytes(l: olly.core.StrList) -> u64 { l.data.len() + l.offs.len() * 4 }
 
 priv fn io_error(path: str, kind: std.sys.IoKind) -> olly.core.QueryError {
     let msg = "$path: $kind"

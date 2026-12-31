@@ -74,13 +74,6 @@ priv fn dump_snapshot(s: Snapshot) -> Vec<Seen> needs { std.sys.Fs } fails { std
 priv fn read_all(s: Snapshot) -> Vec<Seen> needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
     let out: Vec<Seen> = []
     let bad: u64 = 0
-    for b in s.bufs.view_linear() {
-        b.with { x =>
-            for i in 0..x.len() {
-                if check_row(x.record(i)) is .Some(r) { out.push(r) } else { bad += 1 }
-            }
-        }
-    }
     for g in s.segs.view_linear() {
         for rg in 0..g.with({ x => x.seg.group_count() }) {
             let recs: Result<Vec<olly.core.Record>, str> = g.with { x =>

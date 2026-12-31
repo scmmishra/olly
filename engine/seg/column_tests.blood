@@ -1,22 +1,22 @@
 namespace olly.seg
 
 test "the body is stored as templates and its parts read separately" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let recs: Vec<olly.core.Record> = []
         for i in 0..100 { recs.push(olly.core.Record { ts: i.to_i64(), body: if i == 50 { "" } else { "user $i did a_${i}x, ok" } }) }
         let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
-        let _ = write_segment("/b.seg", olly.core.Signal.Logs, 1, bufs, 0, 1000)?
+        let _ = write_batches("/b.seg", olly.core.Signal.Logs, 1, bufs, 0, 1000, WriteOptions {})?
         let s = Segment.open("/b.seg")?
         defer Segment.close(move s)
         let sc = Scratch.new()
         assert s.body_is_template(0)
-        let templates = StrList.new()
+        let templates = olly.core.StrList.new()
         s.read_templates(0, mut sc, mut templates)?
         assert templates.len() == 1 && templates.entry(0).eq(b"user \xFF did \xFF, ok")
         let ids: Vec<u32> = []
         s.read_template_ids(0, mut sc, mut ids)?
         assert ids.len() == 100 && ids[49] == 0 && ids[50] == 1
-        let vars = StrList.new()
+        let vars = olly.core.StrList.new()
         s.read_body_vars_of(0, templates, ids, mut sc, mut vars)?
         assert vars.len() == 198 && vars.entry(3).eq(b"a_1x")
         let first: Vec<u32> = []
@@ -24,39 +24,35 @@ test "the body is stored as templates and its parts read separately" {
         assert first[50] == 100 && first[51] == 100 && first[52] == 102
         let body = BodyCol.new()
         s.read_body(0, mut sc, mut body)?
-        let all = StrList.new()
+        let all = olly.core.StrList.new()
         body.append_all(mut all)
         assert all.len() == 100
         for i in 0..100 { assert all.entry(i).eq(recs[i].body) }
     }
 }
 
-test "the body falls back to strings with many templates or a marker byte" {
-    provide { std.sys.MemFs } {
-        for marker in [false, true] {
-            let rb = olly.core.RowBuilder.new()
-            let bodies: Vec<Vec<u8>> = []
-            for i in 0..400 {
-                let b: Vec<u8> = []
-                if marker { b.push_bytes(b"bad \xFF byte 7") } else { b.push_bytes(".".repeat(i + 1)) }
-                rb.begin(i.to_i64(), 0, 0, 0, [], [], [], "s", "n", b)
-                rb.end()
-                bodies.push(move b)
-            }
-            let bufs: Vec<olly.core.RowBuf> = [rb.finish()]
-            let _ = write_segment("/b.seg", olly.core.Signal.Logs, 1, bufs, 0, 1000)?
-            let s = Segment.open("/b.seg")?
-            defer Segment.close(move s)
-            let sc = Scratch.new()
-            assert !s.body_is_template(0)
-            let c = BodyCol.new()
-            s.read_body(0, mut sc, mut c)?
-            let all = StrList.new()
-            c.append_all(mut all)
-            assert all.len() == 400
-            for i in 0..400 { assert all.entry(i).eq(bodies[i]) }
-        }
+test "the body falls back to strings with many templates" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let recs: Vec<olly.core.Record> = Vec.from_fn(400) { i => olly.core.Record { ts: i.to_i64(), body: ".".repeat(i + 1) } }
+        let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
+        let _ = write_batches("/b.seg", olly.core.Signal.Logs, 1, bufs, 0, 1000, WriteOptions {})?
+        let s = Segment.open("/b.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        assert !s.body_is_template(0)
+        let c = BodyCol.new()
+        s.read_body(0, mut sc, mut c)?
+        let all = olly.core.StrList.new()
+        c.append_all(mut all)
+        assert all.len() == 400
+        for i in 0..400 { assert all.entry(i).eq(recs[i].body) }
     }
+}
+
+test "a body with a marker byte becomes valid text" {
+    let rb = olly.core.RowBuilder.new()
+    for i in 0..4 { rb.begin(i.to_i64(), 0, 0, 0, [], [], [], "s", "n", b"job 1 \xFF byte 7") }
+    assert rb.finish().record(2).body == "job 1 \u{fffd} byte 7"
 }
 
 /// The value of attribute `key` with type `ty`, if the record has it.
@@ -114,10 +110,10 @@ priv fn stats_hold(s: Segment, want: Vec<olly.core.Record>, rg_rows: u64) -> boo
 }
 
 test "statistics and the trace index have no false negatives" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let bufs = sample_bufs(400)
         let want = expected(bufs, std.i64.MIN, std.i64.MAX)
-        let _ = write_segment_with("/s.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 64 })?
+        let _ = write_batches("/s.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 64 })?
         let s = Segment.open("/s.seg")?
         defer Segment.close(move s)
         assert stats_hold(s, want, 64)
@@ -141,7 +137,7 @@ test "statistics and the trace index have no false negatives" {
 }
 
 test "constant and missing columns take no bytes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let recs: Vec<olly.core.Record> = Vec.from_fn(50) { i =>
             olly.core.Record { ts: i.to_i64(), service: "api", attrs: [olly.core.Attr { key: "f", val: olly.core.Value.Float(0.0 / 0.0) }] }
         }
@@ -198,7 +194,7 @@ priv fn draw_record(mut t: std.Tape) -> olly.core.Record {
 }
 
 test "random records round-trip" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let bufs: Vec<olly.core.RowBuf> = []
         let seq: u64 = 0
         for _ in 0..1 + t.pick(3) {
@@ -217,6 +213,34 @@ test "random records round-trip" (seed: u64, mut t: std.Tape) {
             defer Segment.close(move s)
             assert stats_hold(s, want, rg_rows)
             assert index_finds_all(s, s.load_trace_index()?, want, rg_rows)
+        }
+    }
+}
+
+test "a filter over many values denies none that is there and most others" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for distinct in [33u64, 200, 512, 513] {
+            let recs: Vec<olly.core.Record> = Vec.from_fn(3000) { i =>
+                olly.core.Record { ts: i.to_i64(), service: "s${i % distinct}", attrs: [olly.core.Attr { key: "pod", val: .Str("pod-${i % distinct}") }] }
+            }
+            let _ = write_batches("/f.seg", olly.core.Signal.Logs, 1, [buf_of(recs, 0)], 0, 5000, WriteOptions {})?
+            let s = Segment.open("/f.seg")?
+            defer Segment.close(move s)
+            let f = NewBatch.of(olly.core.Signal.Logs, buf_of(recs, 0)).number(0)
+            defer f.close()
+            let wrong: u64 = 0
+            let passed: u64 = 0
+            for batch in [false, true] {
+                for (col, name) in [(C_SERVICE, "s"), (C_ATTRS, "pod-")] {
+                    let c = if batch { f.seg.chunk(0, col) } else { s.chunk(0, col) }
+                    let .Some(c) = c else { continue }
+                    for i in 0..distinct { if !c.may_equal("$name$i") { wrong += 1 } }
+                    for i in 0..1000 { if c.may_equal("$name${10_000 + i}") { passed += 1 } }
+                }
+            }
+            assert wrong == 0
+            // With more values there is no filter, and everything may be there.
+            assert if distinct > 512 { passed == 4000 } else { passed < 1500 }
         }
     }
 }

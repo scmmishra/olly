@@ -1,0 +1,237 @@
+namespace olly.store
+
+// Merging small segments. A flush writes one segment per hour when files expire, so a store with retention gets many
+// small files. A merge takes neighbours in time of one signal and writes one file with their rows.
+//
+// What is merged: at least MIN_INPUTS files with at most half of `Config.compact_rows` rows each, while the result
+// has at most `compact_rows` rows. So a large file is never rewritten, and a row is rewritten about
+// log(compact_rows / rows of a flushed file) times to the base MIN_INPUTS. With a TTL the result spans at most
+// an hour, because a file goes only when its newest row has expired. Until then queries hide the expired rows.
+// With a disk ceiling the result takes at most a sixteenth of it, because eviction deletes whole files.
+//
+// Why no row is lost or doubled:
+//   1. The new file is written and synced under a temporary name. A crash up to here leaves the inputs, and a
+//      start deletes the temporary file.
+//   2. It is renamed to its final name and the directory is synced. This is the commit point. Its footer names the
+//      files it replaces with the checksum of their footers. When a start finds both, it deletes the replaced ones,
+//      which hold the same rows. A start that does not find the new name still has all inputs, because:
+//   3. the inputs are deleted only after the directory was synced.
+//   4. No WAL file of the generation of an input may be left, or a start would replay rows that the new file
+//      has. The WAL directory is synced before step 2, so that no such file comes back.
+//   5. No deleted segment file may come back either after a second merge has replaced the first result, which only
+//      names its direct inputs. So a merge starts only when no file waits to be deleted, and the segment
+//      directory is synced before step 2.
+// Retention and eviction run under `maint`, and so does step 2. An input that they took away in the meantime cancels
+// the merge.
+
+priv const MIN_INPUTS: u64 = 4
+/// Most files of one merge.
+priv const MAX_INPUTS: u64 = 64
+/// Memory that a merge takes per row, about.
+priv const COMPACT_ROW_BYTES: u64 = 500
+/// Pause after a merge that failed.
+priv const COMPACT_PAUSE_NS: u64 = 60_000_000_000
+
+/// The files of a merge.
+priv struct Merge {
+    signal: olly.core.Signal
+    inputs: Vec<LiveSeg>
+    rows: u64
+}
+
+/// Most rows of a merged segment. A merge takes at most half of the memory that ingest may use.
+priv fn merge_rows(core: Core) -> u64 { std.num.min(core.cfg.compact_rows, core.cfg.max_memory_bytes / 2 / COMPACT_ROW_BYTES) }
+
+priv fn compaction_is_due(core: Core) -> bool { core.view.with { v => find_inputs(core, v).len() > 0 } }
+
+/// Indexes of segments to merge, neighbours in time. Empty when there is nothing to do.
+priv fn find_inputs(core: Core, v: View) -> Vec<u64> {
+    let max_rows = merge_rows(core)
+    let max_bytes = if core.cfg.max_disk_bytes > 0 { core.cfg.max_disk_bytes / 16 } else { std.u64.MAX }
+    let max_span = if core.cfg.ttl_ns > 0 { HOUR_NS.to_u64() } else { std.u64.MAX }
+    if max_rows == 0 { return [] }
+    for k in 0..olly.core.SIGNAL_COUNT {
+        let signal = olly.core.Signal.from_index(k)
+        let small: Vec<u64> = []
+        for i in 0..v.segs.len_linear() { if v.segs[i].signal == signal && v.segs[i].rows <= max_rows / 2 { small.push(i) } }
+        small.sort_by { a, b => v.segs[a].min_ts.cmp(v.segs[b].min_ts) }
+        let from: u64 = 0
+        while from + MIN_INPUTS <= small.len() {
+            let to = from
+            let rows: u64 = 0
+            let bytes: u64 = 0
+            let newest = std.i64.MIN
+            while to < small.len() && to - from < MAX_INPUTS {
+                let s = small[to]
+                rows += v.segs[s].rows
+                bytes += v.segs[s].bytes
+                newest = std.num.max(newest, v.segs[s].max_ts)
+                if rows > max_rows || bytes > max_bytes || newest.wrapping_sub(v.segs[small[from]].min_ts).to_u64() > max_span { break }
+                to += 1
+            }
+            if to - from >= MIN_INPUTS { return small[from..to].to_vec() }
+            from += 1
+        }
+    }
+    []
+}
+
+/// Merges some small segments, when no flush waits and no other caller does it. Returns how many.
+priv fn compact(core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if core.cfg.compact_rows == 0 || std.sys.Clock.now() < core.compact_after.load(.SeqCst) || core.compacting.swap(true, .SeqCst) { return 0 }
+    let r = try run_merge(core)
+    core.compact_bytes.store(0, .SeqCst)
+    if !(r is .Ok(_)) { core.compact_after.store(std.sys.Clock.now() + COMPACT_PAUSE_NS, .SeqCst) }
+    core.compacting.store(false, .SeqCst)
+    r?
+}
+
+priv fn run_merge(core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let clean = core.maint.with { mut m => m.retired.len() == 0 }
+    if !clean { return 0 }
+    let found: Option<Merge> = core.view.with { v =>
+        if v.frozen.len_linear() > 0 { return .None }
+        let which = find_inputs(core, v)
+        if which.len() == 0 { return .None }
+        let inputs: Vec<LiveSeg> = Vec.new_linear()
+        let rows: u64 = 0
+        for i in which {
+            rows += v.segs[i].rows
+            inputs.push_linear(liveseg_share(v.segs[i]))
+        }
+        // A full store has no room for a second copy, nor for the memory.
+        let used = view_mem_bytes(v)
+        let bytes: u64 = 0
+        for s in inputs.view_linear() { bytes += s.bytes }
+        let disk = v.wal_bytes + v.seg_bytes + bytes
+        if used + rows * COMPACT_ROW_BYTES > core.cfg.max_memory_bytes || (core.cfg.max_disk_bytes > 0 && disk > core.cfg.max_disk_bytes) {
+            livesegs_release(move inputs)
+            return .None
+        }
+        core.compact_bytes.store(rows * COMPACT_ROW_BYTES, .SeqCst)
+        .Some(Merge { signal: v.segs[which[0]].signal, inputs: move inputs, rows })
+    }
+    let .Some(m) = move found else { return 0 }
+    let r = try merge_segments(core, m)
+    let Merge { inputs, .. } = move m
+    livesegs_release(move inputs)
+    r?
+}
+
+priv fn liveseg_share(s: LiveSeg) -> LiveSeg {
+    LiveSeg { signal: s.signal, path: s.path.clone(), gen: s.gen, part: s.part, rows: s.rows, bytes: s.bytes, min_ts: s.min_ts, max_ts: s.max_ts, seg: s.seg.share() }
+}
+
+/// Writes the new file and puts it in the place of the inputs. Returns the number of inputs, or 0 when one of them
+/// may not be merged now.
+priv fn merge_segments(core: Core, m: Merge) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let gen: u64 = 0
+    for s in m.inputs.view_linear() {
+        // The flush that wrote it is about to delete this file.
+        if std.sys.Fs.exists(std.path.join(core.wal_dir, olly.wal.file_name(s.gen)))? { return 0 }
+        gen = std.num.max(gen, s.gen)
+    }
+    let tmp = std.path.join(core.seg_dir, "${m.signal.name()}-merge$TMP_SUFFIX")
+    let bufs = read_inputs(core, m)?
+    let replaces = [file_id(s) for s in m.inputs.view_linear()]
+    let wrote = try olly.seg.write_segment_with(tmp, m.signal, gen, bufs.view_linear(), std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions { replaces })
+    bufs.drain_with { move b => b.release() }
+    let ok = wrote is .Ok(st) && st.rows == m.rows
+    let done: Result<u64, std.sys.IoError> = if ok { core.maint.with { mut t => try commit_merge(core, mut t, m, gen, tmp) } } else { .Ok(0) }
+    if !(done is .Ok(n) && n > 0) { std.sys.Fs.remove(tmp) ?? () }
+    let _ = wrote?
+    if !ok { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: tmp } }
+    done?
+}
+
+/// The rows of all inputs, one batch per row group.
+priv fn read_inputs(core: Core, m: Merge) -> Vec<Shared<olly.core.RowBuf>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let groups: Vec<(u64, u64)> = []
+    let inputs = m.inputs.view_linear()
+    for i in 0..inputs.len() { for rg in 0..inputs[i].seg.with({ f => f.seg.group_count() }) { groups.push((i, rg)) } }
+    let read = std.tasks.par_map_dynamic(groups, 1) { g => inputs[g.0].seg.with { f => try read_group(core, f.seg, g.1) } }
+    let out: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
+    let why: Option<std.sys.IoError> = .None
+    for r in move read {
+        match move r {
+            .Ok(b) => out.push_linear(Shared.new(move b))
+            .Err(e) => why = .Some(e.clone())
+        }
+    }
+    if why is .Some(e) {
+        out.drain_with { move b => b.release() }
+        fail e.clone()
+    }
+    out
+}
+
+priv fn read_group(core: Core, s: olly.seg.Segment, rg: u64) -> olly.core.RowBuf needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.to_rows(rg, mut olly.seg.Scratch.new()) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        olly.seg.SegError { .. } => {
+            core.counters.with { mut c => c.integrity_errors += 1 }
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: s.path.clone() }
+        }
+    }
+}
+
+/// True when every input is still in the view.
+priv fn inputs_live(v: View, m: Merge) -> bool {
+    for s in m.inputs.view_linear() { if !holds_path(v.segs.view_linear(), s.path) { return false } }
+    true
+}
+
+priv fn holds_path(segs: [LiveSeg], path: str) -> bool {
+    for x in segs { if x.path == path { return true } }
+    false
+}
+
+/// Steps 2 and 3 of the list at the top. The caller holds `maint`.
+priv fn commit_merge(core: Core, mut t: Maint, m: Merge, gen: u64, tmp: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Nothing else deletes segment files or adds them to `retired` without `maint`.
+    if t.retired.len() > 0 || !core.view.with({ v => inputs_live(v, m) }) { return 0 }
+    olly.wal.sync_dir(core.wal_dir)?
+    olly.wal.sync_dir(core.seg_dir)?
+    let part = free_part(core, m.signal, gen)?
+    let path = std.path.join(core.seg_dir, seg_name(m.signal, gen, part.to_u64()))
+    std.sys.Fs.rename(tmp, path)?
+    let r = try finish_file(core, m, gen, part, path)
+    match move r {
+        .Ok(s) => {
+            let gone: Vec<LiveSeg> = Vec.new_linear()
+            core.view.with { mut v =>
+                let i: u64 = 0
+                while i < v.segs.len_linear() {
+                    if !holds_path(m.inputs.view_linear(), v.segs[i].path) {
+                        i += 1
+                    } else if (try v.segs.swap_remove(i)).ok() is .Some(old) {
+                        gone.push_linear(move old)
+                    }
+                }
+                v.seg_bytes += s.bytes
+                v.segs.push_linear(move s)
+            }
+            let n = retire_segments(core, mut t, move gone)
+            core.counters.with { mut c => c.compacted_segments += n }
+            remove_retired(core, mut t)
+            n
+        }
+        .Err(e) => {
+            // The name may be on disk. While it waits to be deleted, no other merge starts.
+            t.retired.push(Retired { dir: core.seg_dir.clone(), path, bytes: 0, is_wal: false, keep: false })
+            remove_retired(core, mut t)
+            fail e
+        }
+    }
+}
+
+priv fn finish_file(core: Core, m: Merge, gen: u64, part: u32, path: str) -> LiveSeg needs { std.sys.Fs } fails { std.sys.IoError } {
+    olly.wal.sync_dir(core.seg_dir)?
+    open_written(path, m.signal, gen, part)?
+}
+
+/// The smallest part number of a generation that no file has.
+priv fn free_part(core: Core, signal: olly.core.Signal, gen: u64) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for part in 0u64..65536 { if !std.sys.Fs.exists(std.path.join(core.seg_dir, seg_name(signal, gen, part)))? { return part.to_u32() } }
+    fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: core.seg_dir.clone() }
+}

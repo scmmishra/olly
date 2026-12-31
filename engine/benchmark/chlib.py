@@ -2,11 +2,9 @@
 
 import glob
 import http.client
-import http.server
 import json
 import os
 import queue
-import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +32,9 @@ COLUMNS = {
                "ScopeName", "ScopeVersion", "SpanAttributes", "Duration", "StatusCode", "StatusMessage"],
 }
 MAP_TYPE = "Map(LowCardinality(String), String)"
+# `stock` is the schema of the exporter. `tuned` is tuned-schema.sql, where these attributes are JSON columns.
+PROFILES = ["stock", "tuned"]
+JSON_COLUMNS = {("logs", "ResourceAttributes"), ("logs", "ScopeAttributes"), ("logs", "LogAttributes")}
 TYPES = {"Timestamp": "DateTime64(9)", "TraceFlags": "UInt8", "SeverityNumber": "UInt8", "Duration": "UInt64",
          "ResourceAttributes": MAP_TYPE, "ScopeAttributes": MAP_TYPE, "LogAttributes": MAP_TYPE, "SpanAttributes": MAP_TYPE,
          "SeverityText": "LowCardinality(String)", "ServiceName": "LowCardinality(String)", "SpanName": "LowCardinality(String)",
@@ -41,22 +42,11 @@ TYPES = {"Timestamp": "DateTime64(9)", "TraceFlags": "UInt8", "SeverityNumber": 
 
 
 sys.path.insert(0, os.path.join(HERE, "..", "bench"))
-from run import background_start, measured, merge_cold  # noqa: E402,F401 - the rules that both runners share
-
-# The time limit of a query, the same that ollybench gives Olly.
-QUERY_SECONDS = 60
-
-
-class Failed(Exception):
-    """A step could not be done. The message is for the user."""
+from measure import QUERY_SECONDS, Failed, say  # noqa: E402
 
 
 class TimedOut(Failed):
     """A query passed its time limit."""
-
-
-def say(text):
-    print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
 
 
 # ---- ClickHouse over HTTP ----
@@ -205,58 +195,6 @@ def wait_for_merges(database, quiet_seconds=10, timeout=7200):
     raise Failed(f"merges did not end within {timeout} s")
 
 
-def usage(pid):
-    """RSS in bytes and CPU seconds of a process, from /proc. None when it is gone."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            fields = f.read().rsplit(")", 1)[1].split()
-    except OSError:
-        return None
-    return int(fields[21]) * os.sysconf("SC_PAGE_SIZE"), (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-
-
-class Sampler:
-    """Reads RSS and CPU time of a process once per second, for one phase."""
-
-    def __init__(self, pid):
-        self.pid = pid
-        self.samples = []
-        self.done = threading.Event()
-        self.thread = threading.Thread(target=self.watch, daemon=True)
-
-    def sample(self):
-        now = usage(self.pid)
-        if now:
-            self.samples.append(now)
-
-    def watch(self):
-        while not self.done.wait(1.0):
-            self.sample()
-
-    def __enter__(self):
-        self.started = time.monotonic()
-        self.load = [round(os.getloadavg()[0], 1)]
-        self.sample()
-        self.thread.start()
-        return self
-
-    def __exit__(self, *_):
-        self.done.set()
-        self.thread.join()
-        self.sample()
-        self.seconds = time.monotonic() - self.started
-        self.load.append(round(os.getloadavg()[0], 1))
-
-    def report(self):
-        if not self.samples or usage(self.pid) is None:
-            raise Failed(f"process {self.pid} ended during a phase")
-        rss = [s[0] for s in self.samples]
-        cpu = self.samples[-1][1] - self.samples[0][1]
-        return {"seconds": round(self.seconds, 3), "samples": len(rss), "peak_rss_bytes": max(rss), "mean_rss_bytes": sum(rss) // len(rss),
-                "server_cpu_seconds": round(cpu, 2), "server_mean_cores": round(cpu / self.seconds, 2),
-                "rss_mb_each_second": [b // 1_000_000 for b in rss], "machine_load_start_end": self.load}
-
-
 # ---- the collector ----
 
 class Collector:
@@ -295,9 +233,18 @@ class Collector:
             self.proc.wait()
 
 
-def create_tables(database, log_path):
-    """Empty tables, created by the exporter itself."""
+def create_tables(database, profile, log_path):
+    """Empty tables. Those of the stock profile are created by the exporter itself."""
     sql(f"DROP DATABASE IF EXISTS {database} SYNC")
+    if profile == "tuned":
+        sql(f"CREATE DATABASE {database}")
+        client = Client(database)
+        with open(os.path.join(HERE, "tuned-schema.sql")) as f:
+            for statement in f.read().split(";\n"):
+                if statement.strip():
+                    client.run(statement)
+        client.close()
+        return
     with Collector(database, log_path):
         pass
     found = {r[0] for r in rows(f"SELECT name FROM system.tables WHERE database = '{database}'")}
@@ -315,30 +262,54 @@ def schema_of(database):
 class Corpus:
     """What `ollybench` generates. The same values give the same rows and the same query parameters."""
 
-    def __init__(self, tool, seed, log_rows, span_rows, start_ts, span_seconds):
-        self.tool, self.seed, self.log_rows, self.span_rows = tool, seed, log_rows, span_rows
+    def __init__(self, tool, seed, log_rows, span_rows, start_ts, span_seconds, kind="standard"):
+        self.tool, self.seed, self.log_rows, self.span_rows, self.kind = tool, seed, log_rows, span_rows, kind
         self.start_ts, self.span_seconds = start_ts, span_seconds
 
     def size(self, signal):
         return self.log_rows if signal == "logs" else self.span_rows
 
     def stream_args(self):
-        return ["--seed", self.seed, "--start-ts", self.start_ts, "--span-seconds", self.span_seconds, "--span-rows", self.span_rows]
+        return ["--corpus", self.kind, "--seed", self.seed, "--start-ts", self.start_ts, "--span-seconds", self.span_seconds, "--span-rows", self.span_rows]
 
     def load(self, url, signal, first, count, *extra):
-        """Runs `ollybench load` and returns its report."""
+        """Runs `ollybench load` and returns its report. With `--max-seconds` among the extra arguments it may send fewer rows."""
         args = [self.tool, "load", "--url", url, "--signal", signal, "--first-row", first, "--rows", count, "--total-rows", self.size(signal)]
         out = subprocess.run([str(a) for a in args + self.stream_args() + list(extra)], capture_output=True, text=True)
         if out.returncode != 0:
             raise Failed(f"ollybench load failed: {out.stderr.strip()} {out.stdout.strip()}")
         report = json.loads(out.stdout)
-        if report["rows_acked"] != count:
+        if report["rows_acked"] != count and "--max-seconds" not in extra:
             raise Failed(f"only {report['rows_acked']} of {count} rows were acknowledged")
         return report
 
 
-def stage(corpus, signal, name, file_rows):
-    """Writes the rows of a corpus as LZ4 files in ClickHouse's Native format. Not a measured step.
+def staged_type(column):
+    """The type of a column in the staging tables. Attributes are lists of (key, text of the value, whether it is a string)."""
+    return "Array(Tuple(LowCardinality(String), String, Bool))" if TYPES.get(column) == MAP_TYPE else TYPES.get(column, "String")
+
+
+def is_json(signal, column, profile):
+    return profile == "tuned" and (signal, column) in JSON_COLUMNS
+
+
+def stored_type(signal, column, profile):
+    return "JSON" if is_json(signal, column, profile) else TYPES.get(column, "String")
+
+
+def stored_value(signal, column, profile):
+    """SQL that turns a staged column into the type of the table of a profile."""
+    if TYPES.get(column) != MAP_TYPE:
+        return column
+    if is_json(signal, column, profile):
+        members = f"arrayMap(a -> concat(toJSONString(a.1), ':', if(a.3, toJSONString(a.2), a.2)), {column})"
+        return f"CAST(concat('{{', arrayStringConcat({members}, ','), '}}'), 'JSON') AS {column}"
+    # The exporter writes the float 12.0 as `12`.
+    return f"CAST(arrayMap(a -> (a.1, if(a.3, a.2, replaceRegexpOne(a.2, '[.]0$', ''))), {column}), '{MAP_TYPE}') AS {column}"
+
+
+def stage(corpus, signal, name, file_rows, profile):
+    """Writes the rows of a corpus, in the column types of a profile, as LZ4 files in ClickHouse's Native format. Not a measured step.
 
     `ollybench` posts OTLP/JSON to ClickHouse, which parses it into a plain staging table. Then each time slice
     of that table becomes a file. Returns the files in time order.
@@ -349,7 +320,7 @@ def stage(corpus, signal, name, file_rows):
     shutil.chown(os.path.dirname(folder), "clickhouse", "clickhouse")
     shutil.chown(folder, "clickhouse", "clickhouse")
     total = corpus.size(signal)
-    cols = ", ".join(f"{c} {TYPES.get(c, 'String')}" for c in COLUMNS[signal])
+    cols = ", ".join(f"{c} {staged_type(c)}" for c in COLUMNS[signal])
     sql("CREATE DATABASE IF NOT EXISTS stage")
     started = time.monotonic()
     for first in range(0, total, STAGE_SEGMENT):
@@ -360,7 +331,7 @@ def stage(corpus, signal, name, file_rows):
         found = value(f"SELECT count() FROM stage.{signal}")
         if found != count:
             raise Failed(f"the staging table holds {found} of {count} rows")
-        export(signal, corpus, name, first, count, file_rows)
+        export(signal, corpus, name, first, count, file_rows, profile)
         say(f"  staged {first + count:,} of {total:,} {signal} rows, {time.monotonic() - started:.0f} s")
     sql(f"DROP TABLE stage.{signal} SYNC")
     files = sorted(glob.glob(os.path.join(folder, "*.lz4")))
@@ -370,17 +341,18 @@ def stage(corpus, signal, name, file_rows):
     return files
 
 
-def export(signal, corpus, name, first, count, file_rows):
+def export(signal, corpus, name, first, count, file_rows, profile):
     """Writes the staging table to files, one per time slice."""
     slices = max(1, round(count / file_rows))
     per_row = corpus.span_seconds * 10**9 / corpus.size(signal)
+    columns = ", ".join(stored_value(signal, c, profile) for c in COLUMNS[signal])
     edges = [corpus.start_ts + int((first + count * i / slices) * per_row) for i in range(slices + 1)]
 
     def write(i):
         # Late rows can lie before the first edge, so the outer slices are open.
         where = [] if i == 0 else [f"Timestamp >= fromUnixTimestamp64Nano({edges[i]})"]
         where += [] if i == slices - 1 else [f"Timestamp < fromUnixTimestamp64Nano({edges[i + 1]})"]
-        sql(f"INSERT INTO FUNCTION file('{STAGE_DIR}/{name}/{first:012d}-{i:06d}.native.lz4', Native) SELECT * FROM stage.{signal}"
+        sql(f"INSERT INTO FUNCTION file('{STAGE_DIR}/{name}/{first:012d}-{i:06d}.native.lz4', Native) SELECT {columns} FROM stage.{signal}"
             f" WHERE {' AND '.join(where) or '1'} ORDER BY Timestamp SETTINGS max_threads = 1, engine_file_truncate_on_insert = 1")
 
     in_parallel(4, range(slices), write)
@@ -413,20 +385,20 @@ def in_parallel(workers, items, work):
         raise errors[0]
 
 
-def insert_statement(database, signal, shifted=False):
+def insert_statement(database, signal, profile, shifted=False):
     """The INSERT for one staged file. `shifted` moves the timestamps by the query parameter `shift`, in nanoseconds."""
     cols = ", ".join(COLUMNS[signal])
     target = f"INSERT INTO {database}.{TABLES[signal]} ({cols})"
     if not shifted:
         return f"{target} FORMAT Native"
-    structure = ", ".join(f"{c} {TYPES.get(c, 'String')}" for c in COLUMNS[signal])
+    structure = ", ".join(f"{c} {stored_type(signal, c, profile)}" for c in COLUMNS[signal])
     rest = ", ".join(COLUMNS[signal][1:])
     return f"{target} SELECT Timestamp + toIntervalNanosecond({{shift:Int64}}), {rest} FROM input('{structure}') FORMAT Native"
 
 
-def insert_files(database, signal, files, conns):
+def insert_files(database, signal, profile, files, conns):
     """Inserts staged files over HTTP. Returns the latency of each insert in milliseconds."""
-    statement = insert_statement(database, signal)
+    statement = insert_statement(database, signal, profile)
     latencies = []
     local = threading.local()
 
@@ -439,208 +411,3 @@ def insert_files(database, signal, files, conns):
 
     in_parallel(conns, files, insert)
     return latencies
-
-
-# ---- the queries ----
-
-class Asked:
-    """One request of `ollybench query`: the name of the query and what the tool sent to the server."""
-
-    def __init__(self, suite, name, run, method, path, body):
-        self.suite, self.name, self.run, self.method, self.path, self.body = suite, name, run, method, path, body
-
-
-def ask(corpus, runs, first_run):
-    """The exact requests `ollybench query` makes, in its order. It runs against a server that only takes notes."""
-    seen = []
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def answer(self):
-            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            seen.append((self.command, self.path, json.loads(body) if body else None))
-            self.send_response(200)
-            self.send_header("Content-Length", "11")
-            self.end_headers()
-            self.wfile.write(b'{"rows":[]}')
-
-        do_GET = do_POST = answer
-
-        def log_message(self, *_):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    args = [corpus.tool, "query", "--url", f"http://127.0.0.1:{server.server_port}", "--runs", runs, "--first-run", first_run,
-            "--rows", corpus.log_rows] + corpus.stream_args()
-    # The tool exits with 1, because the empty answers lack rows it expects.
-    out = subprocess.run([str(a) for a in args], capture_output=True, text=True)
-    server.shutdown()
-    server.server_close()
-    try:
-        named = [(q["suite"], q["name"]) for q in json.loads(out.stdout)["queries"]]
-    except (ValueError, KeyError):
-        raise Failed(f"ollybench query gave no report: {out.stderr.strip()}") from None
-    if len(seen) != len(named) * runs:
-        raise Failed(f"expected {len(named) * runs} requests from ollybench query, got {len(seen)}")
-    return [Asked(*named[i // runs], first_run + i % runs, *seen[i]) for i in range(len(seen))]
-
-
-FIELDS = {
-    "logs": {"service": "ServiceName", "body": "Body", "severity_number": "SeverityNumber", "severity_text": "SeverityText",
-             "num1": "SeverityNumber", "name": "SeverityText", "trace_id": "TraceId"},
-    "traces": {"service": "ServiceName", "duration": "Duration", "trace_id": "TraceId", "name": "SpanName", "span_name": "SpanName"},
-}
-RESULT_COLUMNS = {
-    "logs": ["Timestamp", "TraceId", "SpanId", "SeverityText", "SeverityNumber", "ServiceName", "Body", "ResourceAttributes",
-             "ScopeName", "ScopeVersion", "LogAttributes"],
-    "traces": ["Timestamp", "TraceId", "SpanId", "ParentSpanId", "SpanName", "SpanKind", "ServiceName", "Duration", "StatusCode",
-               "StatusMessage", "ResourceAttributes", "ScopeName", "ScopeVersion", "SpanAttributes"],
-}
-# Resource attributes that the exporter's log table also keeps in a column of their own.
-MATERIALIZED = {"k8s.cluster.name", "k8s.container.name", "k8s.deployment.name", "k8s.namespace.name", "k8s.node.name", "k8s.pod.name",
-                "k8s.pod.uid", "deployment.environment.name"}
-TOKEN_BYTES = "[^a-z0-9_\\\\x80-\\\\xff]"
-
-
-def like(needle):
-    return literal("%" + re.sub(r"([\\%_])", r"\\\1", needle) + "%")
-
-
-def time_bound(ns):
-    return f"fromUnixTimestamp64Nano({ns})"
-
-
-def field(signal, name):
-    """SQL for a field that is a column or an attribute. A missing attribute reads as an empty string."""
-    bare = name.removeprefix("attr:")
-    if bare == name and name in FIELDS[signal]:
-        return FIELDS[signal][name]
-    if bare.startswith("resource."):
-        key = bare.removeprefix("resource.")
-        if signal == "logs" and key in MATERIALIZED:
-            return f"`__otel_materialized_{key}`"
-        return f"ResourceAttributes[{literal(key)}]"
-    return f"{'LogAttributes' if signal == 'logs' else 'SpanAttributes'}[{literal(bare)}]"
-
-
-def condition(signal, f, newest):
-    """SQL for a filter in the JSON form of docs/SEMANTICS.md. Only the filters of the benchmark are known.
-
-    `newest` says that the query wants the newest rows and not an aggregate.
-    """
-    (op, arg), = f.items()
-    if op == "and":
-        return " AND ".join(condition(signal, x, newest) for x in arg) or "1"
-    column, wanted = field(signal, arg[0]), arg[1]
-    if op == "eq" and isinstance(wanted, str) and wanted != "":
-        return f"{column} = {literal(wanted)}"
-    if op == "gte" and arg[0] in ("num1", "severity_number"):
-        return f"{column} >= {int(wanted)}"
-    if arg[0] == "body":
-        # The exporter indexes lower(Body). A condition must name that expression for the index to help.
-        if op == "icontains" and newest:
-            # A scan from the newest row stops at the limit. At 10M rows it was 5 times faster than the index. FORMS has the other way.
-            return f"Body ILIKE {like(wanted.lower())}"
-        if op == "icontains":
-            return f"lower(Body) LIKE {like(wanted.lower())}"
-        if op == "contains":
-            return f"lower(Body) LIKE {like(wanted.lower())} AND Body LIKE {like(wanted)}"
-        if op == "token":
-            # The index splits at '_', which is part of a token for Olly. The match checks the exact token.
-            word = re.escape(wanted.lower())
-            exact = f"(^|{TOKEN_BYTES}){word}($|{TOKEN_BYTES})"
-            return f"hasAllTokens(lower(Body), {literal(wanted.lower())}) AND match(lower(Body), '{exact}')"
-    raise Failed(f"no SQL for the filter {f}")
-
-
-def time_range(signal, start, end):
-    found = f"Timestamp >= {time_bound(start)} AND Timestamp < {time_bound(end)}"
-    if signal == "logs":
-        # The form the exporter's README gives, so that the primary key serves the range.
-        found += (f" AND toStartOfFiveMinutes(Timestamp) >= toStartOfFiveMinutes({time_bound(start)})"
-                  f" AND toStartOfFiveMinutes(Timestamp) <= toStartOfFiveMinutes({time_bound(end)})")
-    return found
-
-
-def trace_spans(trace, start, end, limit, columns):
-    """The lookup of the exporter's README: the time of the trace first, then its spans."""
-    times = f"FROM otel_traces_trace_id_ts WHERE TraceId = {literal(trace)}"
-    return (f"SELECT {columns} FROM otel_traces WHERE TraceId = {literal(trace)} AND {time_range('traces', start, end)}"
-            f" AND Timestamp >= (SELECT min(Start) {times}) AND Timestamp <= (SELECT max(End) + 1 {times})"
-            f" ORDER BY Timestamp LIMIT {limit}")
-
-
-def aggregate(signal, agg):
-    func = agg["fn"]
-    if "field" not in agg:
-        return "count()"
-    column = field(signal, agg["field"])
-    if func == "avg":
-        return f"avg({column})"
-    if func == "quantile":
-        # Within 1% of the exact value on this corpus, as docs/SEMANTICS.md asks of Olly. The plain `quantile` samples and was up to 4% off.
-        return f"quantileTDigest({agg['q']})({column})"
-    if func == "count_distinct":
-        return f"uniqIf({column}, {column} != '')"
-    raise Failed(f"no SQL for the aggregate {agg}")
-
-
-# Queries with two reasonable forms that differ a lot in speed. The first form is the SQL that `question` gives.
-# The runner measures all forms, and compare.py uses the faster one of each phase.
-FORMS = {
-    "count_common_substring": {"text index": lambda q: q, "plain scan": lambda q: q + " SETTINGS use_skip_indexes = 0"},
-    "substring_in_token_newest_100": {"scan from the newest row": lambda q: q, "text index": lambda q: q.replace("Body ILIKE", "lower(Body) LIKE")},
-}
-ONLY_FORM = {None: lambda q: q}
-
-
-def forms(name):
-    """The names of the forms of a query. None when it has only one."""
-    return list(FORMS.get(name, ONLY_FORM))
-
-
-def to_sql(asked, form):
-    """The same question as SQL. Answers are JSONCompactEachRow."""
-    return FORMS.get(asked.name, ONLY_FORM)[form](question(asked)) + "\nFORMAT JSONCompactEachRow"
-
-
-def question(asked):
-    if asked.method == "GET":
-        url = urllib.parse.urlsplit(asked.path)
-        args = dict(urllib.parse.parse_qsl(url.query))
-        trace, start, end = url.path.rsplit("/", 1)[1], int(args["start"]), int(args["end"])
-        spans = trace_spans(trace, start, end, 10_000,
-                            "'span' AS Kind, Timestamp, TraceId, SpanId, ParentSpanId, toString(SpanName) AS Name, toString(SpanKind) AS Type, ServiceName,"
-                            " Duration, StatusMessage AS Text, ResourceAttributes, ScopeName, toString(ScopeVersion) AS Version, SpanAttributes AS Attributes")
-        logs = (f"SELECT 'log', Timestamp, TraceId, SpanId, '', toString(SeverityText), toString(SeverityNumber), ServiceName, 0, Body, ResourceAttributes,"
-                f" ScopeName, toString(ScopeVersion), LogAttributes FROM otel_logs WHERE TraceId = {literal(trace)}"
-                f" AND {time_range('logs', start, end)} ORDER BY toStartOfFiveMinutes(Timestamp), Timestamp LIMIT 10000")
-        return f"({spans})\nUNION ALL\n({logs})"
-    q = asked.body
-    signal = q["signal"]
-    if "eq" in q.get("filter", {}) and q["filter"]["eq"][0] == "trace_id" and signal == "traces":
-        return trace_spans(q["filter"]["eq"][1], q["start"], q["end"], q["limit"], ", ".join(RESULT_COLUMNS[signal]))
-    where = time_range(signal, q["start"], q["end"])
-    if q.get("filter"):
-        where += " AND " + condition(signal, q["filter"], not q.get("aggs"))
-    table = TABLES[signal]
-    if not q.get("aggs"):
-        way = "ASC" if q.get("order") == "asc" else "DESC"
-        by = f"toStartOfFiveMinutes(Timestamp) {way}, Timestamp {way}" if signal == "logs" else f"Timestamp {way}"
-        return f"SELECT {', '.join(RESULT_COLUMNS[signal])} FROM {table} WHERE {where} ORDER BY {by} LIMIT {q['limit']}"
-    keys = []
-    for g in q.get("group_by", []):
-        if isinstance(g, dict):
-            if g["bucket"] != 60 * 10**9:
-                raise Failed(f"no SQL for the bucket {g}")
-            keys.append("toUnixTimestamp(toStartOfMinute(Timestamp))")
-        else:
-            keys.append(field(signal, g))
-    aggs = ", ".join(aggregate(signal, a) for a in q["aggs"])
-    if not keys:
-        return f"SELECT {aggs} FROM {table} WHERE {where}"
-    grouped = ", ".join(f"{k} AS k{i}" for i, k in enumerate(keys))
-    names = ", ".join(f"k{i}" for i in range(len(keys)))
-    return f"SELECT {grouped}, {aggs} FROM {table} WHERE {where} GROUP BY {names} ORDER BY {names}"

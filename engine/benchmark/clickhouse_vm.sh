@@ -22,12 +22,15 @@
 #   START_TS    start of the data, unix nanoseconds. Take config.start_ts of the Olly result to get
 #               exactly the same rows                  default: the data end 10 minutes ago
 #   MACHINE     description of the machine for the report
-#   BACKGROUND_ROWS_PER_SEC  logs per second that arrive during the queries under load. Use one value for both
-#               engines                                default: half of the measured direct insert rate
+#   CORPUS      standard or hard                       default standard
+#   BACKGROUND_ROWS_PER_SEC  logs per second that arrive during the queries under load. `half` is half of the
+#               engine's own peak. `115000,half` measures both, which compare.py needs   default half
+#   LOAD_SECONDS  length of each phase under load      default 300
+#   CH_PROFILE  stock or tuned, see README.md          default stock
 #   CLICKHOUSE_VERSION, OTELCOL_VERSION                default 26.12.13.5 and 0.167.0
 #   ONLY_INSTALL=1   install and build, then stop
 #   EQUIVALENCE=1    first check on 1M logs and 200k spans that ClickHouse and Olly answer alike
-#   RUN_ARGS    more arguments for ch_run.py, for example "--skip-under-load"
+#   RUN_ARGS    more arguments for ch_run.py, for example "--states hot"
 set -euo pipefail
 
 LOG_ROWS=${LOG_ROWS:-10000000}
@@ -39,7 +42,10 @@ OLLY_WORK=${OLLY_WORK:-$HOME/olly-bench}
 OLLY_REPO=${OLLY_REPO:-https://github.com/scmmishra/olly.git}
 OLLY_REF=${OLLY_REF:-main}
 START_TS=${START_TS:-0}
-BACKGROUND_ROWS_PER_SEC=${BACKGROUND_ROWS_PER_SEC:-0}
+CORPUS=${CORPUS:-standard}
+BACKGROUND_ROWS_PER_SEC=${BACKGROUND_ROWS_PER_SEC:-half}
+LOAD_SECONDS=${LOAD_SECONDS:-300}
+CH_PROFILE=${CH_PROFILE:-stock}
 export BLOOD_VERSION=${BLOOD_VERSION:-0.0.28}
 CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:-26.12.13.5}
 OTELCOL_VERSION=${OTELCOL_VERSION:-0.167.0}
@@ -48,6 +54,7 @@ export DEBIAN_FRONTEND=noninteractive
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'clickhouse_vm: %s\n' "$*" >&2; exit 1; }
 
+[ "$CH_PROFILE" = stock ] || [ "$CH_PROFILE" = tuned ] || die "CH_PROFILE must be stock or tuned"
 [ "$(id -u)" = 0 ] || die "run it as root"
 command -v apt-get >/dev/null && command -v systemctl >/dev/null || die "it needs Ubuntu or Debian with systemd"
 ARCH=$(dpkg --print-architecture)
@@ -92,13 +99,13 @@ else
     HERE=$ENGINE/benchmark
 fi
 
-say "building ollybench in $ENGINE at $(git -C "$ENGINE" rev-parse --short HEAD 2>/dev/null || echo 'an unknown commit')"
+COMMIT=$(git -C "$ENGINE" rev-parse --short HEAD 2>/dev/null || true)
+say "building ollybench in $ENGINE at ${COMMIT:-an unknown commit}"
 (cd "$ENGINE" && blood build olly.bench.main -o build/ollybench)
 
 say "starting ClickHouse"
-CONFIG=/etc/clickhouse-server/config.d/olly-bench.xml
-cmp -s "$HERE/clickhouse-config.xml" "$CONFIG" || { cp "$HERE/clickhouse-config.xml" "$CONFIG"; systemctl restart clickhouse-server; }
-systemctl start clickhouse-server
+cp "$HERE/clickhouse-config.xml" /etc/clickhouse-server/config.d/olly-bench.xml
+systemctl restart clickhouse-server
 for _ in $(seq 100); do clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 && break; sleep 0.2; done
 clickhouse-client -q 'SELECT version()'
 
@@ -109,17 +116,17 @@ say "machine: $MACHINE"
 if [ "${EQUIVALENCE:-0}" = 1 ]; then
     say "checking that both engines answer alike"
     (cd "$ENGINE" && blood build -o build/olly)
-    python3 "$HERE/equivalence.py" --server "$ENGINE/build/olly" --tool "$ENGINE/build/ollybench" --seed "$SEED" \
+    python3 "$HERE/equivalence.py" --profile "$CH_PROFILE" --corpus "$CORPUS" --server "$ENGINE/build/olly" --tool "$ENGINE/build/ollybench" --seed "$SEED" \
         --results-dir "$OLLY_WORK/results" --name "$NAME-equivalence"
 fi
 
-say "benchmark: $LOG_ROWS log rows, $SPAN_ROWS spans, $DAYS days"
+say "benchmark, profile $CH_PROFILE: $LOG_ROWS log rows, $SPAN_ROWS spans, $DAYS days"
 status=0
 # RUN_ARGS holds several arguments, so it is split on purpose.
 # shellcheck disable=SC2086
-python3 "$HERE/ch_run.py" --tool "$ENGINE/build/ollybench" --results-dir "$OLLY_WORK/results" --name "$NAME" --machine "$MACHINE" \
+python3 "$HERE/ch_run.py" --profile "$CH_PROFILE" --commit "$COMMIT" --tool "$ENGINE/build/ollybench" --results-dir "$OLLY_WORK/results" --name "$NAME" --machine "$MACHINE" \
     --log-rows "$LOG_ROWS" --span-rows "$SPAN_ROWS" --days "$DAYS" --seed "$SEED" --start-ts "$START_TS" \
-    --background-rate "$BACKGROUND_ROWS_PER_SEC" ${RUN_ARGS:-} || status=$?
+    --corpus "$CORPUS" --background-rates "$BACKGROUND_ROWS_PER_SEC" --load-seconds "$LOAD_SECONDS" ${RUN_ARGS:-} || status=$?
 
 if [ -f "$OLLY_WORK/results/$NAME.md" ]; then say "report"; cat "$OLLY_WORK/results/$NAME.md"; fi
 [ "$status" = 0 ] || die "the benchmark reported problems, see above"

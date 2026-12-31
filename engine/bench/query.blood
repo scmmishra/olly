@@ -1,11 +1,13 @@
 namespace olly.bench
 
-/// One run of `ollybench query`.
+/// One run of `ollybench query`. It goes in rounds, and each round runs every chosen query once.
 @derive(Copy)
 pub struct QueryPlan {
     pub target: Target
-    /// Runs of each query. Run `k` uses the parameters of run number `first_run + k`.
+    /// Rounds to run. Round `k` uses the parameters of run number `first_run + k`.
     pub runs: u64
+    /// When not 0, rounds go on until this time has passed, and `runs` does not count.
+    pub seconds: u64
     pub first_run: u64
     pub concurrency: u64
 }
@@ -14,6 +16,8 @@ pub struct QueryPlan {
 @derive(Copy)
 priv struct Sample {
     query: u64
+    run: u64
+    /// Time from the first attempt to the final answer, with the waits between attempts.
     ns: u64 = 0
     results: u64 = 0
     /// Replies of 503 or 429 before the final one.
@@ -34,16 +38,35 @@ pub struct QueryReport {
     pub ok: bool
 }
 
-/// Runs the queries of a suite, or of all suites, and reports latencies per query.
-pub fn run_queries(c: Corpus, suite: str, p: QueryPlan) -> QueryReport needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+/// The queries of a suite, of all suites for `all`, or the one named `only`.
+pub fn choose_queries(suite: str, only: str) -> Vec<u64> {
     let chosen: Vec<u64> = []
     for i in 0..QUERIES.len() {
-        if suite == "all" || QUERIES[i].suite == suite { chosen.push(i) }
+        let named = only == "" || QUERIES[i].name == only
+        if named && (suite == "all" || QUERIES[i].suite == suite) { chosen.push(i) }
     }
+    chosen
+}
+
+/// The names and suites of all queries, in the order of a round.
+pub fn list_queries() -> str {
+    let list = ""
+    for q in QUERIES {
+        if list.len() > 0 { list.push(",") }
+        let o = JsonOut.new()
+        o.text("suite", q.suite)
+        o.text("name", q.name)
+        list.push(o.finish())
+    }
+    "[$list]"
+}
+
+/// Runs the chosen queries and reports latencies per query.
+pub fn run_queries(c: Corpus, chosen: [u64], p: QueryPlan) -> QueryReport needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let printed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let start = std.perf.now_ns()
-    let parts = std.tasks.run_workers(p.concurrency) { _ => query_worker(c, chosen, p, next, printed) }
+    let parts = std.tasks.run_workers(p.concurrency) { _ => query_worker(c, chosen, p, next, printed, start) }
     let secs = seconds_since(start)
     let ok = true
     let list = ""
@@ -65,38 +88,22 @@ pub fn run_queries(c: Corpus, suite: str, p: QueryPlan) -> QueryReport needs { s
     QueryReport { json: o.finish(), ok }
 }
 
+/// The samples of one query as lists of run number, milliseconds, results and state.
 priv fn query_json(q: u64, samples: [Sample]) -> str {
-    let ns: Vec<u64> = []
-    let results: u64 = 0
-    let failed: u64 = 0
-    let timeouts: u64 = 0
-    let wrong: u64 = 0
     let busy: u64 = 0
+    let list = ""
     for s in samples {
         busy += s.busy
-        if s.failed {
-            failed += 1
-            if s.timed_out {
-                timeouts += 1
-                // The query took at least this long, so leaving it out would make the latencies look better.
-                ns.push(s.ns)
-            }
-            continue
-        }
-        ns.push(s.ns)
-        results += s.results
-        if s.wrong { wrong += 1 }
+        let state = if s.timed_out { "timeout" } else if s.failed { "error" } else if s.wrong { "wrong" } else { "ok" }
+        if list.len() > 0 { list.push(",") }
+        let us = s.ns / 1000
+        list.push("[${s.run},${us.to_f64() / 1000.0},${s.results},\"$state\"]")
     }
     let o = JsonOut.new()
     o.text("suite", QUERIES[q].suite)
     o.text("name", QUERIES[q].name)
-    o.int("runs", samples.len())
-    o.int("errors", failed)
-    o.int("timeouts", timeouts)
-    o.int("wrong_results", wrong)
     o.int("busy_retries", busy)
-    o.num("mean_results", per(results, samples.len() - failed))
-    put_latency(mut o, mut ns)
+    o.raw("samples", "[$list]")
     o.finish()
 }
 
@@ -105,37 +112,40 @@ priv fn print_first(printed: std.sync.Atomic<bool>, msg: str) needs { std.sys.St
 }
 
 priv fn query_worker(
-    c: Corpus, chosen: [u64], p: QueryPlan, next: std.sync.Atomic<u64>, printed: std.sync.Atomic<bool>,
+    c: Corpus, chosen: [u64], p: QueryPlan, next: std.sync.Atomic<u64>, printed: std.sync.Atomic<bool>, start: u64,
 ) -> Vec<Sample> needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
     let out: Vec<Sample> = []
     let conn = Conn.open(p.target) catch {
         NoReply { why } => {
             print_first(printed, why)
-            // Every query this worker would have taken fails.
+            // Every query this worker would have taken in the first round fails.
             loop {
                 let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
-                if k >= chosen.len() * p.runs { return out }
-                out.push(Sample { query: chosen[k / p.runs], failed: true })
+                if k >= chosen.len() { return out }
+                out.push(Sample { query: chosen[k], run: p.first_run, failed: true })
             }
         }
     }
     loop {
         let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
-        if k >= chosen.len() * p.runs { break }
-        let q = chosen[k / p.runs]
-        let (_, req) = c.query(QUERIES[q].kind, p.first_run + k % p.runs)
-        out.push(run_one(q, req, mut conn, printed))
+        let round = k / chosen.len()
+        if p.seconds == 0 && round >= p.runs { break }
+        if p.seconds > 0 && seconds_since(start) >= p.seconds.to_f64() { break }
+        let q = chosen[k % chosen.len()]
+        let run = p.first_run + round
+        let (_, req) = c.query(QUERIES[q].kind, run)
+        out.push(run_one(q, run, req, mut conn, printed))
     }
     conn.close()
     out
 }
 
-priv fn run_one(q: u64, req: Request, mut conn: Conn, printed: std.sync.Atomic<bool>) -> Sample needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
-    let s = Sample { query: q, failed: true }
+priv fn run_one(q: u64, run: u64, req: Request, mut conn: Conn, printed: std.sync.Atomic<bool>) -> Sample needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let s = Sample { query: q, run, failed: true }
     let name = QUERIES[q].name
     let headers = if req.method == "POST" { "Content-Type: application/json\r\n" } else { "" }
+    let sent = std.perf.now_ns()
     while s.busy <= MAX_BUSY {
-        let sent = std.perf.now_ns()
         let reply = conn.request(req.method, req.path, headers, req.body) catch {
             NoReply { why } => {
                 print_first(printed, "$name: $why")

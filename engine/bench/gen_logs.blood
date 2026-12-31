@@ -88,7 +88,8 @@ priv fn fill_log(g: Gen, i: u64, mut row: Row) {
     row.pod = g.first_pod[svc] + pick(mut shared, SERVICES[svc].pods)
     let r = rng_of(g.seed, SALT_LOG, i)
     row.ts = slot_ts(g, i, r.unit())
-    if pick(mut r, LATE_ONE_IN) == 0 { row.ts = clamp_ts(g, row.ts - r.range_i64(0, MAX_LATE_NS)) }
+    let behind = lateness(g.cfg.hard, mut r)
+    if behind > 0 { row.ts = clamp_ts(g, row.ts - behind) }
     row.dur = 0
     row.num2 = 0
     row.parent_id = 0
@@ -102,10 +103,11 @@ priv fn fill_log(g: Gen, i: u64, mut row: Row) {
     }
     let t = g.pick_template(svc, mut r)
     row.template = t
-    row.num1 = TEMPLATES[t].sev
-    row.name.push_str(severity_text(row.num1))
+    let sev = TEMPLATES[t].sev
+    row.num1 = if g.cfg.hard { hard_severity(sev, mut r) } else { sev }
+    if g.cfg.hard { push_severity(mut row.name, row.num1) } else { row.name.push_str(severity_text(sev)) }
     let v = Vars {
-        ts: row.ts, pod: row.pod, route: pick(mut r, ROUTES.len()), status: pick_status(row.num1, mut r),
+        ts: row.ts, pod: row.pod, route: pick(mut r, ROUTES.len()), status: pick_status(sev, mut r),
         user: pick(mut r, USERS), micros: pick_micros(mut r), error: pick(mut r, ERROR_TYPES.len()),
     }
     let rare = rare_of(g.seed, i)
@@ -113,38 +115,43 @@ priv fn fill_log(g: Gen, i: u64, mut row: Row) {
         row.body.push_str(RARE_PHRASE)
     } else {
         expand(g, TEMPLATES[t].text, v, mut r, mut row.body, mut row.request_id)
+        if g.cfg.hard { harden_body(g, t, mut r, mut row) }
         if rare is .Token {
             row.body.push_str(" core=")
             row.body.push_str(RARE_TOKEN)
         }
     }
-    log_attrs(mut row, TEMPLATES[t].shape, svc, v, mut r)
+    log_attrs(mut row, TEMPLATES[t].shape, svc, v, g.cfg.hard, mut r)
 }
 
-priv fn put_user(mut row: Row, key: u8, user: u64) {
+priv fn put_user(mut row: Row, key: u8, user: u64, hard: bool) {
     let at = row.text.len()
-    row.text.push_str("usr_")
-    row.text.push_u64(user)
+    if hard {
+        push_opaque_user(mut row.text, user)
+    } else {
+        row.text.push_str("usr_")
+        row.text.push_u64(user)
+    }
     end_text(mut row, key, at)
 }
 
-priv fn put_ip(mut row: Row, key: u8, mut r: std.rand.Rng) {
+priv fn put_ip(mut row: Row, key: u8, hard: bool, mut r: std.rand.Rng) {
     let at = row.text.len()
-    push_ip(mut row.text, mut r)
+    push_ip(mut row.text, hard, mut r)
     end_text(mut row, key, at)
 }
 
 priv fn put_millis(mut row: Row, micros: u64) { put_float(mut row, K_DURATION, micros.to_f64() / 1000.0) }
 
-priv fn log_attrs(mut row: Row, shape: Shape, svc: u64, v: Vars, mut r: std.rand.Rng) {
+priv fn log_attrs(mut row: Row, shape: Shape, svc: u64, v: Vars, hard: bool, mut r: std.rand.Rng) {
     match shape {
         .Http => {
             put_text(mut row, K_METHOD, ROUTES[v.route].method)
             put_int(mut row, K_STATUS, v.status)
             put_text(mut row, K_ROUTE, ROUTES[v.route].route)
-            if pick(mut r, 10) < 6 { put_user(mut row, K_USER, v.user) }
+            if pick(mut r, 10) < 6 { put_user(mut row, K_USER, v.user, hard) }
             put_millis(mut row, v.micros)
-            if pick(mut r, 2) == 0 { put_ip(mut row, K_CLIENT, mut r) }
+            if pick(mut r, 2) == 0 { put_ip(mut row, K_CLIENT, hard, mut r) }
         }
         .Rpc => {
             put_text(mut row, K_RPC_SERVICE, SERVICES[svc].scope)
@@ -174,13 +181,13 @@ priv fn log_attrs(mut row: Row, shape: Shape, svc: u64, v: Vars, mut r: std.rand
         .Fault => {
             put_text(mut row, K_ERROR_TYPE, ERROR_TYPES[v.error])
             put_int(mut row, K_THREAD, 1 + pick(mut r, 200))
-            put_user(mut row, K_USER, v.user)
+            put_user(mut row, K_USER, v.user, hard)
         }
         .Text => {
             put_text(mut row, K_LOGGER, SERVICES[svc].scope)
             put_int(mut row, K_THREAD, 1 + pick(mut r, 200))
             put_text(mut row, K_IOSTREAM, if row.num1 < WARN { "stdout" } else { "stderr" })
-            if pick(mut r, 2) == 0 { put_user(mut row, K_USER, v.user) }
+            if pick(mut r, 2) == 0 { put_user(mut row, K_USER, v.user, hard) }
         }
     }
     if pick(mut r, 10) < 3 {

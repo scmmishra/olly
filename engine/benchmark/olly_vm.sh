@@ -15,13 +15,16 @@
 #   NAME        name of the result files               default <host>-<date>-<time>
 #   START_TS    start of the data, unix nanoseconds. Give both engines the same value to get
 #               exactly the same rows                  default: the data end 10 minutes ago
-#   BACKGROUND_ROWS_PER_SEC  logs per second that arrive during the queries under load. Use one value for both
-#               engines                                default: half of the measured ingest rate
+#   CORPUS      standard or hard                       default standard
+#   BACKGROUND_ROWS_PER_SEC  logs per second that arrive during the queries under load. `half` is half of the
+#               engine's own peak. `115000,half` measures both, which compare.py needs   default half
+#   LOAD_SECONDS  length of each phase under load      default 300
 #   OLLY_WORK   folder for the clone, data and results default $HOME/olly-bench
 #   OLLY_REPO   repository to clone                    default https://github.com/scmmishra/olly.git
 #   OLLY_REF    branch, tag or commit to benchmark     default main
 #   BLOOD_VERSION  Blood release to install            default 0.0.28
-#   RUN_ARGS    more arguments for bench/run.py, for example "--load-runs 30"
+#   MACHINE     description of the machine for the report
+#   RUN_ARGS    more arguments for bench/run.py, for example "--states hot"
 #
 # As root on Linux it drops the page cache before the cold run. It needs git, curl, python3, clang
 # and lld, and installs them with apt-get when it runs as root and they are missing.
@@ -33,7 +36,9 @@ DAYS=${DAYS:-3}
 SEED=${SEED:-1}
 NAME=${NAME:-$(hostname -s)-$(date +%Y%m%d-%H%M%S)}
 START_TS=${START_TS:-0}
-BACKGROUND_ROWS_PER_SEC=${BACKGROUND_ROWS_PER_SEC:-0}
+CORPUS=${CORPUS:-standard}
+BACKGROUND_ROWS_PER_SEC=${BACKGROUND_ROWS_PER_SEC:-half}
+LOAD_SECONDS=${LOAD_SECONDS:-300}
 OLLY_WORK=${OLLY_WORK:-$HOME/olly-bench}
 OLLY_REPO=${OLLY_REPO:-https://github.com/scmmishra/olly.git}
 OLLY_REF=${OLLY_REF:-main}
@@ -102,6 +107,7 @@ need_tools
 need_blood
 ENGINE=$(engine_dir)
 COMMIT=$(git -C "$ENGINE" rev-parse --short HEAD 2>/dev/null || echo unknown)
+MACHINE=${MACHINE:-$(machine | sed 's/^[a-z ]*: //' | paste -sd ',' - | sed 's/,/, /g')}
 RESULTS=$OLLY_WORK/results
 DATA=$OLLY_WORK/data
 mkdir -p "$RESULTS"
@@ -118,14 +124,16 @@ blood build olly.bench.main -o build/ollybench
 say "benchmark: $LOG_ROWS log rows, $SPAN_ROWS spans, $DAYS days"
 # The runner needs an empty data folder. This one holds only data of earlier runs of this script.
 rm -rf "$DATA"
+status=0
 # RUN_ARGS holds several arguments, so it is split on purpose.
 # shellcheck disable=SC2086
 python3 bench/run.py --server build/olly --tool build/ollybench --data-dir "$DATA" \
     --results-dir "$RESULTS" --name "$NAME" \
     --log-rows "$LOG_ROWS" --span-rows "$SPAN_ROWS" --days "$DAYS" --seed "$SEED" \
-    --start-ts "$START_TS" --background-rate "$BACKGROUND_ROWS_PER_SEC" ${RUN_ARGS:-}
+    --start-ts "$START_TS" --corpus "$CORPUS" --background-rates "$BACKGROUND_ROWS_PER_SEC" --load-seconds "$LOAD_SECONDS" \
+    --machine "$MACHINE" --commit "$COMMIT" ${RUN_ARGS:-} || status=$?
 rm -rf "$DATA"
 
-say "report"
-cat "$RESULTS/$NAME.md"
+if [ -f "$RESULTS/$NAME.md" ]; then say "report"; cat "$RESULTS/$NAME.md"; fi
+[ "$status" = 0 ] || die "the benchmark reported problems, see above"
 say "saved: $RESULTS/$NAME.md, $NAME.json and $NAME.machine.txt"

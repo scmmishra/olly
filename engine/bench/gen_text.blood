@@ -50,7 +50,7 @@ priv fn Gen.push_var(g: Gen, code: u8, v: Vars, mut r: std.rand.Rng, mut out: st
         'v' => out.push_str(ROUTES[v.route].method)
         'R' => out.push_str(ROUTES[v.route].route)
         's' => out.push_u64(v.status)
-        'u' => out.push_u64(v.user)
+        'u' => if g.cfg.hard { push_opaque_user(mut out, v.user) } else { out.push_u64(v.user) }
         'm' => push_millis(mut out, v.micros)
         'M' => out.push_u64(1 + v.micros / 1000)
         'e' => out.push_str(ERROR_TYPES[v.error])
@@ -70,7 +70,7 @@ priv fn Gen.push_var(g: Gen, code: u8, v: Vars, mut r: std.rand.Rng, mut out: st
         'b' => out.push_u64(pick(mut r, 1 << (6 + pick(mut r, 14))))
         'B' => out.push_u64(r.next() >> 32)
         'd' => push_cents(mut out, pick(mut r, 200_000))
-        'i' => push_ip(mut out, mut r)
+        'i' => push_ip(mut out, g.cfg.hard, mut r)
         // Words.
         'p' => out.push_str(PRODUCTS[pick(mut r, PRODUCTS.len())])
         'g' => out.push_str(TOPICS[pick(mut r, TOPICS.len())])
@@ -124,7 +124,11 @@ priv fn push_uuid(mut out: std.bytes.Bytes, hi: u64, lo: u64) {
     out.push_hex(lo & 0xffff_ffff_ffff, 12, std.enc.Case.Lower)
 }
 
-priv fn push_ip(mut out: std.bytes.Bytes, mut r: std.rand.Rng) {
+priv fn push_ip(mut out: std.bytes.Bytes, hard: bool, mut r: std.rand.Rng) {
+    if hard && pick(mut r, 2) == 0 {
+        push_ipv6(mut out, mut r)
+        return
+    }
     // Half of the addresses are inside the cluster.
     let x = r.next()
     if x >> 63 == 1 {

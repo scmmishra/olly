@@ -1,0 +1,65 @@
+-- The `tuned` profile. Every difference from the exporter's schema is explained in README.md.
+
+CREATE TABLE otel_logs
+(
+    `Timestamp` DateTime64(9) CODEC(Delta(8), ZSTD(3)),
+    `TraceId` String CODEC(ZSTD(3)),
+    `SpanId` String CODEC(ZSTD(3)),
+    `TraceFlags` UInt8,
+    `SeverityText` LowCardinality(String) CODEC(ZSTD(3)),
+    `SeverityNumber` UInt8,
+    `ServiceName` LowCardinality(String) CODEC(ZSTD(3)),
+    `Body` String CODEC(ZSTD(3)),
+    `ResourceSchemaUrl` LowCardinality(String) CODEC(ZSTD(3)),
+    `ResourceAttributes` JSON CODEC(ZSTD(3)),
+    `ScopeSchemaUrl` LowCardinality(String) CODEC(ZSTD(3)),
+    `ScopeName` String CODEC(ZSTD(3)),
+    `ScopeVersion` LowCardinality(String) CODEC(ZSTD(3)),
+    `ScopeAttributes` JSON CODEC(ZSTD(3)),
+    `LogAttributes` JSON CODEC(ZSTD(3)),
+    `EventName` String CODEC(ZSTD(3)),
+    INDEX idx_trace_id TraceId TYPE text(tokenizer = 'array'),
+    INDEX idx_lower_body lower(Body) TYPE text(tokenizer = 'splitByNonAlpha'),
+    PROJECTION counts
+    (
+        SELECT ServiceName, SeverityText, SeverityNumber, toStartOfMinute(Timestamp), count()
+        GROUP BY ServiceName, SeverityText, SeverityNumber, toStartOfMinute(Timestamp)
+    )
+)
+ENGINE = MergeTree
+PARTITION BY toDate(Timestamp)
+ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)
+SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, text_index_dictionary_block_size = 8192;
+
+CREATE TABLE otel_traces
+(
+    `Timestamp` DateTime64(9) CODEC(Delta(8), ZSTD(3)),
+    `TraceId` String CODEC(ZSTD(3)),
+    `SpanId` String CODEC(ZSTD(3)),
+    `ParentSpanId` String CODEC(ZSTD(3)),
+    `TraceState` String CODEC(ZSTD(3)),
+    `SpanName` LowCardinality(String) CODEC(ZSTD(3)),
+    `SpanKind` LowCardinality(String) CODEC(ZSTD(3)),
+    `ServiceName` LowCardinality(String) CODEC(ZSTD(3)),
+    `ResourceAttributes` Map(LowCardinality(String), String) CODEC(ZSTD(3)),
+    `ScopeName` String CODEC(ZSTD(3)),
+    `ScopeVersion` String CODEC(ZSTD(3)),
+    `ScopeAttributes` Map(LowCardinality(String), String) CODEC(ZSTD(3)),
+    `SpanAttributes` Map(LowCardinality(String), String) CODEC(ZSTD(3)),
+    `Duration` UInt64 CODEC(T64, ZSTD(3)),
+    `StatusCode` LowCardinality(String) CODEC(ZSTD(3)),
+    `StatusMessage` String CODEC(ZSTD(3)),
+    `Events.Timestamp` Array(DateTime64(9)) CODEC(ZSTD(3)),
+    `Events.Name` Array(LowCardinality(String)) CODEC(ZSTD(3)),
+    `Events.Attributes` Array(Map(LowCardinality(String), String)) CODEC(ZSTD(3)),
+    `Links.TraceId` Array(String) CODEC(ZSTD(3)),
+    `Links.SpanId` Array(String) CODEC(ZSTD(3)),
+    `Links.TraceState` Array(String) CODEC(ZSTD(3)),
+    `Links.Attributes` Array(Map(LowCardinality(String), String)) CODEC(ZSTD(3)),
+    INDEX idx_trace_id TraceId TYPE text(tokenizer = 'array')
+)
+ENGINE = MergeTree
+PARTITION BY toDate(Timestamp)
+PRIMARY KEY (ServiceName, SpanName, toDateTime(Timestamp))
+ORDER BY (ServiceName, SpanName, toDateTime(Timestamp), Timestamp)
+SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, text_index_dictionary_block_size = 8192;

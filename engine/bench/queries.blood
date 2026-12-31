@@ -136,10 +136,18 @@ priv fn hex_id(x: u64) -> str {
     std.text.from_utf8_lossy(b)
 }
 
+/// Each query draws its own parameters, so that no query repeats the lookup of another one.
+priv fn number_of(kind: QueryKind) -> u64 {
+    for i in 0..QUERIES.len() {
+        if QUERIES[i].kind == kind { return i + 1 }
+    }
+    0
+}
+
 /// The typed query for run `run`. For `TraceEndpoint` it is the span query the endpoint does.
 pub fn Corpus.query(c: Corpus, kind: QueryKind, run: u64) -> (olly.core.Query, Request) {
     let g = c.logs
-    let r = rng_of(g.seed, SALT_QUERY, run)
+    let r = rng_of(g.seed, SALT_QUERY ^ (number_of(kind) << 48), run)
     let end = g.cfg.start_ts + g.cfg.span_ns
     // The start moves a little from run to run, so that no two runs send the same text.
     let nudge = r.range_i64(0, std.num.min(MINUTE_NS, g.cfg.span_ns / 100))
@@ -166,12 +174,10 @@ pub fn Corpus.query(c: Corpus, kind: QueryKind, run: u64) -> (olly.core.Query, R
         .RequestId => {
             // The line can be anywhere, so search all of the range.
             q.start = g.cfg.start_ts
-            if find_request_id(g, mut r) is .Some(id) {
-                q.filter = body_contains(hex_id(id), false)
-                req.min_rows = 1
-            } else {
-                q.filter = body_contains(hex_id(r.next()), false)
-            }
+            let known = find_request_id(g, mut r)
+            if known.is_some() { req.min_rows = 1 }
+            // An id is a whole word of the line.
+            q.filter = olly.core.Filter.Token { field: olly.core.Field.Body, token: hex_id(known ?? r.next()) }
         }
         .CountSubstring => {
             q.filter = body_contains(COMMON[pick(mut r, COMMON.len())], true)

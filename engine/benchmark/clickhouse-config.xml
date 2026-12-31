@@ -9,7 +9,8 @@
     <text_log remove="1"/>
     <processors_profile_log remove="1"/>
 
-    <!-- Lets `ollybench load` post OTLP/JSON to ClickHouse, which fills the staging tables. Not used in a measured step. -->
+    <!-- Lets `ollybench load` post OTLP/JSON to ClickHouse, which fills the staging tables. Not used in a measured step.
+         An attribute is staged as (key, text of the value, whether it is a string). -->
     <http_handlers>
         <rule>
             <url>/v1/logs</url>
@@ -20,13 +21,13 @@
 INSERT INTO stage.logs
 SELECT
     fromUnixTimestamp64Nano(toInt64(r.timeUnixNano)), r.traceId, r.spanId, toUInt8(0), r.severityText, r.severityNumber,
-    resource['service.name'], r.body.stringValue, '', resource, '', scope.name, scope.version, map(),
-    CAST(arrayMap(a -> (a.key, concat(a.value.stringValue, a.value.intValue, a.value.boolValue,
-        if(a.value.doubleValue = '', '', toString(toFloat64OrZero(a.value.doubleValue))))), r.attributes), 'Map(LowCardinality(String), String)')
+    arrayFirst(a -> a.1 = 'service.name', resource).2, r.body.stringValue, '', resource, '', scope.name, scope.version, [],
+    arrayMap(a -> (a.key, concat(a.value.stringValue, a.value.intValue, a.value.boolValue, a.value.doubleValue),
+        concat(a.value.intValue, a.value.boolValue, a.value.doubleValue) = ''), r.attributes)
 FROM (
     SELECT resource, tupleElement(s, 'scope') AS scope, arrayJoin(tupleElement(s, 'logRecords')) AS r
     FROM (
-        SELECT CAST(arrayMap(a -> (a.key, a.value.stringValue), tupleElement(g, 'resource').attributes), 'Map(LowCardinality(String), String)') AS resource,
+        SELECT arrayMap(a -> (a.key, a.value.stringValue, true), tupleElement(g, 'resource').attributes) AS resource,
             arrayJoin(tupleElement(g, 'scopeLogs')) AS s
         FROM (
             SELECT arrayJoin(resourceLogs) AS g
@@ -54,15 +55,15 @@ INSERT INTO stage.traces
 SELECT
     fromUnixTimestamp64Nano(toInt64(r.startTimeUnixNano)), r.traceId, r.spanId, r.parentSpanId, '', r.name,
     ['Unspecified', 'Internal', 'Server', 'Client', 'Producer', 'Consumer'][r.kind + 1],
-    resource['service.name'], resource, scope.name, scope.version,
-    CAST(arrayMap(a -> (a.key, concat(a.value.stringValue, a.value.intValue, a.value.boolValue,
-        if(a.value.doubleValue = '', '', toString(toFloat64OrZero(a.value.doubleValue))))), r.attributes), 'Map(LowCardinality(String), String)'),
+    arrayFirst(a -> a.1 = 'service.name', resource).2, resource, scope.name, scope.version,
+    arrayMap(a -> (a.key, concat(a.value.stringValue, a.value.intValue, a.value.boolValue, a.value.doubleValue),
+        concat(a.value.intValue, a.value.boolValue, a.value.doubleValue) = ''), r.attributes),
     toUInt64(r.endTimeUnixNano) - toUInt64(r.startTimeUnixNano),
     ['Unset', 'Ok', 'Error'][r.status.code + 1], r.status.message
 FROM (
     SELECT resource, tupleElement(s, 'scope') AS scope, arrayJoin(tupleElement(s, 'spans')) AS r
     FROM (
-        SELECT CAST(arrayMap(a -> (a.key, a.value.stringValue), tupleElement(g, 'resource').attributes), 'Map(LowCardinality(String), String)') AS resource,
+        SELECT arrayMap(a -> (a.key, a.value.stringValue, true), tupleElement(g, 'resource').attributes) AS resource,
             arrayJoin(tupleElement(g, 'scopeSpans')) AS s
         FROM (
             SELECT arrayJoin(resourceSpans) AS g

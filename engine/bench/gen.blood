@@ -14,6 +14,8 @@ pub struct GenConfig {
     pub span_ns: i64
     /// Rows of the span stream with the same seed and time range. Log lines take their trace ids from it.
     pub span_rows: u64
+    /// Rows that are more varied and compress less. See `gen_hard.blood`.
+    pub hard: bool = false
 }
 
 pub const SECOND_NS: i64 = 1_000_000_000

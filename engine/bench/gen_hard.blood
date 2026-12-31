@@ -1,0 +1,123 @@
+namespace olly.bench
+
+// The `hard` corpus. It has the same services, pods and queries as the standard one, but its rows are
+// more varied and compress less: thousands of message shapes, opaque user ids, long ids and digests in
+// the bodies, JSON and multi-line bodies, IPv6, all 24 OpenTelemetry severities, and later rows.
+
+/// Each template comes in this many variants, each with a clause of its own.
+priv const VARIANTS: u64 = 40
+priv const HARD_LATE_ONE_IN: u64 = 20
+priv const HARD_MAX_LATE_NS: i64 = 300 * SECOND_NS
+
+priv const SALT_USER: u64 = 0x7573_6572_000e
+priv const SALT_VARIANT: u64 = 0x7661_7269_000f
+
+priv const FATAL: u8 = 21
+
+/// How far behind its neighbours a row lies. Most rows are not late.
+priv fn lateness(hard: bool, mut r: std.rand.Rng) -> i64 {
+    let one_in = if hard { HARD_LATE_ONE_IN } else { LATE_ONE_IN }
+    if pick(mut r, one_in) != 0 { return 0 }
+    r.range_i64(0, if hard { HARD_MAX_LATE_NS } else { MAX_LATE_NS })
+}
+
+/// 22 letters and digits that stand for a user.
+@overflow(wrap)
+priv fn push_opaque_user(mut out: std.bytes.Bytes, user: u64) {
+    let letters = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    for half in 0..2u64 {
+        let x = word(half, SALT_USER, user)
+        for _ in 0..11 {
+            out.push_byte(letters.byte(x % 62))
+            x /= 62
+        }
+    }
+}
+
+/// An address of the documentation range of IPv6.
+priv fn push_ipv6(mut out: std.bytes.Bytes, mut r: std.rand.Rng) {
+    out.push_str("2001:db8")
+    let x = r.next()
+    let y = r.next()
+    for k in 0..6u64 {
+        out.push_byte(':')
+        let part = if k < 3 { (x >> (16 * k)) & 0xffff } else { (y >> (16 * (k - 3))) & 0xffff }
+        out.push_hex(part, 4, std.enc.Case.Lower)
+    }
+}
+
+/// One of the four levels of a severity. Some lines get TRACE or FATAL instead.
+priv fn hard_severity(sev: u8, mut r: std.rand.Rng) -> u8 {
+    let roll = pick(mut r, 100)
+    let base = if roll < 5 { 1u8 } else if roll == 5 { FATAL } else { sev }
+    base + pick(mut r, 4).to_u8()
+}
+
+/// `INFO`, `INFO2`, `INFO3` or `INFO4`, as OpenTelemetry names them.
+priv fn push_severity(mut out: std.bytes.Bytes, n: u8) {
+    let names: [str; 6] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"]
+    let k = (n - 1).to_u64()
+    out.push_str(names[k / 4])
+    if k % 4 > 0 { out.push_u64(k % 4 + 1) }
+}
+
+/// Makes the body of a line more varied. The clause depends only on the template and the variant.
+priv fn harden_body(g: Gen, t: u64, mut r: std.rand.Rng, mut row: Row) {
+    let variant = pick(mut r, VARIANTS)
+    row.template = t * VARIANTS + variant
+    let clause = rng_of(g.seed, SALT_VARIANT, row.template)
+    let body = std.bytes.Bytes.new()
+    body.push_byte('[')
+    push_words(mut body, mut clause)
+    body.push_str("] ")
+    body.push_bytes(row.body)
+    let roll = pick(mut r, 100)
+    if roll < 35 {
+        body.push_str(" span=")
+        push_hex16(mut body, r.next())
+        push_hex16(mut body, r.next())
+    } else if roll < 45 {
+        body.push_str(" sha256:")
+        for _ in 0..4 { push_hex16(mut body, r.next()) }
+    }
+    row.body.clear()
+    let shape = pick(mut r, 100)
+    if shape < 15 {
+        row.body.push_str("{\"logger\":\"")
+        row.body.push_str(SERVICES[g.pods[row.pod].svc].scope)
+        row.body.push_str("\",\"seq\":")
+        row.body.push_u64(r.next() >> 40)
+        row.body.push_str(",\"message\":")
+        std.json.push_str(mut row.body, std.text.from_utf8_lossy(body))
+        row.body.push_byte('}')
+    } else {
+        row.body.push_bytes(body)
+        if shape < 20 {
+            row.body.push_byte('\n')
+            push_frames(mut row.body, mut r)
+        }
+    }
+}
+
+test "hard rows are varied" {
+    let n: u64 = 200_000
+    let c = GenConfig { rows: n, start_ts: 1_767_139_200_000_000_000, span_ns: 86_400 * SECOND_NS, span_rows: n, hard: true }
+    let g = Gen.new(1, c)
+    let row = Row.new()
+    let templates: Set<u64> = Set.new()
+    let pairs: Set<u64> = Set.new()
+    let late: u64 = 0
+    let newest: i64 = 0
+    for i in 0..n {
+        g.fill(olly.core.Signal.Logs, i, mut row)
+        assert row.ts >= c.start_ts && row.ts < c.start_ts + c.span_ns
+        assert row.num1 >= 1 && row.num1 <= 24
+        templates.insert(row.template)
+        pairs.insert(g.pods[row.pod].svc * 32 + row.num1.to_u64())
+        if row.ts + MAX_LATE_NS < newest { late += 1 }
+        newest = std.num.max(newest, row.ts)
+        if row.request_id is .Some(id) { assert olly.core.has_token(std.text.from_utf8_lossy(row.body), hex_id(id)) }
+    }
+    assert templates.len() > 2000 && pairs.len() > 255
+    assert late > n / 25 && late < n / 15
+}

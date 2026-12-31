@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Checks that ClickHouse and Olly give the same answers, and that both ClickHouse load paths store the same rows.
 
-    benchmark/equivalence.py --server build/olly --tool build/ollybench
+    benchmark/equivalence.py --profile stock --server build/olly --tool build/ollybench
 
 It loads a small corpus into an Olly server, into ClickHouse by direct insert, and into ClickHouse through the
-collector. Then it asks every query of `ollybench query` in both engines and compares the answers. It drops the
+collector (stock profile only, because the exporter knows no other schema). Then it asks every query of `ollybench query` in both engines and compares the answers. It drops the
 ClickHouse databases `otel` and `otel_collector` first. It writes results/<name>.md and exits with 1 on a difference.
 """
 
@@ -12,6 +12,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -21,15 +22,16 @@ import time
 import urllib.error
 import urllib.request
 
+import ch_queries
 import chlib
-from chlib import Failed, say
+from measure import DAY, Failed, say
 
-DAY = 86_400
 # docs/SEMANTICS.md allows Olly an estimate within 2% for large distinct counts and 1% for large quantiles.
 # The ClickHouse functions estimate too, and the two can lie on different sides of the truth.
 TOLERANCE = {"distinct_users_by_service": 0.04, "span_duration_by_service": 0.02}
 EXACT = 1e-9
 SPAN_KINDS = ["Unspecified", "Internal", "Server", "Client", "Producer", "Consumer"]
+MINUTE_TEXT = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
 STATUS = ["Unset", "Ok", "Error"]
 
 
@@ -90,7 +92,16 @@ def plain(v):
     return str(v)
 
 
+def flat(attrs, prefix=""):
+    """The nested objects of a JSON column as one level of dotted keys."""
+    out = {}
+    for k, v in attrs.items():
+        out.update(flat(v, f"{prefix}{k}.") if isinstance(v, dict) else {prefix + k: plain(v)})
+    return out
+
+
 def attributes(resource, scope_name, scope_version, own):
+    resource, own = (flat(json.loads(a) if isinstance(a, str) else a) for a in (resource, own))
     out = {f"resource.{k}": v for k, v in resource.items() if k != "service.name"}
     out.update({"scope.name": scope_name, "scope.version": scope_version})
     out.update(own)
@@ -115,17 +126,16 @@ def ch_row(signal, r):
 
 
 def endpoint_rows(answer):
-    """The rows of /trace/{id}, without the status code, which the one ClickHouse query for it leaves out."""
-    spans = [olly_row("traces", r) for r in answer["spans"]]
-    return [("span",) + r[:8] + r[9:] for r in spans] + [("log",) + olly_row("logs", r) for r in answer["logs"]]
+    """The rows of /trace/{id}."""
+    return [("span",) + olly_row("traces", r) for r in answer["spans"]] + [("log",) + olly_row("logs", r) for r in answer["logs"]]
 
 
 def ch_endpoint_rows(found):
     out = []
-    for kind, ts, trace, span, parent, name, typ, service, dur, text, resource, scope, version, own in found:
+    for kind, ts, trace, span, parent, name, typ, service, dur, status, text, scope, version, resource, own in found:
         attrs = attributes(resource, scope, version, own)
         if kind == "span":
-            out.append((kind, nanos(ts), trace, span, service, parent, name, typ, int(dur), text, attrs))
+            out.append((kind, nanos(ts), trace, span, service, parent, name, typ, int(dur), status, text, attrs))
         else:
             out.append((kind, nanos(ts), trace, span, service, name, typ, text, attrs))
     return out
@@ -168,7 +178,8 @@ def compare(asked, answer, found):
         return compare_rows(ours, [ch_row(signal, r) for r in found], asked.body["limit"]), len(ours), 0.0
     keys = len(asked.body.get("group_by", []))
     ours = {tuple(k // 10**9 if isinstance(k, int) else k for k in g["key"]): g["values"] for g in answer["groups"]}
-    theirs = {tuple(r[:keys]): r[keys:] for r in found}
+    # ClickHouse gives a minute as text.
+    theirs = {tuple(nanos(k) // 10**9 if MINUTE_TEXT.fullmatch(k or "") else k for k in r[:keys]): r[keys:] for r in found}
     why, worst = compare_groups(ours, theirs, TOLERANCE.get(asked.name, EXACT))
     return why, len(ours), worst
 
@@ -183,26 +194,27 @@ def run(o):
     os.makedirs(o.results_dir, exist_ok=True)
     log = os.path.join(o.results_dir, o.name + ".collector.log")
     span_seconds = o.days * DAY
-    corpus = chlib.Corpus(os.path.abspath(o.tool), o.seed, o.log_rows, o.span_rows, (int(time.time()) - 600 - span_seconds) * 10**9, span_seconds)
-    out = [f"# Equivalence {o.name}\n", f"{o.log_rows:,} log lines and {o.span_rows:,} spans over {o.days} days, seed {o.seed}, {o.runs} runs of each query. "
+    corpus = chlib.Corpus(os.path.abspath(o.tool), o.seed, o.log_rows, o.span_rows, (int(time.time()) - 600 - span_seconds) * 10**9, span_seconds, o.corpus)
+    out = [f"# Equivalence, profile {o.profile}\n", f"{o.log_rows:,} log lines and {o.span_rows:,} spans over {o.days} days, seed {o.seed}, {o.runs} runs of each query. "
            f"ClickHouse {chlib.value('SELECT version()')}.\n"]
     problems = 0
     sizes = {"logs": o.log_rows, "traces": o.span_rows}
-    chlib.create_tables(chlib.DB, log)
-    chlib.create_tables(chlib.COLLECTOR_DB, log)
+    chlib.create_tables(chlib.DB, o.profile, log)
     for signal in sizes:
         say(f"direct insert of {signal}")
-        chlib.insert_files(chlib.DB, signal, chlib.stage(corpus, signal, signal, 250_000), 4)
-    say("load through the collector")
-    with chlib.Collector(chlib.COLLECTOR_DB, log):
+        chlib.insert_files(chlib.DB, signal, o.profile, chlib.stage(corpus, signal, signal, 250_000, o.profile), 4)
+    if o.profile == "stock":
+        say("load through the collector")
+        chlib.create_tables(chlib.COLLECTOR_DB, "stock", log)
+        with chlib.Collector(chlib.COLLECTOR_DB, log):
+            for signal, n in sizes.items():
+                corpus.load("http://" + chlib.OTLP_ENDPOINT, signal, 0, n)
+        out += ["## The two ClickHouse load paths\n", "| signal | rows, direct | rows, collector | same content |", "|---|---|---|---|"]
         for signal, n in sizes.items():
-            corpus.load("http://" + chlib.OTLP_ENDPOINT, signal, 0, n)
-    out += ["## The two ClickHouse load paths\n", "| signal | rows, direct | rows, collector | same content |", "|---|---|---|---|"]
-    for signal, n in sizes.items():
-        direct, through = checksum(chlib.DB, signal), checksum(chlib.COLLECTOR_DB, signal)
-        same = direct == through and int(direct[0]) == n
-        problems += not same
-        out.append(f"| {signal} | {direct[0]} | {through[0]} | {'yes' if same else 'NO'} |")
+            direct, through = checksum(chlib.DB, signal), checksum(chlib.COLLECTOR_DB, signal)
+            same = direct == through and int(direct[0]) == n
+            problems += not same
+            out.append(f"| {signal} | {direct[0]} | {through[0]} | {'yes' if same else 'NO'} |")
     say("load Olly and compare")
     out += ["\n## Queries\n", "| query | runs | equal | answer sizes | largest relative difference | first difference |", "|---|---|---|---|---|---|"]
     with Olly(os.path.abspath(o.server), span_seconds + 2 * DAY) as olly:
@@ -210,12 +222,10 @@ def run(o):
             corpus.load(olly.url, signal, 0, n)
         client = chlib.Client(chlib.DB)
         results = {}
-        for asked in chlib.ask(corpus, o.runs, 0):
-            answer = olly.answer(asked)
-            for form in chlib.forms(asked.name):
-                found = [json.loads(line) for line in client.run(chlib.to_sql(asked, form)).splitlines()]
-                name = asked.name + (f", {form}" if form else "")
-                results.setdefault(name, []).append(compare(asked, answer, found))
+        writer = ch_queries.Writer(o.profile)
+        for asked in (a for one_round in ch_queries.ask(corpus, o.runs, 0) for a in one_round):
+            found = [json.loads(line) for line in client.run(writer.write(asked)).splitlines()]
+            results.setdefault(asked.name, []).append(compare(asked, olly.answer(asked), found))
     for name, checks in results.items():
         wrong = [c[0] for c in checks if c[0]]
         problems += bool(wrong)
@@ -237,17 +247,21 @@ def run(o):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--profile", default="stock", choices=chlib.PROFILES)
+    p.add_argument("--corpus", default="standard", choices=["standard", "hard"])
     p.add_argument("--server", required=True, help="path of the olly binary")
     p.add_argument("--tool", required=True, help="path of the ollybench binary")
-    p.add_argument("--name", default="equivalence")
+    p.add_argument("--name", default="", help="name of the results file. By default equivalence-<profile>")
     p.add_argument("--results-dir", default=os.path.join(chlib.HERE, "results"))
     p.add_argument("--log-rows", type=int, default=1_000_000)
     p.add_argument("--span-rows", type=int, default=200_000)
     p.add_argument("--days", type=int, default=3)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--runs", type=int, default=10, help="runs of each query, each with other parameters")
+    o = p.parse_args()
+    o.name = o.name or f"equivalence-{o.profile}"
     try:
-        return run(p.parse_args())
+        return run(o)
     except (Failed, OSError, subprocess.SubprocessError) as e:
         print(f"equivalence.py: {e}", file=sys.stderr)
         return 1

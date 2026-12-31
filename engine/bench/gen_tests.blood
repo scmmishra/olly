@@ -65,8 +65,8 @@ priv fn decoded(body: [u8], sig: olly.core.Signal, f: Format) -> olly.core.RowBu
 }
 
 /// Every format of a batch decodes to the generated records.
-priv fn check_round_trip(sig: olly.core.Signal, f: Format) fails { olly.otlp.BadPayload } {
-    let g = Gen.new(11, config(50_000))
+priv fn check_round_trip(sig: olly.core.Signal, f: Format, hard: bool) fails { olly.otlp.BadPayload } {
+    let g = Gen.new(11, GenConfig { hard, ..config(50_000) })
     let e = Encoder.new()
     for first in [0u64, 5000, 49_000] {
         let body = std.bytes.Bytes.new()
@@ -79,14 +79,20 @@ priv fn check_round_trip(sig: olly.core.Signal, f: Format) fails { olly.otlp.Bad
 }
 
 test "log payloads decode to the same records" {
-    check_round_trip(olly.core.Signal.Logs, Format.Proto)?
-    check_round_trip(olly.core.Signal.Logs, Format.Json)?
-    check_round_trip(olly.core.Signal.Logs, Format.Ndjson)?
+    check_round_trip(olly.core.Signal.Logs, Format.Proto, false)?
+    check_round_trip(olly.core.Signal.Logs, Format.Json, false)?
+    check_round_trip(olly.core.Signal.Logs, Format.Ndjson, false)?
 }
 
 test "span payloads decode to the same records" {
-    check_round_trip(olly.core.Signal.Traces, Format.Proto)?
-    check_round_trip(olly.core.Signal.Traces, Format.Json)?
+    check_round_trip(olly.core.Signal.Traces, Format.Proto, false)?
+    check_round_trip(olly.core.Signal.Traces, Format.Json, false)?
+}
+
+test "hard payloads decode to the same records" {
+    check_round_trip(olly.core.Signal.Logs, Format.Proto, true)?
+    check_round_trip(olly.core.Signal.Logs, Format.Json, true)?
+    check_round_trip(olly.core.Signal.Traces, Format.Proto, true)?
 }
 
 test "the direct protobuf writer gives the bytes of the otlp encoder" {

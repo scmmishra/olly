@@ -1,128 +1,208 @@
 # ClickHouse against Olly Engine
 
-This folder runs ClickHouse on the same generated data and the same 18 queries as `bench/run.py` runs Olly Engine. Then it compares the two results against Gate 3 of `SPEC.md`.
+This folder runs ClickHouse on the same generated data and the same 18 queries as Olly Engine. Then it compares the results against Gate 3 of `SPEC.md`. ClickHouse runs with two profiles: `stock` and `tuned`.
 
 ## Files
 
 | File | What it does |
 |---|---|
-| `clickhouse_vm.sh` | Installs everything on a fresh Ubuntu machine and runs the benchmark |
+| `clickhouse_vm.sh` | Installs everything on a fresh Ubuntu machine and runs the ClickHouse benchmark |
 | `olly_vm.sh` | The same for Olly Engine. It runs `bench/run.py` |
 | `ch_run.py` | The ClickHouse benchmark. Writes `results/<name>.json`, `.md` and `.schema.sql` |
+| `ch_queries.py` | The SQL of each query, one form per profile |
+| `chlib.py` | HTTP, staging of the data, control of the server and the collector |
 | `equivalence.py` | Checks that ClickHouse and Olly give the same answers |
-| `compare.py` | Writes `results/<name>-comparison.md` from one Olly result and one ClickHouse result |
-| `chlib.py` | Shared code: HTTP, staging of the data, the SQL of each query |
-| `clickhouse-config.xml` | The ClickHouse server settings that differ from the package |
+| `compare.py` | Scores one Olly result against one or two ClickHouse results |
+| `tuned-schema.sql` | The schema of the `tuned` profile |
+| `clickhouse-config.xml` | Server settings of both profiles |
 | `otel-collector.yaml` | The collector pipeline |
+
+The rules that both engines share are in `bench/measure.py`: the states, the sampling, the quantiles, the reports.
 
 ## How to run
 
-Run the scripts as root on a machine that has no other job. `clickhouse_vm.sh` drops the ClickHouse databases `otel`, `otel_collector` and `stage`.
+Run each engine and profile on a machine of its own, as root. `clickhouse_vm.sh` drops the ClickHouse databases `otel`, `otel_collector` and `stage`.
 
 ```sh
-# The same values on both VMs
-export LOG_ROWS=100000000 SPAN_ROWS=20000000 BACKGROUND_ROWS_PER_SEC=100000
-export START_TS=$(( ($(date +%s) - 600 - 3 * 86400) * 1000000000 ))   # run this once, and copy the number to the other VM
+# Run this once, and use the same number on every machine
+echo $(( ($(date +%s) - 600 - 3 * 86400) * 1000000000 ))
 
-# ClickHouse, on one VM
-NAME=clickhouse-100m engine/benchmark/clickhouse_vm.sh
+export START_TS=<that number> LOG_ROWS=100000000 SPAN_ROWS=100000000 BACKGROUND_ROWS_PER_SEC=115000,half
 
-# Olly, on another VM of the same type
 NAME=olly-100m engine/benchmark/olly_vm.sh
+CH_PROFILE=stock NAME=stock-100m engine/benchmark/clickhouse_vm.sh
+CH_PROFILE=tuned NAME=tuned-100m engine/benchmark/clickhouse_vm.sh
 
-# The comparison, anywhere
-engine/benchmark/compare.py olly-100m.json clickhouse-100m.json --name 100m --olly-machine "..." --clickhouse-machine "..."
+# Anywhere, with the three JSON files
+engine/benchmark/compare.py olly-100m.json --stock stock-100m.json --tuned tuned-100m.json --name 100m
 ```
 
-- `START_TS` sets the start of the data. With the same value the rows are identical in both engines. Without it the data end 10 minutes before the run, so the wall clock times of the rows differ.
-- `BACKGROUND_ROWS_PER_SEC` sets the logs per second that arrive during the phase under load. Without it each engine gets half of its own peak rate. Then the two rates differ, and `compare.py` says so.
+The settings are listed at the top of both VM scripts. Results go to `$OLLY_WORK/results`.
 
-Both VM scripts use the engine folder they lie in, if there is one. It does not need git. To test changes that are not pushed, copy the `engine/` folder without `build/` to the VM and run the script there. A script alone clones `OLLY_REF` from GitHub.
+Both scripts use the engine folder they lie in, if there is one. It does not need git. To test changes that are not pushed, copy `engine/` without `build/` to the machine. A script alone clones `OLLY_REF` from GitHub.
 
-`EQUIVALENCE=1` runs the equivalence check first, on 1M logs and 200k spans. By hand, in `engine/`:
+`EQUIVALENCE=1` checks the answers on 1M logs and 200k spans before the ClickHouse run. By hand, in `engine/`:
 
 ```sh
-benchmark/equivalence.py --server build/olly --tool build/ollybench
+benchmark/equivalence.py --profile tuned --server build/olly --tool build/ollybench
 ```
 
-The other settings are at the top of `clickhouse_vm.sh`. Results go to `$OLLY_WORK/results`.
+## Method
 
-## What is measured
+**Data.** `ollybench` generates the rows from a seed. The same seed, sizes and `START_TS` give identical rows. `CORPUS=hard` selects rows that are more varied and compress less (see below).
 
-1. **OTLP through the collector.** `ollybench load` sends 5% of the rows as OTLP/protobuf to the OpenTelemetry Collector, which writes to ClickHouse. The time runs from the first request until ClickHouse holds every row. The CPU is that of the collector and ClickHouse, with the merges after.
-2. **Direct insert.** All rows, as LZ4 files in the Native format, over HTTP. 500,000 rows per insert and 4 connections were the fastest of the sizes we tried on 4 cores.
-3. **Merges.** The run waits until no merge has run for 10 seconds. It does not use `OPTIMIZE FINAL`.
-4. **Disk.** Bytes of the active parts, per table.
-5. **Cold.** Three rounds. Each round stops the server, drops the page cache, starts the server and runs every query once, with the same parameters. The reports show the median, and also the first round. The first query after a start pays one-off costs.
-6. **Hot.** Every query runs 30 times with different parameters, on one connection.
-7. **Under load.** Every query runs 10 times while logs arrive at a fixed rate.
+**Load.** Spans first, then logs, as fast as the engine takes them.
 
-`bench/run.py` measures the cold, hot and under load states of Olly in the same way.
+- Olly gets OTLP/protobuf over HTTP, 5,000 rows per request, 8 connections. After each load the server is stopped, which flushes all rows, and started again. The CPU time of the flush and the merges counts for the load.
+- ClickHouse gets Native files with LZ4 over HTTP, 500,000 rows per insert, 4 connections. These sizes were the fastest that we tried on 4 cores. Then the run waits until no merge has run for 10 seconds. It does not use `OPTIMIZE FINAL`.
+- The collector path, for `stock` only: OTLP/protobuf to the OpenTelemetry Collector for at least 120 s per signal and at least 5% of the rows. The time runs from the first request until ClickHouse holds every row. The CPU is that of the collector and ClickHouse, with the merges after.
 
-**The queries read the same rows in every state.** The logs of the background load have the current time. That is after the time range of the queries, which ends before the load starts. After each state both runners count the rows in the queried range and report a problem if the number is wrong. The reports show the rows that each engine held.
+**How the Native files are made.** `ollybench` posts OTLP/JSON to ClickHouse, whose HTTP handler (`clickhouse-config.xml`) parses it into a staging table. Each time slice of that table becomes a file, in the column types of the profile. This is not measured.
 
-**Every query has a time limit of 60 seconds.** A timeout counts as an error, and in the latencies it counts as 60 seconds. The report lists it. The ClickHouse runner cancels the query and waits until it has stopped. A form that timed out 3 times in a state does not run again in that state. The report names the runs that were left out.
+**Queries.** The runner records the requests of `ollybench query` and turns them into SQL. So both engines get the same parameters. Each query draws its own parameters, and no two states share a parameter set.
 
-RSS and CPU come from `/proc`, once per second. Latency is the HTTP round trip with the whole answer read. p50 and p95 use the nearest rank, as `ollybench` does.
-
-### How the data get into ClickHouse
-
-`ollybench load` posts OTLP/JSON to ClickHouse itself. A predefined HTTP handler in `clickhouse-config.xml` parses it into a plain staging table. The staging table is written to Native files. This step is not measured. There is no adapter process, so there is none that could be the bottleneck of the measured insert.
-
-`equivalence.py` checks that the direct path and the collector store the same rows in every column.
-
-### How the queries are made
-
-`ch_run.py` starts `ollybench query` against a small server that only records the requests. So the parameters are exactly those of the Olly benchmark. `chlib.py` turns each recorded request into SQL.
-
-Two queries have two reasonable forms in SQL, and which one is faster depends on the data and the state:
-
-| Query | Forms |
+| State | What happens |
 |---|---|
-| `count_common_substring` | The text index on `lower(Body)`, or a plain scan (`use_skip_indexes = 0`). At 100M rows the index needed more than 160 s for one of the needles |
-| `substring_in_token_newest_100` | `Body ILIKE`, which scans from the newest row, or the text index on `lower(Body)` |
+| Cold | Before every single query: stop the server, drop the page cache, start the server, wait until it has loaded its tables. 5 samples per query. The p95 is the worst of them |
+| Hot | 30 rounds. A round runs every query once |
+| Under load, common rate | Rounds for 300 s, while logs arrive at the same rate in both engines |
+| Under load, half of own peak | The same, at half of the engine's own direct insert rate. This is the rule of the spec |
 
-The runner measures both forms in every state (`FORMS` in `chlib.py`). In the cold state each form has a restart of its own. `compare.py` uses the form with the better p95 in each state, or the better median when cold, and says which one it used.
+- The logs that arrive under load are later than the time range of the queries. So every query reads the same rows in every state. The runners count the rows in the range after each state.
+- A background load below 95% of the wanted rate is a problem, and `compare.py` then refuses to score.
+- A query has 60 s. ClickHouse queries that do not stop by themselves are cancelled. A query that timed out 3 times in a state is not run again in that state, and its quantiles count as incomplete.
+- Latency is the HTTP round trip with the whole answer read. Olly's includes the waits after a busy reply. Quantiles use the nearest rank.
+- A query with fewer than 5 samples in a state is marked `(few)`.
 
-## How the comparison judges
+**Memory.** RSS once per second, and `VmHWM`, the highest RSS that the kernel saw. `VmHWM` is set back at the start of each phase. The score uses `VmHWM`.
 
-`compare.py` judges each Gate 3 item in each state: cold, hot and under load. An item passes when every one of its queries reaches the target. Hot and under load use the p95. Cold uses the median of the rounds. The table also shows the geometric mean of the ratios, the lowest ratio and the number of queries that pass.
+**Disk.** Olly: `du` of the data folder. ClickHouse: the active parts of the data tables. The report also shows `du` of the whole ClickHouse folder.
 
-It also compares the mean number of results of every query in every state, and lists the pairs that differ.
+**Score.** `compare.py` judges the states that the spec names, at p95:
 
-## Schema and settings
+| Item | States that count |
+|---|---|
+| 3C triage, 3E trace lookup, 3F aggregation | hot, both states under load |
+| 3D full-text search | cold, both states under load |
+| 3G memory | both states under load |
 
-- The collector's ClickHouse exporter creates the tables. We do not change them. This version of the exporter creates 8 text indexes on the log table, one of them on `lower(Body)`.
-- The query settings are the defaults, except for the time limit. The query cache is off, which is the default. The query condition cache is on, which is also the default. It helps ClickHouse when a condition repeats.
-- `clickhouse-config.xml` lowers the log level and turns off `trace_log`, `text_log` and `processors_profile_log`. With the package's settings the server used more CPU, and a stop took minutes.
+An item passes when every query reaches the target in every state that counts. A query with a timeout or an error on either side does not pass. The other states are shown for information. `compare.py` refuses to score when the runs differ in corpus, start time, sizes, rounds or rates, when a phase or a query is missing, when a runner recorded a problem, or when the number of results of any run differs.
+
+## The two profiles
+
+Both profiles use the query settings of ClickHouse as they come, with a time limit of 60 s. The query cache is off, which is the default. The query condition cache is on, which is also the default. Both lower the log level to `information` and turn off `trace_log`, `text_log` and `processors_profile_log`. With the package's settings the server used more CPU, and a stop took minutes.
+
+**`stock`** is the schema that the collector's ClickHouse exporter creates, unchanged. It has 8 text indexes on logs and 7 secondary indexes on spans.
+
+**`tuned`** is `tuned-schema.sql`: one schema for the whole workload, without knowledge of the parameters of the queries. It keeps the sort key, the partitions, the codecs and the index settings of the exporter. The differences, measured with 10M logs and 10M spans:
+
+| Difference | Why |
+|---|---|
+| The log attributes, resource attributes and scope attributes of logs are `JSON` columns, with one subcolumn per key | Olly also stores each key as a column. `distinct_users_by_service` went from 441 to 156 ms and `rare_attribute_newest_100` from 137 to 91 ms. These columns take 6.2 bytes per row less. It costs time when whole rows are returned: `rare_token` went from 21 to 38 ms |
+| The attributes of spans stay `Map` | No query of the suite filters on them. As `JSON` they took 6 bytes per row less, but `spans_by_trace_id` went from 15 to 27 ms |
+| A projection with counts by service, severity and minute on logs | Olly keeps such counts too. It takes 0.02 bytes per row. `count_by_severity` went from 71 to 9 ms and `count_by_service_minute_all` from 127 to 31 ms |
+| No such projection on spans | The span query needs the average and the p99 of the duration. Counts do not help it |
+
+Secondary indexes. The sizes are of the `stock` tables, in bytes per row:
+
+| Index | Bytes per row | Kept | Queries that use it |
+|---|---|---|---|
+| logs `idx_lower_body` | 31.0 | yes | `rare_phrase`, `rare_token`, `request_id` |
+| logs `idx_trace_id` | 2.2 | yes | `trace_endpoint` |
+| logs `idx_log_attr_value`, `idx_log_attr_key` | 8.8, 1.6 | no | `rare_attribute_newest_100` with a `Map`: 138 ms with them, 146 ms without. The `JSON` subcolumn needs no index |
+| logs `idx_res_attr_value`, `idx_res_attr_key` | 1.8, 0.5 | no | `pod_newest_100` with a `Map`: 16 ms with them, 25 ms without. 23 ms with `JSON` |
+| logs `idx_scope_attr_value`, `idx_scope_attr_key` | 0, 0 | no | none. The columns are empty |
+| spans `idx_trace_id` | 6.2 | yes | `spans_by_trace_id`, `trace_endpoint` |
+| spans `idx_span_attr_items`, `idx_span_attr_key` | 13.7, 0.5 | no | none |
+| spans `idx_res_attr_items`, `idx_res_attr_key` | 3.6, 0.5 | no | none |
+| spans `idx_duration`, `idx_lower_span_name` | 0, 0 | no | none |
+| the table `otel_traces_trace_id_ts` with its materialized view | 2.9 | no | none. The text index alone is faster (see below) |
+
+The server settings are the same as for `stock`. `mlock_executable` stays on, as the package has it: the RSS after a start was 697 MB with it and 698 MB without, and the cold times did not change.
+
+We did not try other codecs, sort keys or partitions. The trace and span ids are random, so their columns cannot get much smaller.
+
+## The SQL of each query
+
+Each query has one fixed form per profile. We chose it on 10M logs and 10M spans, with a warm page cache and the query condition cache off. Times are the median and the slowest of 6 parameter sets, in ms. The timings of single queries vary by several ms. **Bold** is the chosen form.
+
+| Query | Form | stock | tuned |
+|---|---|---|---|
+| `pod_newest_100` | **stock: materialized column and `has(mapValues(...))`** | 16, 25 | - |
+| | materialized column alone | 25, 34 | - |
+| | `ResourceAttributes['...']` | 24, 34 | - |
+| | **tuned: JSON path** | - | 23, 35 |
+| `rare_attribute_newest_100` | **stock: `LogAttributes['...']`**, uses the key and value indexes | 138, 164 | - |
+| | with `has(mapValues(...))` as well | 134, 161 | - |
+| | without indexes | 146, 171 | - |
+| | **tuned: JSON path** | - | 91, 127 |
+| `substring_in_token_newest_100` | **`positionCaseInsensitive(Body, x) > 0`** | 27, 49 | 20, 22 |
+| | `Body ILIKE` | 27, 44 | 20, 29 |
+| | `lower(Body) LIKE`, by the text index | 177, 194 | 195, 210 |
+| `rare_phrase` | **`hasAllTokens` with the inner words, and `position(Body, x) > 0`** | 27, 27 | 38, 39 |
+| | `lower(Body) LIKE` and `Body LIKE` | 27, 37 | 39, 40 |
+| | `hasPhrase` with the inner words, and `position` | 27, 27 | 39, 40 |
+| `rare_token` | **`hasAllTokens` and `match` for the exact word** | 21, 22 | 38, 39 |
+| `request_id` | **`hasAllTokens` and `match`** | 29, 34 | 40, 42 |
+| | `hasToken` and `match` | 29, 33 | 38, 47 |
+| | `lower(Body) LIKE` and `Body LIKE` | 338, 352 | 298, 308 |
+| `count_common_substring` | **`positionCaseInsensitive(Body, x) > 0`** | 507, 540 | 513, 542 |
+| | `lower(Body) LIKE`, by the text index | 254, 320 | 236, 282 |
+| | `lower(Body) LIKE` without indexes | 487, 489 | 486, 489 |
+| `spans_by_trace_id` | **text index on the trace id** | 13, 20 | 27, 36 with `JSON`, 15, 22 with `Map` |
+| | lookup table, two subqueries | 19, 26 | - |
+| | lookup table, one `WITH` tuple | 16, 22 | - |
+| `count_by_service_minute_1h` | **rows** | 18, 22 | 19, 19 |
+| | whole minutes from the projection | - | 22, 24 |
+| `count_by_service_minute_all` | **stock: rows** | 127, 131 | 128, 130 |
+| | **tuned: whole minutes from the projection, partial minutes from the rows** | - | 31, 33 |
+| `count_by_severity` | the same two forms | 71, 72 | 9, 9 |
+| `error_count_by_service` | the same two forms | 52, 54 | 9, 9 |
+| `distinct_users_by_service` | **stock: `uniqCombinedIf` over the map** | 441, 444 | - |
+| | `uniqIf` over the map | 457, 462 | - |
+| | **tuned: `uniqCombined` of the JSON path** | - | 157, 166 |
+| | `uniq` of the JSON path | - | 177, 182 |
+| `span_duration_by_service` | **`quantileBFloat16`** | 89, 91 | 89, 90 |
+| | `quantileDD(0.01)` | 114, 118 | 113, 114 |
+| | `quantileTDigest` | 141, 142 | 140, 140 |
+| | `quantile` | 86, 88 | 86, 87 |
+
+- **`count_common_substring` does not use the fastest form at 10M.** In two earlier runs at 100M logs, the text index needed more than 160 s for one of the four needles, and the scan always took about 4.4 s. So we fixed the scan.
+- **Accuracy of the p99**, as the largest relative error per service and day: `quantileBFloat16` 0.73%, `quantileTDigest` 0.19%, `quantileDD(0.01)` 1.05%, `quantile` 5.5%. Olly may be 1% off.
+- **`request_id`** is a search for a whole word in both engines, because an id is one. Before, it was a substring search. Olly could then use its token filter only because the id is as long as the longest hex word of the row group.
+- **`trace_endpoint`** is one request in both engines. For ClickHouse it is a `UNION ALL` of the spans and the logs. Both halves carry the time range of the request. Bounds from the spans would lose logs that lie outside of them.
+- The exact match of a word is needed because the index splits at `_`, and Olly does not.
+
+## The hard corpus
+
+`CORPUS=hard` keeps the services, the pods and the queries, and changes the rows: 2,480 message shapes instead of 62, opaque user ids of 22 letters and digits, 32-digit ids and 64-digit digests in bodies, JSON and multi-line bodies, half of the addresses IPv6, all 24 severities, more than 255 pairs of service and severity, and 5% of the rows up to 5 minutes late. It is meant to show how much the result depends on the data. Both ClickHouse profiles agree with Olly on it at 1M logs, but no full benchmark has run with it yet.
+
+## Results at 10M logs and 10M spans
+
+`results/10m-run3-summary.md` and the two `10m-run3-*-comparison.md` files. All three runs used one machine, one after the other. That run differs from the current scripts in two ways. The `tuned` profile had `mlock_executable` off. And a cold query ran as soon as ClickHouse answered, before it had loaded its tables, which made the cold times of ClickHouse higher.
 
 ## Known differences in fairness
 
-In favour of Olly, or against ClickHouse:
+In favour of Olly:
 
-- Olly accepts OTLP itself. ClickHouse needs a collector, and the collector shares the 4 cores.
-- The collector path loads only a sample of the rows, so it has little time to warm up and little to merge.
-- `spans_by_trace_id` uses the lookup table, as the exporter's README shows. In one test at 10M logs, the text index alone was about 20% faster.
-- The p99 of span durations uses `quantileTDigest`, because it stays within 1% as Olly must. The plain `quantile` was about 30% faster, and up to 4% off.
-- The latency of ClickHouse is measured by a Python client. The one of Olly is measured by a compiled client. The Python client adds a part of a millisecond.
+- The corpus is made by Olly's own tool. The standard corpus has few message shapes, which suits Olly's templates.
+- Olly accepts OTLP itself. ClickHouse needs a collector for that, on the same 4 cores.
+- We know Olly well. We tuned ClickHouse for a few hours, and an expert may do better. We did not try other sort keys.
+- The projection serves whole minutes only through SQL that splits the range. A user has to write that SQL.
 
 In favour of ClickHouse:
 
-- The rows for direct insert are converted to ClickHouse's own format before the measurement. Olly has to decode OTLP during the measurement.
-- In the Olly run, the load generator makes the rows during the load and uses a part of the 4 cores. The client of the direct insert only sends files.
-- The background load arrives in inserts of about 100,000 rows. Olly gets batches of 5,000 rows.
-- The background rows are ready-made Native files. In the Olly run `ollybench` makes them during the queries and uses a part of the 4 cores.
-- `compare.py` picks the faster form of two queries afterwards. An operator has to know which one to write.
-- In the hot and under load states the second form of a query runs after the first, with the same parameters. It may find data in the caches.
+- The rows of a direct insert are in ClickHouse's own format before the measurement. Olly decodes OTLP during the measurement, and the load generator makes the rows on the same cores.
+- Olly syncs its log to disk before it acknowledges a batch. ClickHouse does not sync an insert. `RUN_ARGS=--fsync` is meant to turn that on. We have not run it yet, so its cost is not known.
+- The background rows of ClickHouse are ready-made files in inserts of about 100,000 rows. Olly gets OTLP batches of 5,000 rows, which `ollybench` makes during the queries.
+- Three system log tables are off.
+- The queries know that the inner words of a phrase are whole words, and use the index for them.
 
 Neither:
 
-- The two engines ran on two VMs of the same type. Two VMs can differ in speed.
-- Under load no query reads the rows that have just arrived. The phase measures how much the ingest slows down queries on older rows. It does not measure queries on fresh rows.
-- A fast engine finishes the phase in seconds, so it may contain no flush or merge. For a longer phase, give both VM scripts the same `RUN_ARGS="--load-runs 30"`.
-- The phase under load lasts as long as its queries take. A slower engine gets more background rows in total. They are outside the queried range, but the engine has to store and merge them.
-- The background load of ClickHouse repeats 60 seconds of generated logs with later timestamps. That of Olly does not repeat.
-- Cold means that the page cache was dropped and the server was restarted. Three rounds say little about the spread.
-- ClickHouse writes its own system tables to the same disk. They are not in the disk numbers.
-- `trace_endpoint` is one HTTP request in both engines. For ClickHouse it is a `UNION ALL` of a span query and a log query.
-- Distinct counts and the p99 are estimates in both engines. The equivalence check allows 4% and 2%.
+- The latency of ClickHouse is measured by a Python client, that of Olly by a compiled one. A `SELECT 1` takes 0.8 ms with the Python client, server time included.
+- No query reads rows that have just arrived. The states under load measure how much the ingest slows down queries on older rows.
+- At half of the own peak, the engine with the faster ingest gets more background rows.
+- The background load of ClickHouse repeats 60 s of generated logs with later timestamps. That of Olly does not repeat.
+- Machines of one type can differ in speed.
+- Distinct counts and the p99 are estimates in both engines. The equivalence check allows 4% and 2% between them.

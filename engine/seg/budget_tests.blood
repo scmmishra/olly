@@ -1,0 +1,96 @@
+namespace olly.seg
+
+// The paths that every query takes must not allocate per row. Each test runs a path once to grow the buffers, and then
+// again under a budget. A budget stops the test at the allocation that breaks it. Reading a compressed part takes a few
+// allocations, and a part holds thousands of rows.
+
+/// Columns of one row group, as a query holds them.
+priv struct Columns {
+    ts: Vec<i64> = []
+    bytes: Vec<u8> = []
+    dur: IntCol = IntCol {}
+    strs: StrCol
+    trace: TraceCol = TraceCol {}
+    order: Vec<u16> = []
+}
+
+@budget(max_heap_allocs: 100)
+priv fn read_columns_again(s: Segment, mut sc: Scratch, mut c: Columns) needs { std.sys.Fs } fails { std.sys.IoError, SegError } { fill_columns(s, mut sc, mut c)? }
+
+priv fn fill_columns(s: Segment, mut sc: Scratch, mut c: Columns) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    s.read_ts(0, mut sc, mut c.ts)?
+    s.read_u8(0, C_NUM1, mut sc, mut c.bytes)?
+    s.read_int(0, C_DUR, mut sc, mut c.dur)?
+    s.read_str(0, C_SERVICE, mut sc, mut c.strs)?
+    s.read_trace(0, mut sc, mut c.trace)?
+    s.read_rank_runs(0, mut sc, mut c.order)?
+}
+
+test "reading columns does not allocate per row" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let n: u64 = 20_000
+        let _ = write_wide("/w.seg", n)?
+        let s = Segment.open("/w.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        let c = Columns { strs: StrCol.new() }
+        fill_columns(s, mut sc, mut c)?
+        read_columns_again(s, mut sc, mut c)?
+        let rows = s.meta.groups[0].rows
+        assert rows > 10_000 && c.ts.len() == rows && c.bytes.len() == rows
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_again(d: [u8], n: u64, mut out: Vec<u64>) -> u64 fails { SegError } {
+    let at: u64 = 0
+    get_ints(d, mut at, n, 0, mut out)?
+    at
+}
+
+test "decoding numbers allocates nothing, whatever their form" {
+    // Small steps, whole bytes, and byte planes.
+    for span in [3u64, 200, 70_000, 9_000_000_000_000] {
+        let xs: Vec<u64> = Vec.from_fn(50_000) { i => 1000 + std.hash.mix64(i) % span }
+        let d: Vec<u8> = []
+        let cuts: Vec<Cut> = []
+        put_ints(mut d, xs, mut cuts)
+        let out: Vec<u64> = []
+        out.reserve(xs.len())
+        assert decode_again(d, xs.len(), mut out)? == d.len() && out == xs
+    }
+}
+
+/// Goes on with a walk, a page at a time. Returns the number of ranks.
+@budget(max_heap_allocs: 0)
+priv fn walk_on(mut w: RankWalk, s: Segment, rows: [u64], mut sc: Scratch, mut ranks: Vec<Rank>, mut out: Vec<u32>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let n: u64 = 0
+    loop {
+        ranks.clear()
+        out.clear()
+        w.take(s, 0, [], rows, 500, mut sc, mut ranks, mut out)?
+        if ranks.len() == 0 { return n }
+        n += ranks.len()
+    }
+}
+
+test "a walk over ranks allocates nothing after its first page" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = write_wide("/w.seg", 20_000)?
+        let s = Segment.open("/w.seg")?
+        defer Segment.close(move s)
+        let n = s.meta.groups[0].rows
+        let sc = Scratch.new()
+        let good: Vec<u64> = []
+        fill_ones(mut good, n)
+        let ranks: Vec<Rank> = []
+        let out: Vec<u32> = []
+        for desc in [true, false] {
+            let w = s.walk_ranks(0, desc, 0, n)?
+            ranks.clear()
+            out.clear()
+            w.take(s, 0, [], good, 500, mut sc, mut ranks, mut out)?
+            assert ranks.len() + walk_on(mut w, s, good, mut sc, mut ranks, mut out)? == n
+        }
+    }
+}

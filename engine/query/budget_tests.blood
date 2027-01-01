@@ -1,0 +1,53 @@
+namespace olly.query
+
+// A filter may allocate a few times per row group, and never per row. The budget stops the test at the allocation that
+// breaks it.
+
+@budget(max_heap_allocs: 250)
+priv fn narrow_again(q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    next_group(mut s)
+    narrow(q.filter, q, pats, seg, 0, mut s, mut sel)?
+}
+
+/// Rows of the first row group that pass `q`.
+priv fn count_again(q: olly.core.Query, w: World, rows: u64) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError, olly.api.BadQuery } {
+    let pats = olly.api.Patterns.compile(q.patterns)?
+    let s = new_scan()
+    let sel: Vec<u64> = []
+    // The first run grows the buffers.
+    set_all(mut sel, rows)
+    w.segs.view_linear()[0].with({ f => try narrow(q.filter, q, pats, f, 0, mut s, mut sel) })?
+    let want = sel.clone()
+    set_all(mut sel, rows)
+    w.segs.view_linear()[0].with({ f => try narrow_again(q, pats, f, mut s, mut sel) })?
+    assert sel == want
+    let n: u64 = 0
+    for x in sel { n += x.popcount() }
+    n
+}
+
+test "filters do not allocate per row" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let n: u64 = 20_000
+        let recs: Vec<olly.core.Record> = Vec.from_fn(n) { i =>
+            let x = std.hash.mix64(i)
+            olly.core.Record {
+                ts: 1000 + i.to_i64(), seq: i + 1, num1: (x % 5).to_u8(), dur: (x % 100_000).to_i64(), service: "svc-${x % 7}"
+                body: "request $i took ${x % 900} ms on host-${x % 40}"
+                attrs: [olly.core.Attr { key: "user", val: .Str("u${x % 5000}") }, olly.core.Attr { key: "code", val: .Int((x % 600).to_i64()) }]
+            }
+        }
+        let w = one_segment(dir, recs, n)?
+        defer close_world(move w)
+        let filters: [olly.core.Filter; 7] = [
+            cmp(.Dur, .Gt, .Int(50_000)), cmp(.Service, .Eq, .Str("svc-3")), cmp(.Attr(0), .Eq, .Str("u77")), cmp(.Attr(1), .Ge, .Int(500))
+            body_contains("took 77", false), body_token("77"), .Regex { field: .Body, re: 0 }
+        ]
+        for f in filters {
+            let got = count_again(olly.core.Query { filter: f.clone(), keys: ["user", "code"], patterns: ["took 7[0-9] ms"] }, w, n)?
+            assert got > 0 && got < n
+        }
+    }
+}

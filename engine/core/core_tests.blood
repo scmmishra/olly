@@ -216,3 +216,25 @@ test "tokens are the runs of token bytes" (seed: u64, mut t: std.Tape) {
         assert got == want
     }
 }
+
+/// The ingest splits every body and the text index cuts every body into tokens, so neither may allocate per row.
+@budget(max_heap_allocs: 0)
+priv fn split_all(bodies: [str], mut m: ByteMap, mut tmpl: Vec<u8>, mut vars: StrList) -> u64 {
+    let tokens: u64 = 0
+    for b in bodies {
+        let _ = split_body(b, mut m, mut tmpl, mut vars)
+        each_token(b) { _, _ => tokens += 1 }
+    }
+    tokens
+}
+
+test "splitting bodies allocates nothing once the buffers are large enough" {
+    let bodies: Vec<str> = Vec.from_fn(500) { i => "GET /api/item/$i took ${i * 7} ms on host-${i % 9} ${"x".repeat(i % 200)}" }
+    let m = ByteMap {}
+    let tmpl: Vec<u8> = []
+    let vars = StrList.new()
+    for b in bodies { assert split_body(b, mut m, mut tmpl, mut vars) }
+    let n = vars.len()
+    list_clear(mut vars)
+    assert split_all(bodies, mut m, mut tmpl, mut vars) > 500 * 6 && vars.len() == n
+}

@@ -346,3 +346,23 @@ test "a torn and a damaged large entry in a file" {
         assert r.ending == Ending.Corrupt && r.bad == 1 && r.entries.len() == 2
     }
 }
+
+/// Every commit does this, so it may allocate for an entry and never for a row.
+@budget(max_heap_allocs: 1)
+priv fn append_again(mut w: Wal, base_seq: u64, f: Frame) { w.append(base_seq, f) }
+
+test "appending a batch allocates at most once, however large it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let w = Wal.create(DIR, Gen { n: 1 }, 0)?
+        let f = Frame.of(olly.core.Signal.Logs, large_batch(3000))
+        w.append(0, f)
+        let one = w.buffered()
+        let r = try w.write()
+        append_again(mut w, 3000, f)
+        let again = w.buffered()
+        w.close()
+        r?
+        assert again == one && one == f.entry_len()
+    }
+}

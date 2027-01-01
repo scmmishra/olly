@@ -187,24 +187,17 @@ test "a body over 4 MiB decodes" {
     assert decode_logs_proto(encode_as(Format.LogsProto, rs), wide(), mut rb)?.accepted == 1
 }
 
-test "decoding protobuf does not allocate per row" {
-    let one = bench_payload(1)
-    let ten = bench_payload(10)
-    // Growing columns allocate a few times each.
-    assert decode_allocs(ten) < decode_allocs(one) + 200
-}
+/// Growing columns and the texts that occur for the first time allocate. This is far less than once per row.
+@budget(max_heap_allocs: 1000)
+priv fn decode_many(f: Format, d: [u8], mut rb: olly.core.RowBuilder) -> u64 { rows_of(try decode_as(f, d, bench_limits(), mut rb)) }
 
-priv fn bench_payload(copies: u64) -> Vec<u8> {
+test "decoding logs does not allocate per row" {
     let rs: Vec<olly.core.Record> = []
-    for _ in 0..copies { rs.append_move(bench_logs()) }
-    encode_as(Format.LogsProto, rs)
-}
-
-priv fn decode_allocs(d: [u8]) -> u64 {
-    let rb = olly.core.RowBuilder.new()
-    let before = std.perf.heap_allocs()
-    assert rows_of(try decode_logs_proto(d, bench_limits(), mut rb)) > 0
-    std.perf.heap_allocs() - before
+    for _ in 0..10 { rs.append_move(bench_logs()) }
+    for f in [Format.LogsProto, Format.LogsJson, Format.Ndjson] {
+        let rb = olly.core.RowBuilder.new()
+        assert decode_many(f, encode_as(f, rs), mut rb) == 10_000
+    }
 }
 
 test "a row the store cannot hold is rejected alone, however long the lookback" {

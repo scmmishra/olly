@@ -17,6 +17,8 @@ Against the tuned ClickHouse, at p95:
 
 Against ClickHouse with the stock OpenTelemetry schema the hot geometric mean is 10.0x.
 
+**These numbers hold for the standard corpus, which has 62 message shapes.** On a harder corpus with thousands of shapes, run at 10M rows, the hot geometric mean against the tuned ClickHouse is 1.1x, Olly's token searches are about 100x slower than ClickHouse's, and its logs take 74% of ClickHouse's disk. See "A harder corpus".
+
 ### Gate 3
 
 The rule is strict: every query of an item must reach the target at p95 in every state that counts for it.
@@ -187,7 +189,7 @@ Between the runs, two independent reviewers (Gemini Neon and GPT Astra) read the
 
 Known and not fixed. Each can move a result.
 
-- **The corpus suits Olly.** It has 62 message shapes, user ids of the form `usr_<number>`, IPv4 addresses only, and small traces that arrive together. See the next section.
+- **The corpus suits Olly.** It has 62 message shapes, user ids of the form `usr_<number>`, IPv4 addresses only, and small traces that arrive together. The next section measures how much that matters: a lot.
 - **One run of each system**, on two machines of the same type. The spec names one 16 vCPU host with 32 GB.
 - **30 samples per query**, 10 when cold. A p95 of 30 is the second slowest value.
 - **Cold search during ingest is not measured.** The phase under ingest runs with a warm cache.
@@ -199,7 +201,49 @@ Known and not fixed. Each can move a result.
 
 ## A harder corpus
 
-See the end of this file.
+Both reviewers said the standard corpus suits Olly, so one more run used the `hard` corpus: about 2,400 message shapes in a sample of 100,000 lines where the standard corpus has 62, opaque user ids, 32 and 64 character hex ids inside bodies, some JSON and multi-line bodies, IPv4 and IPv6, and 5% late rows. It ran at 10M logs and 10M spans, Olly and the tuned ClickHouse one after the other on one machine. That is below the size of a scored run, so read it as a sensitivity check.
+
+**On this corpus most of Olly's lead is gone, and search is far slower than ClickHouse.**
+
+| | Olly | ClickHouse tuned | |
+|---|---|---|---|
+| Logs, rows/s | 378,492 | 304,982 | 1.24x |
+| Spans, rows/s | 897,263 | 858,190 | 1.05x, under the 1.2x target |
+| Bytes per row, logs | 116.0 | 155.8 | 74%, over the 50% target |
+| Bytes per row, spans | 37.7 | 66.5 | 57% |
+| Highest RSS under ingest, common rate | 1.61 GB | 2.69 GB | 60% |
+
+| State | Olly faster on | Geometric mean, p95 |
+|---|---|---|
+| Cold | 8 of 18 | 0.6x, so ClickHouse is faster overall |
+| Hot | 12 of 18 | 1.1x |
+| Under ingest, 115,000 logs/s | 11 of 18 | 1.2x |
+| Under ingest, half of own peak | 14 of 18 | 1.9x |
+
+Hot p95 in ms:
+
+| Query | Olly | ClickHouse tuned | |
+|---|---|---|---|
+| `rare_phrase` | 1,254 | 45.2 | 28x slower |
+| `rare_token` | 2,792 | 28.6 | 98x slower |
+| `request_id` | 2,792 | 24.3 | 115x slower |
+| `count_common_substring` | 1,409 | 912.2 | 1.5x slower |
+| `error_count_by_service` | 30.6 | 16.4 | 1.9x slower |
+| `service_errors_newest_100` | 59.4 | 53.9 | 1.1x slower |
+| `service_newest_100` | 9.9 | 23.1 | 2.3x faster |
+| `spans_by_trace_id` | 4.6 | 17.3 | 3.8x faster |
+| `trace_endpoint` | 4.6 | 24.7 | 5.4x faster |
+| `count_by_severity` | 2.8 | 16.7 | 6.1x faster |
+| `distinct_users_by_service` | 70.7 | 494.7 | 7.0x faster |
+
+What this shows:
+
+- **Olly's search depends on its templates.** With thousands of message shapes a token search takes 2.8 s on 10M rows, where ClickHouse's text index takes 29 ms. The cause is not confirmed. The likely one is that a row group with too many templates is stored as plain strings, and those have no text index, so every row group is scanned.
+- **Olly's disk advantage depends on them too.** Logs take 116 bytes per row here, against 34 on the standard corpus.
+- **Log ingest halves**, from 725k to 378k rows/s.
+- Trace lookups, time buckets and distinct counts keep their lead. They do not depend on the log bodies.
+
+So the results on the standard corpus are an upper bound. On logs with many message shapes, today's Olly is about equal to a tuned ClickHouse overall and much slower at search.
 
 ## Commands
 

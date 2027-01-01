@@ -1,0 +1,286 @@
+logs, standard: 36.19 B/row, median write 3448275 rows/s
+  0 of 62 row groups without templates, templates per row group: 2429 after the first pass, 649 in the file
+  templates with 1 row: 156 per row group, 0.9% of the rows
+  templates with 2 to 3: 131 per row group, 1.9% of the rows
+  templates with 4 to 15: 133 per row group, 6.6% of the rows
+  templates with 16 or more: 227 per row group, 90.4% of the rows
+  ts: 3.283 B/row, 9.0%
+  seq: 0.067 B/row, 0.1%
+  dur: 0.0 B/row, 0.0%
+  num1: 0.0 B/row, 0.0%
+  num2: 0.0 B/row, 0.0%
+  trace_id: 1.11 B/row, 3.0%
+  span_id: 2.736 B/row, 7.5%
+  parent_id: 0.0 B/row, 0.0%
+  service: 0.0 B/row, 0.0%
+  name: 0.0 B/row, 0.0%
+  body: 0.685 B/row, 1.8%
+  body ids: 0.742 B/row, 2.0%
+  body vars: 16.837 B/row, 46.5%
+  order: 0.315 B/row, 0.8%
+  cache.hit: 0.027 B/row, 0.0%
+  client.address: 0.801 B/row, 2.2%
+  db.operation: 0.077 B/row, 0.2%
+  db.rows: 0.054 B/row, 0.1%
+  db.system: 0.003 B/row, 0.0%
+  duration_ms: 1.893 B/row, 5.2%
+  error.type: 0.025 B/row, 0.0%
+  event.code: 0.213 B/row, 0.5%
+  event.code: 0.199 B/row, 0.5%
+  http.method: 0.133 B/row, 0.3%
+  http.route: 0.241 B/row, 0.6%
+  http.status_code: 0.152 B/row, 0.4%
+  log.iostream: 0.057 B/row, 0.1%
+  logger.name: 0.063 B/row, 0.1%
+  messaging.destination: 0.013 B/row, 0.0%
+  messaging.offset: 0.152 B/row, 0.4%
+  messaging.partition: 0.029 B/row, 0.0%
+  resource.deployment.environment: 0.043 B/row, 0.1%
+  resource.host.name: 0.467 B/row, 1.2%
+  resource.k8s.container.name: 0.0 B/row, 0.0%
+  resource.k8s.namespace.name: 0.0 B/row, 0.0%
+  resource.k8s.node.name: 0.047 B/row, 0.1%
+  resource.k8s.pod.name: 0.0 B/row, 0.0%
+  resource.service.version: 0.024 B/row, 0.0%
+  resource.telemetry.sdk.language: 0.0 B/row, 0.0%
+  retry.reason: 0.031 B/row, 0.0%
+  rpc.grpc.status_code: 0.027 B/row, 0.0%
+  rpc.method: 0.138 B/row, 0.3%
+  rpc.service: 0.053 B/row, 0.1%
+  scope.name: 0.0 B/row, 0.0%
+  scope.version: 0.0 B/row, 0.0%
+  thread.id: 0.497 B/row, 1.3%
+  user.id: 0.985 B/row, 2.7%
+  trace index: 0.137 B/row
+  body index: 3.445 B/row
+  count table, in the footer: 44 run keys, 17816 cells, 0.144 B/row in memory
+  template index: 0.266 B/row, 7388 templates
+  footer: 0.104 B/row
+  fetch of 100 rows: 1040 us, 2 reads
+    read 533058 bytes, 4% of the time
+    hashed 516499 bytes, 3%
+    expanded 766845 bytes, 46%
+  fetch of one trace: 927 us, 3 reads
+    read 551489 bytes, 4% of the time
+    hashed 527894 bytes, 4%
+    expanded 704694 bytes, 45%
+spans, standard: 29.417 B/row, median write 5347593 rows/s
+  0 of 62 row groups without templates, templates per row group: 69 after the first pass, 32 in the file
+  templates with 1 row: 11 per row group, 0.0% of the rows
+  templates with 2 to 3: 12 per row group, 0.1% of the rows
+  templates with 4 to 15: 4 per row group, 0.1% of the rows
+  templates with 16 or more: 3 per row group, 1.6% of the rows
+  ts: 3.281 B/row, 11.1%
+  seq: 0.052 B/row, 0.1%
+  dur: 3.12 B/row, 10.6%
+  num1: 0.0 B/row, 0.0%
+  num2: 0.04 B/row, 0.1%
+  trace_id: 2.827 B/row, 9.6%
+  span_id: 8.0 B/row, 27.1%
+  parent_id: 1.001 B/row, 3.4%
+  service: 0.0 B/row, 0.0%
+  name: 0.0 B/row, 0.0%
+  body: 0.044 B/row, 0.1%
+  body ids: 0.05 B/row, 0.1%
+  body vars: 0.225 B/row, 0.7%
+  order: 0.62 B/row, 2.1%
+  app.order.amount: 0.16 B/row, 0.5%
+  app.order.items: 0.034 B/row, 0.1%
+  app.product.id: 0.042 B/row, 0.1%
+  app.user.id: 1.395 B/row, 4.7%
+  client.address: 1.183 B/row, 4.0%
+  code.function: 0.0 B/row, 0.0%
+  code.namespace: 0.0 B/row, 0.0%
+  db.name: 0.0 B/row, 0.0%
+  db.operation: 0.0 B/row, 0.0%
+  db.redis.database_index: 0.001 B/row, 0.0%
+  db.rows: 0.088 B/row, 0.3%
+  db.statement: 0.0 B/row, 0.0%
+  db.system: 0.0 B/row, 0.0%
+  error.type: 0.06 B/row, 0.2%
+  http.method: 0.0 B/row, 0.0%
+  http.route: 0.0 B/row, 0.0%
+  http.status_code: 0.122 B/row, 0.4%
+  messaging.client_id: 0.043 B/row, 0.1%
+  messaging.destination: 0.0 B/row, 0.0%
+  messaging.message.body.size: 0.044 B/row, 0.1%
+  messaging.offset: 0.104 B/row, 0.3%
+  messaging.operation: 0.0 B/row, 0.0%
+  messaging.partition: 0.017 B/row, 0.0%
+  messaging.system: 0.0 B/row, 0.0%
+  net.peer.port: 0.691 B/row, 2.3%
+  resource.deployment.environment: 0.095 B/row, 0.3%
+  resource.host.name: 1.064 B/row, 3.6%
+  resource.k8s.container.name: 0.0 B/row, 0.0%
+  resource.k8s.namespace.name: 0.0 B/row, 0.0%
+  resource.k8s.node.name: 0.045 B/row, 0.1%
+  resource.k8s.pod.name: 0.0 B/row, 0.0%
+  resource.service.version: 0.021 B/row, 0.0%
+  resource.telemetry.sdk.language: 0.0 B/row, 0.0%
+  rpc.grpc.status_code: 0.028 B/row, 0.0%
+  rpc.method: 0.0 B/row, 0.0%
+  rpc.service: 0.0 B/row, 0.0%
+  rpc.system: 0.0 B/row, 0.0%
+  scope.name: 0.0 B/row, 0.0%
+  scope.version: 0.0 B/row, 0.0%
+  server.address: 1.92 B/row, 6.5%
+  server.port: 0.008 B/row, 0.0%
+  thread.id: 0.07 B/row, 0.2%
+  url.path: 2.217 B/row, 7.5%
+  user_agent.original: 0.198 B/row, 0.6%
+  trace index: 0.323 B/row
+  body index: 0.04 B/row
+  count table, in the footer: 37 run keys, 15984 cells, 0.13 B/row in memory
+  template index: 0.019 B/row, 886 templates
+  footer: 0.103 B/row
+  fetch of 100 rows: 946 us, 2 reads
+    read 484031 bytes, 4% of the time
+    hashed 574875 bytes, 4%
+    expanded 798002 bytes, 48%
+  fetch of one trace: 1044 us, 3 reads
+    read 530350 bytes, 3% of the time
+    hashed 678661 bytes, 4%
+    expanded 974135 bytes, 50%
+logs, hard: 119.428 B/row, median write 1103752 rows/s
+  62 of 62 row groups without templates, templates per row group: 13186 after the first pass, 0 in the file
+  templates with 1 row: 0 per row group, 0.0% of the rows
+  templates with 2 to 3: 0 per row group, 0.0% of the rows
+  templates with 4 to 15: 0 per row group, 0.0% of the rows
+  templates with 16 or more: 0 per row group, 0.0% of the rows
+  ts: 3.312 B/row, 2.7%
+  seq: 0.434 B/row, 0.3%
+  dur: 0.0 B/row, 0.0%
+  num1: 0.0 B/row, 0.0%
+  num2: 0.0 B/row, 0.0%
+  trace_id: 1.249 B/row, 1.0%
+  span_id: 2.753 B/row, 2.3%
+  parent_id: 0.0 B/row, 0.0%
+  service: 0.0 B/row, 0.0%
+  name: 0.0 B/row, 0.0%
+  body: 91.125 B/row, 76.3%
+  body ids: 0.0 B/row, 0.0%
+  body vars: 0.0 B/row, 0.0%
+  order: 0.883 B/row, 0.7%
+  cache.hit: 0.028 B/row, 0.0%
+  client.address: 1.779 B/row, 1.4%
+  db.operation: 0.08 B/row, 0.0%
+  db.rows: 0.056 B/row, 0.0%
+  db.system: 0.003 B/row, 0.0%
+  duration_ms: 1.895 B/row, 1.5%
+  error.type: 0.028 B/row, 0.0%
+  event.code: 0.213 B/row, 0.1%
+  event.code: 0.199 B/row, 0.1%
+  http.method: 0.134 B/row, 0.1%
+  http.route: 0.242 B/row, 0.2%
+  http.status_code: 0.154 B/row, 0.1%
+  log.iostream: 0.058 B/row, 0.0%
+  logger.name: 0.064 B/row, 0.0%
+  messaging.destination: 0.013 B/row, 0.0%
+  messaging.offset: 0.152 B/row, 0.1%
+  messaging.partition: 0.029 B/row, 0.0%
+  resource.deployment.environment: 0.092 B/row, 0.0%
+  resource.host.name: 0.936 B/row, 0.7%
+  resource.k8s.container.name: 0.0 B/row, 0.0%
+  resource.k8s.namespace.name: 0.0 B/row, 0.0%
+  resource.k8s.node.name: 0.047 B/row, 0.0%
+  resource.k8s.pod.name: 0.0 B/row, 0.0%
+  resource.service.version: 0.024 B/row, 0.0%
+  resource.telemetry.sdk.language: 0.0 B/row, 0.0%
+  retry.reason: 0.031 B/row, 0.0%
+  rpc.grpc.status_code: 0.03 B/row, 0.0%
+  rpc.method: 0.139 B/row, 0.1%
+  rpc.service: 0.055 B/row, 0.0%
+  scope.name: 0.0 B/row, 0.0%
+  scope.version: 0.0 B/row, 0.0%
+  thread.id: 0.499 B/row, 0.4%
+  user.id: 7.118 B/row, 5.9%
+  trace index: 0.151 B/row
+  body index: 5.102 B/row
+  count table, in the footer: 336 run keys, 86866 cells, 0.706 B/row in memory
+  template index: 0.0 B/row, 0 templates
+  footer: 0.306 B/row
+  fetch of 100 rows: 1288 us, 2 reads
+    read 1879405 bytes, 15% of the time
+    hashed 1845410 bytes, 10%
+    expanded 766316 bytes, 45%
+  fetch of one trace: 1272 us, 3 reads
+    read 2100086 bytes, 16% of the time
+    hashed 2035899 bytes, 11%
+    expanded 661388 bytes, 37%
+spans, hard: 36.465 B/row, median write 4048582 rows/s
+  0 of 62 row groups without templates, templates per row group: 74 after the first pass, 33 in the file
+  templates with 1 row: 11 per row group, 0.0% of the rows
+  templates with 2 to 3: 12 per row group, 0.1% of the rows
+  templates with 4 to 15: 4 per row group, 0.1% of the rows
+  templates with 16 or more: 4 per row group, 1.6% of the rows
+  ts: 3.311 B/row, 9.0%
+  seq: 0.357 B/row, 0.9%
+  dur: 3.12 B/row, 8.5%
+  num1: 0.0 B/row, 0.0%
+  num2: 0.04 B/row, 0.1%
+  trace_id: 3.017 B/row, 8.2%
+  span_id: 8.0 B/row, 21.9%
+  parent_id: 1.112 B/row, 3.0%
+  service: 0.0 B/row, 0.0%
+  name: 0.0 B/row, 0.0%
+  body: 0.045 B/row, 0.1%
+  body ids: 0.051 B/row, 0.1%
+  body vars: 0.233 B/row, 0.6%
+  order: 0.623 B/row, 1.7%
+  app.order.amount: 0.16 B/row, 0.4%
+  app.order.items: 0.034 B/row, 0.0%
+  app.product.id: 0.043 B/row, 0.1%
+  app.user.id: 3.709 B/row, 10.1%
+  client.address: 2.731 B/row, 7.4%
+  code.function: 0.0 B/row, 0.0%
+  code.namespace: 0.0 B/row, 0.0%
+  db.name: 0.0 B/row, 0.0%
+  db.operation: 0.0 B/row, 0.0%
+  db.redis.database_index: 0.001 B/row, 0.0%
+  db.rows: 0.088 B/row, 0.2%
+  db.statement: 0.0 B/row, 0.0%
+  db.system: 0.0 B/row, 0.0%
+  error.type: 0.059 B/row, 0.1%
+  http.method: 0.0 B/row, 0.0%
+  http.route: 0.0 B/row, 0.0%
+  http.status_code: 0.122 B/row, 0.3%
+  messaging.client_id: 0.043 B/row, 0.1%
+  messaging.destination: 0.0 B/row, 0.0%
+  messaging.message.body.size: 0.044 B/row, 0.1%
+  messaging.offset: 0.104 B/row, 0.2%
+  messaging.operation: 0.0 B/row, 0.0%
+  messaging.partition: 0.017 B/row, 0.0%
+  messaging.system: 0.0 B/row, 0.0%
+  net.peer.port: 0.691 B/row, 1.8%
+  resource.deployment.environment: 0.095 B/row, 0.2%
+  resource.host.name: 1.068 B/row, 2.9%
+  resource.k8s.container.name: 0.0 B/row, 0.0%
+  resource.k8s.namespace.name: 0.0 B/row, 0.0%
+  resource.k8s.node.name: 0.046 B/row, 0.1%
+  resource.k8s.pod.name: 0.0 B/row, 0.0%
+  resource.service.version: 0.022 B/row, 0.0%
+  resource.telemetry.sdk.language: 0.0 B/row, 0.0%
+  rpc.grpc.status_code: 0.028 B/row, 0.0%
+  rpc.method: 0.0 B/row, 0.0%
+  rpc.service: 0.0 B/row, 0.0%
+  rpc.system: 0.0 B/row, 0.0%
+  scope.name: 0.0 B/row, 0.0%
+  scope.version: 0.0 B/row, 0.0%
+  server.address: 4.428 B/row, 12.1%
+  server.port: 0.008 B/row, 0.0%
+  thread.id: 0.07 B/row, 0.1%
+  url.path: 2.217 B/row, 6.0%
+  user_agent.original: 0.198 B/row, 0.5%
+  trace index: 0.332 B/row
+  body index: 0.04 B/row
+  count table, in the footer: 37 run keys, 15984 cells, 0.13 B/row in memory
+  template index: 0.019 B/row, 883 templates
+  footer: 0.12 B/row
+  fetch of 100 rows: 978 us, 2 reads
+    read 599133 bytes, 5% of the time
+    hashed 662073 bytes, 4%
+    expanded 889207 bytes, 49%
+  fetch of one trace: 1146 us, 3 reads
+    read 648534 bytes, 4% of the time
+    hashed 796005 bytes, 4%
+    expanded 1073767 bytes, 45%

@@ -19,6 +19,47 @@ test "workers leave while a query runs, but never the last one of a file" {
     assert worker_leaves(g, a, 6)
 }
 
+test "a round ends when more workers could help" {
+    let g = Gate.new()
+    let a: Atomic<u64> = Atomic.new(0u64)
+    for _ in 0..2 { worker_begin(g, a) }
+    // Two of eight are at most half. With three row groups left, two are enough.
+    assert round_ends(g, a, 8, 100) && !round_ends(g, a, 3, 100) && !round_ends(g, a, 8, 3)
+    g.query_begin()
+    assert !round_ends(g, a, 8, 100) && workers_to_start(g, 8) == 2
+    // The flushes fall behind, so the query does not count.
+    g.set_behind(true)
+    assert round_ends(g, a, 8, 100) && workers_to_start(g, 8) == 8 && !worker_leaves(g, a, 1)
+    g.set_behind(false)
+    assert !round_ends(g, a, 8, 100)
+}
+
+test "a flush gets its workers back after a query" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let recs: Vec<olly.core.Record> = Vec.from_fn(6000) { i => rec(i, i.to_i64()) }
+        let bufs: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
+        defer bufs.drain_with { move b => b.release() }
+        bufs.push_linear(Shared.new(buf_of(recs, 0)))
+        let g = Gate.new()
+        g.query_begin()
+        let jobs: Vec<u64> = [0, 1]
+        let ok = std.tasks.par_map_dynamic(jobs, 1) { k =>
+            if k == 0 {
+                let st = write_segment_with("/back.seg", olly.core.Signal.Logs, 1, bufs.view_linear(), std.i64.MIN, std.i64.MAX, g, WriteOptions { rg_rows: 10 }) catch { _ => return false }
+                return st.row_groups == 600
+            }
+            // The flush starts with half of the cores. Once it runs, it is told that it is behind.
+            for _ in 0..100 { if g.workers.load(.SeqCst) == 0 { std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => () } } }
+            g.set_behind(true)
+            true
+        }
+        g.query_end()
+        assert !ok.contains(false) && g.workers.load(.SeqCst) == 0
+        write_segment_with("/all.seg", olly.core.Signal.Logs, 1, bufs.view_linear(), std.i64.MIN, std.i64.MAX, Gate.new(), WriteOptions { rg_rows: 10 })?
+        assert std.sys.Fs.read("/back.seg")? == std.sys.Fs.read("/all.seg")?
+    }
+}
+
 test "writers that start and lose workers write the same file" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let recs: Vec<olly.core.Record> = Vec.from_fn(3000) { i => rec(i, i.to_i64()) }

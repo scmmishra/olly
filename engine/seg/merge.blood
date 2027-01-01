@@ -13,6 +13,8 @@ namespace olly.seg
 // The other way round, a variable that has one value in all rows of a template with at least SAME_ROWS rows
 // becomes part of the template. That is common for version numbers and dates.
 //
+// For bodies there is a third pass (spans.blood), which wants templates with few rows as they were: `merge_templates` leaves them alone.
+//
 // The result depends on the texts and their order alone. The time is linear in the size of the templates,
 // times the number of splits a group goes through, which is at most log(rows) for groups of even size and
 // SPLIT_LIMIT for any group.
@@ -72,12 +74,12 @@ priv fn merger_new() -> Merger {
 }
 
 /// Joins the templates in `list`. `ids` holds the template of each text and `vars` the variables of all
-/// texts, in order. Both follow the change.
-priv fn merge_templates(mut m: Merger, mut list: olly.core.StrList, mut ids: Vec<u64>, mut vars: olly.core.StrList) {
+/// texts, in order. Both follow the change. Templates that would become one with less than `least` rows stay as they are.
+priv fn merge_templates(mut m: Merger, mut list: olly.core.StrList, mut ids: Vec<u64>, mut vars: olly.core.StrList, least: u64) {
     find_tokens(mut m, list)
     olly.core.fill_all(mut m.rows, list.len(), 0u64)
     for e in ids { m.rows[e] += 1 }
-    split_families(mut m, list)
+    split_families(mut m, list, least)
     list_slots(mut m, list.len())
     find_constants(mut m, ids, vars)
     let changed = m.done.len() < list.len() || m.kinds.any({ k => k == P_ONE })
@@ -91,6 +93,7 @@ priv fn merge_templates(mut m: Merger, mut list: olly.core.StrList, mut ids: Vec
 }
 
 /// Fills the token arrays and groups the templates by their separators.
+@overflow(wrap)
 priv fn find_tokens(mut m: Merger, list: olly.core.StrList) {
     m.at.clear()
     m.len.clear()
@@ -98,33 +101,40 @@ priv fn find_tokens(mut m: Merger, list: olly.core.StrList) {
     m.first.clear()
     m.shape_of.clear()
     olly.core.interner_reset(mut m.shapes, list.len())
+    // A shape is never longer than its template. `copy_wide` needs some room after it.
+    m.shape.resize_u8(longest_in(list) + 16, 0)
+    let shape = m.shape.slice_mut(0, m.shape.len())
     for e in 0..list.len() {
         m.first.push(m.at.len().to_u32())
         let t = list.entry(e)
-        let base = list.offs[e].to_u64()
-        m.shape.clear()
-        let at: u64 = 0
-        while at < t.len() {
-            let from = at
-            while at < t.len() && !olly.core.TOKEN_BYTE[t[at].to_u64()] { at += 1 }
-            m.shape.push_bytes(t[from..at])
-            if at == t.len() { break }
-            let start = at
-            while at < t.len() && olly.core.TOKEN_BYTE[t[at].to_u64()] { at += 1 }
-            m.shape.push_byte(olly.core.VAR_MARK)
-            m.at.push((base + start).to_u32())
-            m.len.push((at - start).to_u32())
-            m.hash.push(if t[start] == olly.core.VAR_MARK { MARK_HASH } else { std.hash.wyhash(t[start..at], 0) | 1 })
+        let base = list.offs[e]
+        let n: u64 = 0
+        let done: u64 = 0
+        olly.core.each_token(t) { from, to =>
+            olly.core.copy_wide(mut shape, n, t, done, from)
+            n += from - done
+            shape[n] = olly.core.VAR_MARK
+            n += 1
+            done = to
+            m.at.push(base + from.to_u32())
+            m.len.push((to - from).to_u32())
+            m.hash.push(if t[from] == olly.core.VAR_MARK { MARK_HASH } else { word_hash(t[from..to]) | 1 })
         }
-        m.shape_of.push(olly.core.intern(mut m.shapes, m.shape).to_u32())
+        olly.core.copy_wide(mut shape, n, t, done, t.len())
+        m.shape_of.push(olly.core.intern(mut m.shapes, shape[..n + t.len() - done]).to_u32())
     }
     m.first.push(m.at.len().to_u32())
 }
 
+/// Hash of a word.
+@inline
+@overflow(wrap)
+priv fn word_hash(s: [u8]) -> u64 { if s.len() >= 8 { std.hash.wyhash(s, 0) } else { std.hash.mix64(last_word(s, 0) ^ (s.len() << 56)) } }
+
 /// Hash of the token olly.core.VAR_MARK. No other token has an even one.
 priv const MARK_HASH: u64 = 0
 
-priv fn split_families(mut m: Merger, list: olly.core.StrList) {
+priv fn split_families(mut m: Merger, list: olly.core.StrList, least: u64) {
     // Templates in the order of their groups, and of the list inside a group.
     let n = m.shape_of.len()
     let ends: Vec<u64> = Vec.filled(m.shapes.list.len(), 0u64)
@@ -153,13 +163,13 @@ priv fn split_families(mut m: Merger, list: olly.core.StrList) {
         while m.todo.len() > 0 {
             let f = m.todo[m.todo.len() - 1]
             m.todo.truncate(m.todo.len() - 1)
-            split_family(mut m, list, f)
+            split_family(mut m, list, f, least)
         }
     }
 }
 
 /// Decides the places of one family. It ends as one template or in parts on `m.todo`.
-priv fn split_family(mut m: Merger, list: olly.core.StrList, f: Family) {
+priv fn split_family(mut m: Merger, list: olly.core.StrList, f: Family, least: u64) {
     let places = (m.first[m.order[f.from].to_u64() + 1] - m.first[m.order[f.from].to_u64()]).to_u64()
     let rows: u64 = 0
     for k in f.from..f.to { rows += m.rows[m.order[k].to_u64()] }
@@ -182,6 +192,18 @@ priv fn split_family(mut m: Merger, list: olly.core.StrList, f: Family) {
         split_at(mut m, f, best, places)
         return
     }
+    if rows >= least {
+        end_family(mut m, f)
+        return
+    }
+    for k in f.from..f.to {
+        let kinds_at = m.kinds.len()
+        for _ in 0..places { m.kinds.push(P_STATIC) }
+        end_family(mut m, Family { from: k, to: k + 1, kinds_at, splits: f.splits })
+    }
+}
+
+priv fn end_family(mut m: Merger, f: Family) {
     for k in f.from..f.to { m.family_of[m.order[k].to_u64()] = m.done.len().to_u32() }
     m.done.push(f)
 }

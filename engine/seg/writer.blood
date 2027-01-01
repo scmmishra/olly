@@ -53,8 +53,9 @@ priv struct Enc1 {
     alt: Vec<u8>
     map: olly.core.ByteMap
     tmp: Vec<u64>
-    /// Filter over the values of the column at hand, see `Chunk.filter`.
+    /// Filter over the values of the column at hand, see `Chunk.filter`, and the length of the longest.
     filter: Vec<u8>
+    longest: u64
     dict: olly.core.Interner
     /// Distinct values of one stream of variables.
     words: olly.core.Interner
@@ -62,12 +63,16 @@ priv struct Enc1 {
     present: Vec<u64>
     pk: Packer
     merger: Merger
+    spanner: Spanner
     vars: olly.core.StrList
     /// Template of each row, then the layout of the variables (see slots.blood).
     tids: Vec<u32>
     plan: SlotPlan
     order: Vec<u32>
     sources: Vec<Source>
+    /// Trace entry of every rank, then of every row, and the number of entries, which stands for none. Empty without trace ids.
+    traces: Vec<u32>
+    trace_entries: u64
     text: TextScratch
     piece_of: Vec<u32>
     group: RowGroup
@@ -87,11 +92,11 @@ priv fn no_group() -> RowGroup { RowGroup { rows: 0, min_ts: 0, max_ts: 0, cols:
 
 priv fn enc_new() -> Enc1 {
     Enc1 {
-        buf: [], raw: [], cuts: [], alt: [], map: olly.core.ByteMap.new(), tmp: [], filter: []
+        buf: [], raw: [], cuts: [], alt: [], map: olly.core.ByteMap.new(), tmp: [], filter: [], longest: 0
         dict: olly.core.interner_new(), words: olly.core.interner_new()
         ids: [], present: []
         pk: packer_new()
-        merger: merger_new(), vars: olly.core.StrList.new(), tids: [], plan: plan_new(), order: [], sources: [], text: text_scratch_new(), piece_of: []
+        merger: merger_new(), spanner: spanner_new(), vars: olly.core.StrList.new(), tids: [], plan: plan_new(), order: [], sources: [], traces: [], trace_entries: 0, text: text_scratch_new(), piece_of: []
         group: no_group()
     }
 }
@@ -105,8 +110,8 @@ priv fn new_raw(mut e: Enc1) {
 /// Packs `e.raw` and adds it to the current row group as the chunk of `col`.
 priv fn emit(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u64) {
     let mark = e.buf.len()
-    pack(mut e.pk, e.raw, e.cuts, mut e.buf)
-    add_stored(mut e, col, enc, present, lo, hi, mark)
+    let table = pack(mut e.pk, e.raw, e.cuts, mut e.buf)
+    add_stored(mut e, col, enc, present, lo, hi, mark, table)
 }
 
 /// `emit` for a column that follows from column `source`. Few bytes derived from the runs go to the footer, where a query finds them
@@ -127,45 +132,47 @@ priv fn emit_inline(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: 
     add_chunk(mut e.group, col, Chunk { enc, present: present.to_u32(), lo, hi, raw_len: value.len().to_u32(), value, absent: [], stored_len: 0, off: 0, sum: 0 })
 }
 
-/// Appends the ints of `xs` to `e.raw` and emits the chunk. Values of more than one byte are written as byte
-/// planes. Entry numbers often come in the same order again, which zstd sees best in whole values, or count up,
-/// which it sees best in planes. A wrong guess costs up to 0.3 bytes per row, so both are made for them. Template
-/// numbers are few and always whole. No value may be below `base`.
+/// Appends the ints of `xs` to `e.raw` and emits the chunk. Values of more than one byte are written as byte planes, unless they are
+/// entry numbers that come in the same order again. Then zstd finds the repeats in whole values. Template numbers are few and always whole.
+/// No value may be below `base`.
 @overflow(wrap)
 priv fn emit_ints(mut e: Enc1, col: u32, enc: Enc, xs: [u64], base: u64, present: u64, lo: u64, hi: u64) {
-    let mark = e.buf.len()
-    let head = e.raw.len()
-    let head_cuts = e.cuts.len()
     let top = min_max(xs).1
     let w = bytes_of(top - base)
     let entries = enc == Enc.Trace || enc == Enc.Dict
-    if w == 1 || enc == Enc.TemplateIds {
+    if w == 1 || enc == Enc.TemplateIds || (entries && order_repeats(xs, base, top)) {
         put_whole(mut e.raw, xs, base, width_of(top - base), mut e.cuts)
     } else {
         put_planes(mut e.raw, xs, base, w, mut e.cuts)
     }
-    pack(mut e.pk, e.raw, e.cuts, mut e.buf)
-    if entries && w > 1 {
-        let other = e.raw[..head].to_vec()
-        let cuts = e.cuts[..head_cuts].to_vec()
-        put_whole(mut other, xs, base, width_of(top - base), mut cuts)
-        e.alt.clear()
-        pack(mut e.pk, other, cuts, mut e.alt)
-        if e.alt.len() < e.buf.len() - mark {
-            e.buf.truncate(mark)
-            e.buf.push_bytes(e.alt)
-            e.raw = other
-        }
-    }
-    add_stored(mut e, col, enc, present, lo, hi, mark)
+    emit(mut e, col, enc, present, lo, hi)
 }
 
-/// Adds the bytes of `e.buf` from `mark` on, made from `e.raw`, as the chunk of `col`.
-priv fn add_stored(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u64, mark: u64) {
-    let sum = std.hash.xxh64(e.buf.view_range(mark, e.buf.len()), 0)
+/// Numbers repeat their order when this part of the changes from one number to the next is the change that came last after that number.
+priv const REPEAT_SHARE: u64 = 6
+
+/// True when entry numbers often come in the same order as before. No value is below `base` or above `top`.
+priv fn order_repeats(xs: [u64], base: u64, top: u64) -> bool {
+    // The number that came last after each number.
+    let after: Vec<u64> = Vec.filled(top - base + 1, std.u64.MAX)
+    let changes: u64 = 0
+    let again: u64 = 0
+    for i in 1..xs.len() {
+        let x = xs[i - 1]
+        if xs[i] == x { continue }
+        changes += 1
+        if after[x - base] == xs[i] { again += 1 }
+        after[x - base] = xs[i]
+    }
+    again * REPEAT_SHARE > changes
+}
+
+/// Adds the bytes of `e.buf` from `mark` on, made from `e.raw`, as the chunk of `col`. The first `table` of them are its table.
+priv fn add_stored(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u64, mark: u64, table: u64) {
+    let sum = std.hash.xxh64(e.buf.view_range(mark, mark + table), 0)
     add_chunk(mut e.group, col, Chunk {
         enc, present: present.to_u32(), lo, hi, value: [], absent: []
-        stored_len: (e.buf.len() - mark).to_u32(), raw_len: clamp_len(e.raw.len())
+        stored_len: (e.buf.len() - mark).to_u32(), table_len: table.to_u32(), raw_len: clamp_len(e.raw.len())
         off: mark, sum
     })
 }
@@ -264,10 +271,30 @@ priv fn put_bool_col(mut e: Enc1, col: u32, rows: [u32], vals: [u64]) {
     emit(mut e, col, Enc.Bool, vals.len(), 0, 0)
 }
 
-/// Adds the filter over the values in `e.filter` to the last chunk, which is of their column.
-priv fn attach_filter(mut e: Enc1) {
+/// Adds `e.filter` and `e.longest` to the last chunk, which is of their column.
+priv fn attach_summary(mut e: Enc1) {
     let last = e.group.chunks.len() - 1
     e.group.chunks[last].filter = std.mem.take(mut e.filter)
+    e.group.chunks[last].hi = e.longest
+}
+
+priv fn longest_in(l: olly.core.StrList) -> u64 {
+    let n: u64 = 0
+    for e in 0..l.len() { n = std.num.max(n, (l.offs[e + 1] - l.offs[e]).to_u64()) }
+    n
+}
+
+/// Length of the longest of the texts with these templates and variables.
+priv fn longest_text(templates: olly.core.StrList, ids: [u64], vars: olly.core.StrList) -> u64 {
+    let marks: Vec<u64> = Vec.from_fn(templates.len()) { e => olly.core.marks_in(templates.entry(e)) }
+    let n: u64 = 0
+    let v: u64 = 0
+    for e in ids {
+        let bytes = vars.offs[v + marks[e]] - vars.offs[v]
+        n = std.num.max(n, templates.entry(e).len() - marks[e] + bytes.to_u64())
+        v += marks[e]
+    }
+    n
 }
 
 /// Fingerprint of the strings in `l`: one bit per distinct value, or all ones when there are many.
@@ -286,7 +313,9 @@ priv fn put_str_col(mut e: Enc1, col: u32, rows: [u32], known: bool, mut texts: 
     let fp = std.u64.MAX
     let dict = false
     e.filter.clear()
-    if known || intern_all(mut e, texts) {
+    let listed = known || intern_all(mut e, texts)
+    e.longest = if listed { longest_in(e.dict.list) } else { longest_in(texts) }
+    if listed {
         let distinct = e.dict.list.len()
         fp = list_fingerprint(e.dict.list)
         if distinct > FINGERPRINT_MAX && distinct <= FILTER_VALUES { e.filter = value_filter(e.dict.list) }
@@ -296,7 +325,7 @@ priv fn put_str_col(mut e: Enc1, col: u32, rows: [u32], known: bool, mut texts: 
         }
         dict = distinct * 4 <= n * 3
         let small = distinct * SOURCE_ROWS <= e.group.rows
-        if emit_derived(mut e, col, rows, fp, small) { return }
+        if emit_derived(mut e, col, rows, fp, small) || emit_by_trace(mut e, col, rows, fp) { return }
         if dict {
             emit_dict(mut e, col, rows, fp)
             if distinct * 4 <= n {
@@ -366,7 +395,7 @@ priv fn share_chunk(mut e: Enc1) {
     }
 }
 
-/// Writes a string column without a dictionary: as a common prefix plus numbers, IPv4 addresses, plain
+/// Writes a string column without a dictionary: as a common prefix plus numbers, IP addresses, plain
 /// strings or templates.
 priv fn emit_flat(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, fp: u64) {
     let n = texts.len()
@@ -383,7 +412,10 @@ priv fn emit_flat(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, 
         e.ids = nums
         return
     }
-    if put_ipv4(mut e, col, rows, texts, fp) { return }
+    if put_ips(mut e, col, rows, texts, fp) { return }
+    // Templates are always smaller when many strings share each. In between both are made.
+    let split = has_structure(texts) && emit_split(mut e, col, rows, texts, fp)
+    if split && e.dict.list.len() * SHARED_ROWS <= n { return }
     begin_raw(mut e, rows)
     if same > 0 { put_bytes(mut e.raw, first[0..same]) }
     e.tmp.clear()
@@ -392,23 +424,95 @@ priv fn emit_flat(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, 
     e.cuts.push(Cut { at: e.raw.len(), unit: FRAME_TEXT })
     for k in 0..n { e.raw.push_bytes(texts.entry(k)[same..]) }
     emit(mut e, col, if same > 0 { Enc.Prefixed } else { Enc.Plain }, n, fp, 0)
-    if emit_split(mut e, col, rows, texts, fp) { keep_smaller(mut e) }
+    if split { keep_smaller(mut e) }
 }
 
-/// Writes the column as IPv4 addresses. Returns false, with nothing written, when a value is not one.
-priv fn put_ipv4(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, fp: u64) -> bool {
-    e.ids.clear()
-    for k in 0..texts.len() {
-        let .Some(ip) = ipv4_of(texts.entry(k)) else { return false }
-        e.ids.push(ip.to_u64())
+/// Strings per template from which on a column of templates is not compared with plain strings.
+priv const SHARED_ROWS: u64 = 16
+/// Strings that `has_structure` looks at.
+priv const SAMPLE: u64 = 64
+
+/// False when templates cannot help: no string has a separator, and they are not ids that one of the forms in slots.blood makes smaller. It
+/// looks at some of the strings only.
+priv fn has_structure(texts: olly.core.StrList) -> bool {
+    let n = std.num.min(texts.len(), SAMPLE)
+    let some: Vec<u32> = Vec.from_fn(n) { k => (k * texts.len() / n).to_u32() }
+    for k in some { if texts.entry(k.to_u64()).any({ c => !olly.core.is_token_byte(c) }) { return true } }
+    hex_chars(texts, some) > 0 || fixed_len(texts, some) > 0
+}
+
+/// A column is written as addresses when at most one value in this many is something else.
+priv const IP_SHARE: u64 = 8
+
+/// Writes the column as IP addresses. Returns false, with nothing written, when too many values are none.
+priv fn put_ips(mut e: Enc1, col: u32, rows: [u32], texts: olly.core.StrList, fp: u64) -> bool {
+    let n = texts.len()
+    let kinds: Vec<u8> = Vec.with_capacity(n)
+    let v4: Vec<u64> = []
+    let v6: Vec<Ipv6> = []
+    let other: Vec<u32> = []
+    // Some address of eight groups has leading zeros. Then the widths of all of them are stored, which are mostly the same.
+    let wide = false
+    for k in 0..n {
+        let x = texts.entry(k)
+        if ipv4_of(x) is .Some(ip) {
+            v4.push(ip.to_u64())
+            kinds.push(KIND_V4)
+            continue
+        }
+        if ipv6_of(x) is .Some(ip) {
+            let short = is_short_ipv6(x, ip)
+            if short || ip.widths.is_some() {
+                wide = wide || !short
+                v6.push(ip)
+                kinds.push(KIND_V6)
+                continue
+            }
+        }
+        other.push(k.to_u32())
+        kinds.push(KIND_TEXT)
+        if other.len() * IP_SHARE > n { return false }
+    }
+    // The two halves of the addresses without widths, and the same and the widths of those with them.
+    let plain: [Vec<u64>; 2] = [[], []]
+    let widths: [Vec<u64>; 3] = [[], [], []]
+    let next: u64 = 0
+    for kind in mut kinds {
+        if kind != KIND_V6 { continue }
+        let ip = v6[next]
+        next += 1
+        if wide && ip.widths is .Some(w) {
+            kind = KIND_WIDTHS
+            widths[0].push(ip.hi)
+            widths[1].push(ip.lo)
+            widths[2].push(w)
+        } else {
+            plain[0].push(ip.hi)
+            plain[1].push(ip.lo)
+        }
     }
     begin_raw(mut e, rows)
-    for k in 0u64..4 {
-        e.cuts.push(Cut { at: e.raw.len(), unit: FRAME_ROWS })
-        for ip in e.ids { e.raw.push_byte((ip >> (k * 8)).to_u8()) }
+    for count in [plain[0].len(), widths[0].len(), other.len()] { e.raw.push_u32_le(count.to_u32()) }
+    if v4.len() < n {
+        e.cuts.push(Cut { at: e.raw.len(), unit: 0 })
+        e.raw.push_bytes(kinds)
     }
-    emit(mut e, col, Enc.Ipv4, texts.len(), fp, 0)
+    put_address_planes(mut e, v4, 4)
+    for half in plain { put_address_planes(mut e, half, 8) }
+    for k in 0u64..3 { put_address_planes(mut e, widths[k], if k < 2 { 8 } else { 2 }) }
+    e.cuts.push(Cut { at: e.raw.len(), unit: 0 })
+    let rest = olly.core.StrList.new()
+    for k in other { olly.core.list_push(mut rest, texts.entry(k.to_u64())) }
+    put_list(mut e.raw, rest, mut e.tmp, mut e.cuts)
+    emit(mut e, col, Enc.Ip, n, fp, 0)
     true
+}
+
+priv fn put_address_planes(mut e: Enc1, xs: Vec<u64>, planes: u64) {
+    for k in 0..planes {
+        e.cuts.push(Cut { at: e.raw.len(), unit: FRAME_ROWS })
+        for x in xs { e.raw.push_byte((x >> (k * 8)).to_u8()) }
+    }
 }
 
 /// Length of the longest prefix that all strings share, at most MAX_PREFIX.
@@ -474,6 +578,26 @@ priv fn emit_derived(mut e: Enc1, col: u32, rows: [u32], fp: u64, all: bool) -> 
     false
 }
 
+/// Writes the column in `e.dict` as one value per trace. Returns false, with nothing written, when two rows of a trace have different values, or
+/// when there are so many traces that it would not be smaller than a number per row.
+priv fn emit_by_trace(mut e: Enc1, col: u32, rows: [u32], fp: u64) -> bool {
+    if e.trace_entries == 0 || e.trace_entries * 2 > rows.len() { return false }
+    let none = e.dict.list.len()
+    let map: Vec<u64> = Vec.filled(e.trace_entries + 1, none)
+    for k in 0..rows.len() {
+        let t = e.traces[rows[k].to_u64()].to_u64()
+        if map[t] == none { map[t] = e.ids[k] }
+        if map[t] != e.ids[k] { return false }
+    }
+    begin_raw(mut e, rows)
+    e.raw.push_u32_le(none.to_u32())
+    put_list(mut e.raw, e.dict.list, mut e.tmp, mut e.cuts)
+    e.raw.push_u32_le(map.len().to_u32())
+    put_ints(mut e.raw, map, mut e.cuts)
+    emit(mut e, col, Enc.ByTrace, rows.len(), fp, 0)
+    true
+}
+
 /// Finds the entry in `ids` for each entry of `s`. False when rows with one entry in `s` differ in `ids`.
 priv fn map_between(s: Source, ids: [u32], none: u32, mut map: Vec<u32>) -> bool {
     let free = std.u32.MAX
@@ -528,7 +652,7 @@ priv fn split_all(mut e: Enc1, texts: olly.core.StrList) -> bool {
 /// Runs the second pass over the templates in `e.dict`. False when more than a quarter of the strings, whose
 /// templates are in `e.ids`, have one of their own.
 priv fn join_templates(mut e: Enc1) -> bool {
-    merge_templates(mut e.merger, mut e.dict.list, mut e.ids, mut e.vars)
+    merge_templates(mut e.merger, mut e.dict.list, mut e.ids, mut e.vars, 0)
     if e.dict.list.len() > template_cap(e.ids.len()) { return false }
     sort_dict(mut e)
     true
@@ -567,29 +691,22 @@ priv fn emit_parts(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64) {
     emit(mut e, col, enc, present, lo, 0)
 }
 
-/// Writes the body as templates, or when the rows do not suit that, as a string column. Returns what goes to the indexes.
+/// Writes the body as templates. Returns what goes to the indexes.
 priv fn put_body(mut e: Enc1, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, mut b: GotBody) -> BodyPart {
     gather_body(bufs, pieces, e.group.rows, mut e.dict, mut b)
     let n = b.rows.len()
     if n == 0 { return no_body_part() }
     std.mem.swap(mut e.ids, mut b.ids)
     std.mem.swap(mut e.vars, mut b.vars)
-    if !join_templates(mut e) {
-        let part = body_part(mut e.text, e.dict.list, e.vars, true)
-        let texts = olly.core.StrList.new()
-        let v: u64 = 0
-        for id in e.ids {
-            olly.core.fill_template(e.dict.list.entry(id), e.vars, mut v, mut texts.data)
-            texts.offs.push(texts.data.len().to_u32())
-        }
-        put_str_col(mut e, C_BODY, b.rows, false, mut texts)
-        return part
-    }
+    // When most bodies have a template of their own, hardly any have the same number of tokens as enough others. Spans find them as well.
+    if e.dict.list.len() * 2 <= n { merge_templates(mut e.merger, mut e.dict.list, mut e.ids, mut e.vars, FINAL_ROWS) }
+    span_templates(mut e.spanner, mut e.dict.list, mut e.ids, mut e.vars)
+    sort_dict(mut e)
     let templates = e.dict.list.len()
     new_raw(mut e)
     e.raw.push_u32_le(templates.to_u32())
     put_list(mut e.raw, e.dict.list, mut e.tmp, mut e.cuts)
-    emit(mut e, C_BODY, Enc.Templates, n, std.u64.MAX, 0)
+    emit(mut e, C_BODY, Enc.Templates, n, std.u64.MAX, longest_text(e.dict.list, e.ids, e.vars))
     new_raw(mut e)
     emit_row_ids(mut e, C_BODY_IDS, Enc.TemplateIds, b.rows, templates, 0)
     if e.vars.len() > 0 {
@@ -599,7 +716,7 @@ priv fn put_body(mut e: Enc1, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piec
     }
     olly.core.fill_all(mut e.tmp, templates, 0u64)
     for id in e.ids { e.tmp[id] += 1 }
-    let part = body_part(mut e.text, e.dict.list, e.vars, false)
+    let part = body_part(mut e.text, e.dict.list, e.vars, e.spanner.spans)
     part.templates = e.dict.list.clone()
     part.rows = e.tmp.clone()
     part
@@ -700,6 +817,8 @@ priv fn gather_ids(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, col: u3
 
 /// Writes the trace ids and returns their keys.
 priv fn put_trace_col(mut e: Enc1, all: [u8], mut g: Got) -> Vec<u32> {
+    e.traces.clear()
+    e.trace_entries = 0
     if all.len() == 0 { return [] }
     olly.core.interner_reset(mut e.dict, 0)
     e.ids.clear()
@@ -718,6 +837,9 @@ priv fn put_trace_col(mut e: Enc1, all: [u8], mut g: Got) -> Vec<u32> {
     e.raw.push_u32_le(none.to_u32())
     e.raw.push_bytes(e.dict.list.data)
     emit_row_ids(mut e, C_TRACE, Enc.Trace, g.rows, none, 0)
+    // `emit_row_ids` left the entry of every rank there.
+    e.traces = [x.to_u32() for x in e.tmp]
+    e.trace_entries = none
     trace_keys(e.dict.list.data)
 }
 
@@ -739,30 +861,34 @@ priv fn put_id_col(mut e: Enc1, mut g: Got, col: u32, all: [u8], spans: [u8]) {
     emit(mut e, col, Enc.Fixed8, g.rows.len(), 0, 0)
 }
 
-/// Writes the parent ids in `g` as rows whose span id they are. Returns false, with nothing written,
+/// Writes the parent ids in `g` as rows of the same trace whose span id they are. Returns false, with nothing written,
 /// when less than half of them are in this row group.
 @overflow(wrap)
 priv fn put_parents(mut e: Enc1, g: Got, spans: [u8]) -> bool {
+    // No row has a span id.
+    if spans.len() == 0 { return false }
     let rows = spans.len() / 8
     let size: u64 = 64
     while size < rows * 2 { size *= 2 }
-    // Open addressing table of row + 1, for the first row with each span id.
+    // Without trace ids all rows count as one trace.
+    if e.traces.len() == 0 { olly.core.fill_all(mut e.traces, rows, 0u32) }
+    let t = trace_rows(e.traces, e.trace_entries + 1)
+    // Open addressing table of row + 1, for the first row of each trace with each span id.
     let table: Vec<u32> = Vec.filled(size, 0u32)
     for i in 0..rows {
         let id = std.bytes.load_u64_le(spans, i * 8)
         if id == 0 { continue }
-        let at = std.hash.mix64(id) & (size - 1)
-        while table[at] != 0 && std.bytes.load_u64_le(spans, (table[at].to_u64() - 1) * 8) != id { at = (at + 1) & (size - 1) }
+        let at = find_span(table, spans, e.traces, e.traces[i], id)
         if table[at] == 0 { table[at] = i.to_u32() + 1 }
     }
     e.ids.clear()
     e.tmp.clear()
     for k in 0..g.rows.len() {
         let id = g.nums[k]
-        let at = std.hash.mix64(id) & (size - 1)
-        while table[at] != 0 && std.bytes.load_u64_le(spans, (table[at].to_u64() - 1) * 8) != id { at = (at + 1) & (size - 1) }
+        let row = g.rows[k].to_u64()
+        let at = find_span(table, spans, e.traces, e.traces[row], id)
         if table[at] != 0 {
-            e.ids.push(1 + zigzag(g.rows[k].to_u64() - (table[at].to_u64() - 1)))
+            e.ids.push(1 + zigzag(t.place[row].to_u64() - t.place[table[at].to_u64() - 1].to_u64()))
         } else {
             e.ids.push(0)
             e.tmp.push(id)
@@ -780,13 +906,25 @@ priv fn put_parents(mut e: Enc1, g: Got, spans: [u8]) -> bool {
     true
 }
 
+/// The slot of span id `id` of trace entry `trace` in `table`, see `put_parents`, or the free one where it would go.
+@overflow(wrap)
+priv fn find_span(table: [u32], spans: [u8], traces: [u32], trace: u32, id: u64) -> u64 {
+    let at = std.hash.mix64(id ^ trace.to_u64()) & (table.len() - 1)
+    while table[at] != 0 {
+        let row = table[at].to_u64() - 1
+        if traces[row] == trace && std.bytes.load_u64_le(spans, row * 8) == id { break }
+        at = (at + 1) & (table.len() - 1)
+    }
+    at
+}
+
 /// Writes `C_SERVICE` or `C_NAME`.
 priv fn put_core_str(mut e: Enc1, mut g: Got, col: u32, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>) {
     gather_core(bufs, pieces, col, e.group.rows, mut e.dict, mut g)
     if g.rows.len() == 0 { return }
     std.mem.swap(mut e.ids, mut g.nums)
     put_str_col(mut e, col, g.rows, true, mut g.texts)
-    attach_filter(mut e)
+    attach_summary(mut e)
 }
 
 /// Writes the attribute columns. `refs` lists those of the pieces.
@@ -824,7 +962,7 @@ priv fn put_attr_cols(mut e: Enc1, mut g: Got, plan: FilePlan, refs: [ColRef], b
             }
         }
         share_chunk(mut e)
-        if ty == olly.core.T_STR { attach_filter(mut e) }
+        if ty == olly.core.T_STR { attach_summary(mut e) }
         let last = e.group.chunks.len() - 1
         e.group.chunks[last].absent = absent_runs(e.group, g.rows)
     }
@@ -963,6 +1101,10 @@ priv fn encode_group(mut e: Enc1, plan: FilePlan, sorted: [RowRef], bufs: [Share
     let counts = CountPart { keys: olly.core.StrList.new(), cells: [] }
     let row_of = cut_runs(mut e, bufs, pieces, ts, shuffle, mut counts)
     place_pieces(mut pieces, row_of)
+    if e.trace_entries > 0 {
+        let by_rank = e.traces.clone()
+        for i in 0..rows { e.traces[row_of[i].to_u64()] = by_rank[i] }
+    }
     put_order(mut e)
     gather_each(bufs, pieces, rows, { b, r => if b.dur.len() == 0 { SIGN } else { bias(b.dur[r]) } }, mut g.nums)
     put_int_col(mut e, C_DUR, Vec.from_fn(rows) { i => i.to_u32() }, g.nums)
@@ -1024,46 +1166,34 @@ priv fn write_file(
     let m = new_meta(signal, gen, refs)
     let plan = plan_columns(bufs)
     let ranges = cut_groups(bufs, refs, opts)
-    let buf: Vec<u8> = []
-    let traces: Vec<Vec<u32>> = []
-    let words: Vec<Vec<u32>> = []
-    let templates = template_indexer_new()
-    let counter = counter_new()
     let next: Atomic<u64> = Atomic.new(0u64)
     let cores = std.tasks.Tasks.width()
     let working: Atomic<u64> = Atomic.new(0u64)
-    let workers: Vec<u64> = Vec.from_fn(std.num.min(workers_to_start(gate, cores), ranges.len())) { i => i }
-    let done = std.tasks.par_map_dynamic(workers, 1) { _ =>
-        let e = enc_new()
-        let mine: Vec<(u64, GroupOut)> = []
-        worker_begin(gate, working)
-        loop {
-            if worker_leaves(gate, working, cores) { break mine }
-            let i = next.fetch_add(1, .Relaxed)
-            if i >= ranges.len() {
-                worker_end(gate, working)
-                break mine
+    let out = Mutex.new(GroupsOut { waiting: Vec.from_fn(ranges.len()) { _ => .None }, templates: template_indexer_new(), counter: counter_new() })
+    while next.load(.SeqCst) < ranges.len() {
+        let workers: Vec<u64> = Vec.from_fn(std.num.min(workers_to_start(gate, cores), ranges.len() - next.load(.SeqCst))) { i => i }
+        // All count from here on, so that the first one does not take itself for the only one left.
+        for _ in workers { worker_begin(gate, working) }
+        let _ = std.tasks.par_map_dynamic(workers, 1) { _ =>
+            let e = enc_new()
+            loop {
+                if worker_leaves(gate, working, cores) { return }
+                let at = next.load(.SeqCst)
+                if at < ranges.len() && round_ends(gate, working, cores, ranges.len() - at) { break }
+                let i = next.fetch_add(1, .SeqCst)
+                if i >= ranges.len() { break }
+                if !hand_over(out, tmp, fd, i, encode_group(mut e, plan, refs[ranges[i].0..ranges[i].1], bufs, opts.shuffle)) {
+                    next.store(ranges.len(), .SeqCst)
+                    break
+                }
             }
-            mine.push((i, encode_group(mut e, plan, refs[ranges[i].0..ranges[i].1], bufs, opts.shuffle)))
+            worker_end(gate, working)
         }
     }
-    let groups: Vec<Option<GroupOut>> = Vec.from_fn(ranges.len()) { _ => .None }
-    for part in move done { for (i, g) in move part { groups[i] = .Some(g) } }
-    let at: u64 = 0
-    for x in move groups {
-        let .Some(g) = x else { continue }
-        for c in mut g.group.chunks {
-            if c.raw_len.to_u64() > MAX_CHUNK_BYTES { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
-            if c.stored_len > 0 { c.off += at }
-        }
-        std.sys.Fs.write_all(fd, g.bytes)?
-        at += g.bytes.len()
-        traces.push(g.trace)
-        add_templates(mut templates, g.body.templates, g.body.rows)
-        words.push(g.body.keys)
-        add_part(mut counter, g.counts)
-        m.groups.push(g.group)
-    }
+    let GroupsOut { failed, groups, at, traces, words, templates, counter, .. } = out.into_inner()
+    if failed is .Some(err) { fail err.clone() }
+    m.groups = groups
+    let buf: Vec<u8> = []
     m.attrs = plan.attrs
     m.replaces = opts.replaces.clone()
     m.trace = index_lists(traces, at, mut buf)
@@ -1074,6 +1204,60 @@ priv fn write_file(
     std.sys.Fs.write_all(fd, buf)?
     std.sys.Fs.sync(fd, .Stable)?
     WriteStats { rows: m.rows, row_groups: m.groups.len(), file_bytes: at + buf.len(), min_ts: m.min_ts, max_ts: m.max_ts }
+}
+
+/// The row groups of a file so far.
+priv struct GroupsOut {
+    /// Encoded ones that wait for those before them.
+    waiting: Vec<Option<GroupOut>>
+    /// Some worker writes row group `groups.len()`.
+    writing: bool = false
+    failed: Option<std.sys.IoError> = .None
+    /// What is in the file: the footer entries, the bytes, and what goes to the indexes.
+    groups: Vec<RowGroup> = []
+    at: u64 = 0
+    traces: Vec<Vec<u32>> = []
+    words: Vec<Vec<u32>> = []
+    templates: TemplateIndexer
+    counter: Counter
+}
+
+/// Writes row group `i` to the file, or leaves it to the worker that encodes the ones before it. So the file holds the row groups in order, and
+/// only those that wait take memory. Returns false after a failure, and then nothing more is written.
+priv fn hand_over(out: Mutex<GroupsOut>, tmp: str, fd: std.os.Fd, i: u64, move g: GroupOut) -> bool needs { std.sys.Fs } {
+    out.with { mut o => o.waiting[i] = .Some(g) }
+    loop {
+        let ready = out.with { mut o =>
+            let k = o.groups.len()
+            if o.writing || o.failed.is_some() || k == o.waiting.len() || o.waiting[k].is_none() { return Option<(GroupOut, u64)>.None }
+            o.writing = true
+            let .Some(x) = std.mem.take(mut o.waiting[k]) else { return Option<(GroupOut, u64)>.None }
+            .Some((x, o.at))
+        }
+        // The worker that gets a row group is the only one to write until it says that it is done.
+        let .Some((first, at)) = move ready else { return out.with { o => o.failed.is_none() } }
+        let wrote = try write_row_group(tmp, fd, at, mut first)
+        out.with { mut o =>
+            o.writing = false
+            if wrote is .Err(e) { o.failed = .Some(e.clone()) }
+            o.at += first.bytes.len()
+            o.traces.push(std.mem.take(mut first.trace))
+            o.words.push(std.mem.take(mut first.body.keys))
+            add_templates(mut o.templates, first.body.templates, first.body.rows)
+            add_part(mut o.counter, first.counts)
+            o.groups.push(std.mem.replace(mut first.group, no_group()))
+        }
+        continue
+    }
+}
+
+/// Writes the chunks of a row group at file offset `at`.
+priv fn write_row_group(tmp: str, fd: std.os.Fd, at: u64, mut g: GroupOut) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for c in mut g.group.chunks {
+        if c.raw_len.to_u64() > MAX_CHUNK_BYTES { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
+        if c.stored_len > 0 { c.off += at }
+    }
+    std.sys.Fs.write_all(fd, g.bytes)?
 }
 
 /// Cuts the rows into row groups: at least one row each, then as many as both limits allow.
@@ -1124,14 +1308,14 @@ priv fn put_templates(base: u64, t: TemplateIndex, mut m: Meta, mut out: Vec<u8>
     let cuts: Vec<Cut> = []
     let raw = encode_templates(t, mut cuts)
     let from = out.len()
-    pack(mut packer_new(), raw, cuts, mut out)
+    let _ = pack(mut packer_new(), raw, cuts, mut out)
     m.templates = Blob { off: base + from, len: out.len() - from, raw_len: raw.len(), sum: std.hash.xxh64(out.view_range(from, out.len()), 0) }
 }
 
 /// Appends a footer and the trailer to `out`, which goes to file offset `base`.
 priv fn put_footer(base: u64, footer: [u8], mut out: Vec<u8>) {
     let mark = out.len()
-    pack(mut packer_new(), footer, [], mut out)
+    let _ = pack(mut packer_new(), footer, [], mut out)
     let t: Vec<u8> = []
     t.push_u64_le(base + mark)
     t.push_u32_le((out.len() - mark).to_u32())

@@ -88,6 +88,9 @@ priv fn col_name(s: olly.seg.Segment, col: u32) -> str {
     s.meta.attrs[(col - olly.seg.C_ATTRS).to_u64()].key.clone()
 }
 
+/// `n` bytes of a whole segment as bytes per row.
+priv fn per_row(s: olly.seg.Segment, n: u64) -> f64 { (n * 1000 / s.rows()).to_f64() / 1000.0 }
+
 priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
 
 priv fn report_columns(s: olly.seg.Segment) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
@@ -104,14 +107,14 @@ priv fn report_columns(s: olly.seg.Segment) needs { std.sys.Fs, std.sys.Stdio, s
     }
     for c in 0..per.len() {
         let share = (per[c] * 1000 / s.file_bytes).to_f64() / 10.0
-        say("  ${col_name(s, c.to_u32())}: ${per[c].to_f64() / s.rows().to_f64()} B/row, $share%")?
+        say("  ${col_name(s, c.to_u32())}: ${per_row(s, per[c])} B/row, $share%")?
     }
-    say("  trace index: ${s.meta.trace.len().to_f64() / s.rows().to_f64()} B/row")?
+    say("  trace index: ${per_row(s, s.meta.trace.len())} B/row")?
     let text = s.load_templates()?
-    say("  body index: ${s.meta.body.len().to_f64() / s.rows().to_f64()} B/row")?
-    say("  count table, in the footer: ${s.meta.counts.keys.len()} run keys, ${s.meta.counts.rows.len()} cells, ${s.meta.counts.bytes().to_f64() / s.rows().to_f64()} B/row in memory")?
-    say("  template index: ${s.meta.templates.len.to_f64() / s.rows().to_f64()} B/row, ${text.templates.len()} templates")?
-    say("  footer: ${(s.file_bytes - total - s.meta.trace.len() - s.meta.body.len() - s.meta.templates.len).to_f64() / s.rows().to_f64()} B/row")?
+    say("  body index: ${per_row(s, s.meta.body.len())} B/row")?
+    say("  count table, in the footer: ${s.meta.counts.keys.len()} run keys, ${s.meta.counts.rows.len()} cells, ${per_row(s, s.meta.counts.bytes())} B/row in memory")?
+    say("  template index: ${per_row(s, s.meta.templates.len)} B/row, ${text.templates.len()} templates")?
+    say("  footer: ${per_row(s, s.file_bytes - total - s.meta.trace.len() - s.meta.body.len() - s.meta.templates.len)} B/row")?
 }
 
 /// Prints the median time of `run` in microseconds.
@@ -133,9 +136,9 @@ priv const GEN_GAP_NS: u64 = 25_920_000
 priv const GEN_ROWS: u64 = 1_000_000
 
 /// Rows of the benchmark generator (`olly.bench`), in batches as ingest gets them.
-priv fn gen_batches(sig: olly.core.Signal, rows: u64) -> Vec<olly.core.RowBuf> {
+priv fn gen_batches(sig: olly.core.Signal, rows: u64, hard: bool) -> Vec<olly.core.RowBuf> {
     let g = olly.bench.Gen.new(GEN_SEED, olly.bench.GenConfig {
-        rows, start_ts: 1_767_139_200_000_000_000, span_ns: (rows * GEN_GAP_NS).to_i64(), span_rows: rows
+        rows, start_ts: 1_767_139_200_000_000_000, span_ns: (rows * GEN_GAP_NS).to_i64(), span_rows: rows, hard
     })
     Vec.from_fn(rows / GEN_BATCH) { b =>
         let rb = olly.core.RowBuilder.new()
@@ -146,11 +149,11 @@ priv fn gen_batches(sig: olly.core.Signal, rows: u64) -> Vec<olly.core.RowBuf> {
     }
 }
 
-/// Writes the generated rows of one signal as one segment and prints its columns.
-priv fn gen_table(path: str, sig: olly.core.Signal, name: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
-    let bufs = gen_batches(sig, GEN_ROWS)
+/// Writes the generated rows of one signal as one segment and prints its columns, its templates and what a fetch costs.
+priv fn gen_table(path: str, sig: olly.core.Signal, hard: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
+    let bufs = gen_batches(sig, GEN_ROWS, hard)
     let speed: Vec<u64> = []
-    for _ in 0..7 {
+    for _ in 0..5 {
         let t0 = std.perf.now_ns()
         let _ = olly.seg.write_batches(path, sig, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions {})?
         speed.push(GEN_ROWS * 1000 / ((std.perf.now_ns() - t0) / 1_000_000))
@@ -158,31 +161,104 @@ priv fn gen_table(path: str, sig: olly.core.Signal, name: str) needs { std.sys.F
     speed.sort_u64()
     let s = olly.seg.Segment.open(path)?
     defer olly.seg.Segment.close(move s)
-    let plain: u64 = 0
-    let templates: u64 = 0
-    let list = olly.core.StrList.new()
-    let scr = olly.seg.Scratch.new()
-    for rg in 0..s.group_count() {
-        if !s.body_is_template(rg) {
-            plain += 1
-            continue
-        }
-        s.read_templates(rg, mut scr, mut list)?
-        templates += list.len()
-    }
-    say("$name: ${s.file_bytes.to_f64() / s.rows().to_f64()} B/row, median write ${speed[3]} rows/s, $plain of ${s.group_count()} row groups without templates, ${templates / s.group_count()} templates per row group")?
+    say("${if sig is .Logs { "logs" } else { "spans" }}, ${if hard { "hard" } else { "standard" }}: ${per_row(s, s.file_bytes)} B/row, median write ${speed[2]} rows/s")?
+    report_bodies(s)?
     report_columns(s)?
-    let sc = olly.seg.Scratch.new()
-    let ts: Vec<i64> = []
-    let body = olly.seg.BodyCol.new()
-    let text = olly.core.StrList.new()
-    time_it("ts") { => s.read_ts(5, mut sc, mut ts)? }?
-    time_it("body parts") { => s.read_body(5, mut sc, mut body)? }?
-    time_it("body rebuild") { => body.append_all(mut text) }?
+    report_fetch(s)?
     std.sys.Fs.remove(path)?
 }
 
-/// The first argument is the file to write. With the second argument `gen` it measures the rows of the benchmark generator, with `show` it only prints the columns of that file, else it measures the rows made here.
+/// Prints how the bodies fall into templates.
+priv fn report_bodies(s: olly.seg.Segment) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
+    let sc = olly.seg.Scratch.new()
+    let body = olly.seg.BodyCol.new()
+    let text = olly.core.StrList.new()
+    let map = olly.core.ByteMap.new()
+    let shape: Vec<u8> = []
+    let first: u64 = 0
+    let templates: u64 = 0
+    // Rows whose body shares no template.
+    let whole: u64 = 0
+    // Templates, and their rows, with 1, 2 to 3, 4 to 15, and 16 or more rows.
+    let by_rows: [u64; 4] = [0; 4]
+    let rows_in: [u64; 4] = [0; 4]
+    for rg in 0..s.group_count() {
+        s.read_body(rg, mut sc, mut body)?
+        body.append_all(mut text)
+        let shapes = olly.core.interner_new()
+        for i in 0..text.len() {
+            if olly.core.split_body(text.entry(i), mut map, mut shape, mut olly.core.StrList.new()) { let _ = olly.core.intern(mut shapes, shape) }
+        }
+        first += shapes.list.len()
+        let uses: Vec<u64> = Vec.filled(body.templates.len() + 1, 0u64)
+        for e in body.ids { uses[e.to_u64()] += 1 }
+        templates += body.templates.len()
+        for e in 0..body.templates.len() { if olly.seg.is_whole(body.templates.entry(e)) { whole += uses[e] } }
+        for e in 0..body.templates.len() {
+            let k: u64 = if uses[e] < 2 { 0 } else if uses[e] < 4 { 1 } else if uses[e] < 16 { 2 } else { 3 }
+            by_rows[k] += 1
+            rows_in[k] += uses[e]
+        }
+    }
+    let n = s.group_count()
+    say("  templates per row group: ${first / n} after the first pass, ${templates / n} in the file. ${(whole * 1000 / s.rows()).to_f64() / 10.0}% of the rows share none")?
+    let names: [str; 4] = ["1 row", "2 to 3", "4 to 15", "16 or more"]
+    for k in 0u64..4 { say("  templates with ${names[k]}: ${by_rows[k] / n} per row group, ${(rows_in[k] * 1000 / s.rows()).to_f64() / 10.0}% of the rows")? }
+}
+
+/// Prints what it costs to fetch 100 rows that lie side by side in time, and one trace.
+priv fn report_fetch(s: olly.seg.Segment) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
+    let scr = olly.seg.Scratch.new()
+    let ids = olly.seg.TraceCol {}
+    let k: u64 = 0
+    // The last row group may be short.
+    let full = s.group_count() - 1
+    fetch_cost("fetch of 100 rows") { mut sc =>
+        k += 1
+        let _ = s.materialize(k % full, Vec.from_fn(100) { i => (k * 37 + i * 5).to_u32() }, mut sc)?
+    }?
+    fetch_cost("fetch of one trace") { mut sc =>
+        k += 1
+        let from = k * 7 % full
+        s.read_trace(from, mut scr, mut ids)?
+        let id = ids.dict.view_range(k % ids.dict_len() * 16, k % ids.dict_len() * 16 + 16).to_vec()
+        let groups = s.find_trace(id)?
+        for rg in 0..s.group_count() {
+            if !olly.seg.bit(groups, rg) { continue }
+            s.read_trace(rg, mut sc, mut ids)?
+            let rows: Vec<u32> = []
+            for i in 0..ids.ids.len() { if ids.get(i).eq(id) { rows.push(i.to_u32()) } }
+            let _ = s.materialize(rg, rows, mut sc)?
+        }
+    }?
+}
+
+/// Runs `fetch` with new scratch space many times and prints the means.
+priv fn fetch_cost(name: str, fetch: (mut olly.seg.Scratch) -> () fails E) needs { std.sys.Stdio } fails { std.sys.IoError, E } {
+    let sum = olly.seg.ReadCost {}
+    let total: u64 = 0
+    let runs: u64 = 200
+    for _ in 0..runs {
+        let sc = olly.seg.Scratch.new()
+        let t0 = std.perf.now_ns()
+        fetch(mut sc)?
+        total += std.perf.now_ns() - t0
+        let c = sc.cost()
+        sum.reads += c.reads
+        sum.read_bytes += c.read_bytes
+        sum.hashed_bytes += c.hashed_bytes
+        sum.expanded_bytes += c.expanded_bytes
+        sum.read_ns += c.read_ns
+        sum.hash_ns += c.hash_ns
+        sum.expand_ns += c.expand_ns
+    }
+    say("  $name: ${total / runs / 1000} us, ${sum.reads / runs} reads")?
+    say("    read ${sum.read_bytes / runs} bytes, ${sum.read_ns * 100 / total}% of the time")?
+    say("    hashed ${sum.hashed_bytes / runs} bytes, ${sum.hash_ns * 100 / total}%")?
+    say("    expanded ${sum.expanded_bytes / runs} bytes, ${sum.expand_ns * 100 / total}%")?
+}
+
+/// The first argument is the file to write. With the second argument `gen` it measures the rows of the benchmark generator, of both corpora, with `show` it only prints the columns of that file, with `write` it writes one kind of rows many times, else it measures the rows made here.
 pub fn main() fails { std.sys.IoError, olly.seg.SegError } {
     // With `ONE=1` in the environment everything runs on one thread.
     provide { std.sys.Host } {
@@ -193,20 +269,33 @@ pub fn main() fails { std.sys.IoError, olly.seg.SegError } {
 priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let args = std.os.args()
     if args.len() == 0 {
-        say("usage: segbench FILE [gen | show]")?
+        say("usage: segbench FILE [gen | show | write logs|spans[-hard]]")?
         return
     }
     let path = args[0].clone()
     if args.len() > 1 && args[1] == "show" {
         let s = olly.seg.Segment.open(path)?
         defer olly.seg.Segment.close(move s)
-        say("$path: ${s.rows()} rows in ${s.group_count()} row groups, ${s.file_bytes.to_f64() / s.rows().to_f64()} B/row")?
+        say("$path: ${s.rows()} rows in ${s.group_count()} row groups, ${per_row(s, s.file_bytes)} B/row")?
         report_columns(s)?
         return
     }
+    if args.len() > 2 && args[1] == "write" {
+        // For a profile of the writer.
+        let bufs = gen_batches(if args[2].starts_with("logs") { olly.core.Signal.Logs } else { olly.core.Signal.Traces }, GEN_ROWS / 4, args[2].ends_with("hard"))
+        for _ in 0..40 {
+            let t0 = std.perf.now_ns()
+            let _ = olly.seg.write_batches(path, olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions {})?
+            say("${(std.perf.now_ns() - t0) / (GEN_ROWS / 4)} ns per row")?
+        }
+        std.sys.Fs.remove(path)?
+        return
+    }
     if args.len() > 1 && args[1] == "gen" {
-        gen_table(path, olly.core.Signal.Logs, "logs")?
-        gen_table(path, olly.core.Signal.Traces, "spans")?
+        for hard in [false, true] {
+            gen_table(path, olly.core.Signal.Logs, hard)?
+            gen_table(path, olly.core.Signal.Traces, hard)?
+        }
         return
     }
     let r = std.rand.seeded(1)

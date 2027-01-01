@@ -16,6 +16,10 @@ priv struct Unit {
     t: Span
     /// Rows of a row group that pass the filter, when the indexes say it, else `UNKNOWN`.
     known: u32 = UNKNOWN
+    /// Set when the rows that pass the filter are `sure` and the bodies with a template of their own that a search finds: the number of
+    /// that template in the row group, and the number of templates.
+    whole: Option<(u32, u32)> = .None
+    sure: u32 = 0
     /// See `Scan`.
     cls: Vec<u8> = []
     live: u32 = ALL_LIVE
@@ -120,7 +124,7 @@ priv fn search_footer(p: Planner, s: olly.seg.Segment, src: u64, mut out: Vec<Un
         if uses_index(p) { look_up(p.f, s, mut looks)? }
         add_groups(p, s, p.t, mut Evidence { looks: if looks.len() > 0 { .Some(looks) } else { .None } }, src, mut out)
         if p.searches == 0 { return }
-        if p.q.aggs.len() > 0 && out.len() > FEW_GROUPS && s.has_templates() {
+        if p.q.aggs.len() > 0 && out.len() > FEW_GROUPS {
             s.with_templates(p.room) { index => judge_units(p, s, index, looks, mut out) }?
         } else if p.searches == 1 {
             for look in looks { if look.search { for u in mut out { u.live = live_in(look, u.at.to_u64()) } } }
@@ -174,7 +178,11 @@ priv fn judge_units(p: Planner, seg: olly.seg.Segment, index: olly.seg.TemplateI
                 units[i].known = found.sure.to_u32()
             }
             for k in 0..looks.len() {
-                if looks[k].search && index.uses_of(at) is .Some(uses) { units[i].cls = classes_of(judges[k], uses, found) }
+                if !looks[k].search || index.uses_of(at) is .None { continue }
+                let uses = index.uses_of(at) ?? []
+                units[i].cls = classes_of(judges[k], uses, found)
+                units[i].sure = found.sure.to_u32()
+                if searches_body(p.f) { units[i].whole = only_whole(index, uses, units[i].cls) }
             }
         }
         units.swap(kept, i)
@@ -183,6 +191,16 @@ priv fn judge_units(p: Planner, seg: olly.seg.Segment, index: olly.seg.TemplateI
     units.truncate(kept)
 }
 
+/// The template of whole bodies among `uses` and their number, when it is the only one that `cls` leaves open.
+priv fn only_whole(index: olly.seg.TemplateIndex, uses: [olly.seg.TemplateUse], cls: [u8]) -> Option<(u32, u32)> {
+    let out: Option<(u32, u32)> = .None
+    for e in 0..uses.len() {
+        if cls[e] == NO_ROW || cls[e] == EVERY_ROW { continue }
+        if cls[e] != SEARCH || !olly.seg.is_whole(index.templates.entry(uses[e].template.to_u64())) { return .None }
+        out = .Some((e.to_u32(), uses.len().to_u32()))
+    }
+    out
+}
 
 // ---- row queries ----
 

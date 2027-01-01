@@ -1,0 +1,183 @@
+namespace olly.seg
+
+/// The templates of these bodies, with `#` for a variable of one token and `~` for a span. Every body must read back.
+priv fn shapes_of(bodies: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let out: Vec<str> = []
+    for t in templates_of(bodies)? { out.push(std.text.from_utf8_lossy([if c == olly.core.VAR_MARK { '#' } else if c == olly.core.SPAN_MARK { '~' } else { c } for c in t])) }
+    out
+}
+
+/// `n` words that depend on `i`.
+priv fn some_words(i: u64, n: u64) -> str { std.text.join(Vec.from_fn(n) { k => letters(std.hash.mix64(i * 31 + k))[..3 + k % 5].clone() }, " ") }
+
+test "runs of any length, stack traces and quoted strings become spans" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert shapes_of(Vec.from_fn(200) { i => "[${some_words(i, 2 + i % 37)}] took ${i}ms" })? == ["[~] took #"]
+        // What all runs start and end with stays.
+        assert shapes_of(Vec.from_fn(200) { i => "user $i did ${some_words(i, 1 + i % 37)} in $i ms" })? == ["user # did ~ in # ms"]
+        // A comma belongs to a run, and other separators do not.
+        assert shapes_of(Vec.from_fn(200) { i => "${std.text.join(Vec.from_fn(1 + i % 37) { k => "k$k" }, ", ")}; done" })? == ["~; done"]
+        assert shapes_of(Vec.from_fn(200) { i => "failed $i\n${"  at f(x:$i)\n".repeat(i % 37)}" })? == ["failed #\n~"]
+        assert shapes_of(Vec.from_fn(200) { i => "{\"m\":\"${"a/b-\\\"c ".repeat(i % 20)}\",\"n\":$i}" })? == ["{\"m\":\"~\",\"n\":#}"]
+        // One token in every template stays a variable of one token.
+        assert shapes_of(Vec.from_fn(200) { i => "${some_words(i, 1)} (${some_words(i, 1 + i % 37)})" })? == ["# (~)"]
+        // Templates with many rows are not touched.
+        assert shapes_of(Vec.from_fn(200) { i => "a${"/b".repeat(i % 4)} $i" })? == ["a #", "a/b #", "a/b/b #", "a/b/b/b #"]
+    }
+}
+
+/// A text of pieces that look for trouble: quotes that do not close, backslashes at the end, line breaks, no tokens.
+priv fn odd_text(mut t: std.Tape) -> str {
+    let pieces: [str; 16] = ["\"", "\\", "\n", " ", ", ", ",", "a", "b1", "é", "-", "\"x y\"", "\\\"", "word", "7", "[", "a b"]
+    let s = ""
+    for _ in 0..t.pick(12) { s.push(pieces[t.pick(16)]) }
+    s
+}
+
+test "spans give back every body and keep the rules of a template" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // `write_bodies` compares the bodies.
+        let s = write_bodies(Vec.from_fn(1 + t.pick(300)) { _ => odd_text(mut t) }, 1 + t.pick(300))?
+        defer Segment.close(move s)
+        let b = BodyCol.new()
+        for rg in 0..s.group_count() {
+            s.read_body(rg, mut Scratch.new(), mut b)?
+            for e in 0..b.templates.len() {
+                let x = b.templates.entry(e)
+                for i in 0..x.len() {
+                    if !olly.core.is_mark(x[i]) { continue }
+                    assert (i == 0 || !olly.core.is_token_byte(x[i - 1])) && (i + 1 == x.len() || !olly.core.is_token_byte(x[i + 1]))
+                }
+            }
+            for i in 0..b.ids.len() {
+                if b.ids[i].to_u64() == b.templates.len() { continue }
+                let v = b.first_var[i].to_u64()
+                for c in b.templates.entry(b.ids[i].to_u64()) {
+                    if !olly.core.is_mark(c) { continue }
+                    let x = b.vars.entry(v)
+                    assert c == olly.core.SPAN_MARK || (x.len() > 0 && x.all({ c => olly.core.is_token_byte(c) }))
+                    v += 1
+                }
+            }
+        }
+    }
+}
+
+test "the index knows the tokens inside a span" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = write_bodies(Vec.from_fn(200) { i => "[${some_words(i, 2 + i % 9)}] x$i" }, RG_ROWS)?
+        defer Segment.close(move s)
+        for i in 0..200 {
+            let text = some_words(i, 2 + i % 9)
+            for (from, to) in tokens_in(text) { assert both(s.find_token(text[from..to])?, 0) && both(s.find_part(text[from..to])?, 0) }
+        }
+    }
+}
+
+test "templates with few rows, and those that would fill the footer, go to the one for whole bodies" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Three rows are too few.
+        assert shapes_of(Vec.from_fn(9) { i => if i < 4 { "one $i" } else if i < 7 { "two-$i" } else { "(three)" } })? == ["one #", "~"]
+        // 50 templates of 5002 to 5100 bytes: as many as fit.
+        let long = shapes_of(Vec.from_fn(1000) { i => "${"x-".repeat(2500 + i % 50)} $i" })?
+        let bytes: u64 = 0
+        for t in long { bytes += t.len() }
+        assert long.len() == 27 && bytes <= MAX_TEMPLATE_BYTES + 1
+        assert long[long.len() - 1] == "~"
+    }
+}
+
+test "hostile bodies read back and keep the footer and the templates small" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let big = some_words(1, 400_000)
+        let cases: Vec<Vec<str>> = [
+            // One body of megabytes that is one run, alone and among others.
+            [big.clone()]
+            Vec.from_fn(40) { i => if i == 7 { big.clone() } else { "a $i" } }
+            // A shape of its own for every row.
+            Vec.from_fn(8000) { i => many_shapes(i, i) }
+            // Separators only.
+            Vec.from_fn(600) { i => " -\n\"".repeat(i + 1) }
+            // Quotes that close, and quotes that do not.
+            ["${"\"a\",".repeat(100_000)}", "${"\"a\\".repeat(100_000)}", "\"".repeat(100_001), "\\".repeat(100_001)]
+            Vec.from_fn(20) { i => "${"\"a$i\"-".repeat(20_000 + i)}" }
+        ]
+        for bodies in cases {
+            let s = write_bodies(bodies, RG_ROWS)?
+            defer Segment.close(move s)
+            assert s.meta.templates.raw_len <= MAX_TEMPLATE_BYTES * 2
+            let footer = encode_footer(s.meta)
+            assert footer.len() < 100_000
+        }
+    }
+}
+
+/// `cut_items`, byte by byte.
+priv fn slow_items(list: olly.core.StrList, e: u64, quotes: bool, mut items: Vec<Range>, mut shape: Vec<u8>) {
+    let t = list.entry(e)
+    let base = list.offs[e]
+    shape.clear()
+    let at: u64 = 0
+    // No quote before this place ends a string.
+    let unclosed: u64 = 0
+    while at < t.len() {
+        let from = at
+        let string = false
+        if in_token(t, at) {
+            at = run_to(t, at)
+        } else {
+            shape.push_byte(t[at])
+            at += 1
+            if t[from] == '\n' {
+                from = at
+                at = t.len()
+            } else if quotes && t[from] == '"' && from >= unclosed {
+                let end = quote_end(t, at)
+                if end == t.len() {
+                    unclosed = end
+                    continue
+                }
+                from = at
+                at = end
+                string = true
+            } else {
+                continue
+            }
+        }
+        shape.push_byte(olly.core.SPAN_MARK)
+        items.push(Range { from: base + from.to_u32(), to: base + at.to_u32() })
+        // The closing quote must not open a string.
+        if string {
+            shape.push_byte('"')
+            at += 1
+        }
+    }
+}
+
+/// End of the run of tokens that starts at `from`.
+priv fn run_to(t: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        while in_token(t, at) { at += 1 }
+        let next = at + (if at < t.len() && t[at] == ',' { 1 } else { 0 })
+        if next < t.len() && t[next] == ' ' && in_token(t, next + 1) { at = next + 1 } else { return at }
+    }
+}
+
+test "items are cut as byte by byte" (seed: u64, mut t: std.Tape) {
+    let list = olly.core.StrList.new()
+    for _ in 0..60 { olly.core.list_push(mut list, odd_text(mut t)) }
+    olly.core.list_push(mut list, "${"x, y ".repeat(40)}\"${"q-".repeat(50)}\" z")
+    for e in 0..list.len() {
+        for quotes in [false, true] {
+            let a: Vec<Range> = []
+            let b: Vec<Range> = []
+            let x: Vec<u8> = Vec.filled(shape_room(list.entry(e).len()), 0u8)
+            let y: Vec<u8> = []
+            x.truncate(cut_items(list, e, quotes, mut a, mut x.slice_mut(0, x.len())))
+            slow_items(list, e, quotes, mut b, mut y)
+            assert x == y && a.len() == b.len()
+            for i in 0..a.len() { assert a[i].from == b[i].from && a[i].to == b[i].to }
+        }
+    }
+}

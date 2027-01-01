@@ -198,7 +198,7 @@ priv fn decode_any(enc: Enc, d: [u8], rows: u64, np: u64) -> u64 fails { SegErro
             map_ids(from, map, np, mut c)?
             for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }
         }
-        .Plain | .Prefixed | .Numbered | .Ipv4 | .Split => {
+        .Plain | .Prefixed | .Numbered | .Ip | .Split => {
             let c = StrCol.new()
             decode_flat(enc, d, rows, np, mut c)?
             for i in 0..rows { if c.get(i) is .Some(v) { sum += v.len() } }

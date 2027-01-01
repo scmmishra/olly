@@ -189,6 +189,7 @@ priv fn flush_generation(core: Core, g: MemGen) -> u64 needs { std.sys.Fs, std.t
         (try v.frozen.remove(frozen_at(v, g.gen))).ok()
     }
     if move old is .Some(x) { memgen_release(move x) }
+    check_backlog(core)
     // The commit point is the removal of this file. The segments and their names are durable by now.
     let path = std.path.join(core.wal_dir, olly.wal.file_name(g.gen))
     core.maint.with { mut m =>

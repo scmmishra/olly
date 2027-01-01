@@ -35,7 +35,7 @@ test "words that vary become variables and words that repeat split the template"
         // A word in one row and a token with a digit in another.
         assert templates_of(Vec.from_fn(400) { i => "id ${if i % 2 == 0 { "none" } else { "x$i" }}." })? == [b"id \xFF.".to_vec()]
         // A different number of tokens or another separator never joins.
-        assert templates_of(["a b", "c d", "a-b", "a b "])? == [b"a b ".to_vec(), b"a-b".to_vec(), b"\xFF \xFF".to_vec()]
+        assert templates_of(["a b", "c d", "a-b", "a b "])? == [b"\xFE".to_vec()]
         // A number that is the same in every row is static text, but only in a template with some rows.
         assert templates_of(Vec.from_fn(16) { i => "v2 of $i" })? == [b"v2 of \xFF".to_vec()]
         assert templates_of(Vec.from_fn(15) { i => "v2 of $i" })? == [b"\xFF of \xFF".to_vec()]
@@ -44,9 +44,10 @@ test "words that vary become variables and words that repeat split the template"
 
 test "bodies with nothing in common stay bounded" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        // Random words from a large set, so that no place repeats, and random words from two, so that every place splits.
+        // Random words from a large set, so that no place repeats, and random words from two, so that every place splits. Hardly any two of
+        // the first share a template, so they go to spans at once.
         let words: Vec<str> = Vec.from_fn(4000) { i => std.text.join(Vec.from_fn(1 + i % 9) { k => letters(std.hash.mix64(i * 9 + k)) }, " ") }
-        assert templates_of(words)?.len() == 9
+        assert templates_of(words)?.len() == 1
         let coins: Vec<str> = Vec.from_fn(4000) { i => std.text.join(Vec.from_fn(40) { k => if (std.hash.mix64(i) >> k) & 1 == 0 { "yes" } else { "no" } }, " ") }
         assert templates_of(coins)?.len() <= 4000 / SPLIT_ROWS
     }
@@ -70,7 +71,7 @@ priv fn draw_body(mut t: std.Tape) -> str {
     }
 }
 
-/// Bodies of random shapes, half of the time so many that they are stored as plain strings.
+/// Bodies of random shapes, half of the time so many that they share no template.
 priv fn draw_bodies(mut t: std.Tape) -> Vec<str> {
     if t.bool() { return Vec.from_fn(1 + t.pick(400)) { _ => draw_body(mut t) } }
     Vec.from_fn(700) { i => many_shapes(i % 300, t.pick(1000)) }
@@ -96,18 +97,19 @@ test "the body index never denies a token or a part of one" (seed: u64, mut t: s
         let b = BodyCol.new()
         for rg in 0..s.group_count() {
             s.read_body(rg, mut sc, mut b)?
-            if !b.is_template {
+            if s.chunk(rg, C_BODY).is_none() {
+                // All bodies are empty.
                 assert index.uses_of(rg) is .None
-            } else {
-                let .Some(uses) = index.uses_of(rg) else { fail bad("not indexed") }
-                assert uses.len() == b.templates.len()
-                for e in 0..uses.len() {
-                    let rows: u32 = 0
-                    for id in b.ids { if id.to_u64() == e { rows += 1 } }
-                    assert uses[e].rows == rows && index.templates.entry(uses[e].template.to_u64()).eq(b.templates.entry(e))
-                }
-                for i in 0..b.ids.len() { if i % 7 == 0 { for v in row_vars(b, i) { assert both(s.find_token(v)?, rg) && both(s.find_part(v)?, rg) } } }
+                continue
             }
+            let .Some(uses) = index.uses_of(rg) else { fail bad("not indexed") }
+            assert uses.len() == b.templates.len()
+            for e in 0..uses.len() {
+                let rows: u32 = 0
+                for id in b.ids { if id.to_u64() == e { rows += 1 } }
+                assert uses[e].rows == rows && index.templates.entry(uses[e].template.to_u64()).eq(b.templates.entry(e))
+            }
+            for i in 0..b.ids.len() { if i % 7 == 0 { for v in row_vars(b, i) { for (from, to) in tokens_in(v) { assert both(s.find_token(v[from..to])?, rg) && both(s.find_part(v[from..to])?, rg) } } } }
             let text: Vec<u8> = []
             for i in 0..s.meta.groups[rg].rows {
                 if t.pick(s.meta.groups[rg].rows / 20 + 1) > 0 { continue }
@@ -120,8 +122,6 @@ test "the body index never denies a token or a part of one" (seed: u64, mut t: s
                     let at = t.pick(v.len())
                     let part = s.find_part(v[at..at + 1 + t.pick(v.len() - at)])?
                     assert bit(whole.any, rg) && bit(part.any, rg)
-                    // A plain body has variables only.
-                    assert b.is_template || (both(whole, rg) && both(part, rg))
                 }
             }
         }
@@ -247,13 +247,6 @@ test "hostile bodies are indexed" {
         let s = write_bodies(bodies, RG_ROWS)?
         defer Segment.close(move s)
         for i in 0..50 { assert both(s.find_token("w${std.hash.mix64(i * 2000)}")?, 0) }
-        // Its column is so large that several threads expand it.
-        let wide = StrCol.new()
-        let plain = StrCol.new()
-        s.read_text(0, mut Scratch.new(), mut wide)?
-        s.read_str(0, C_BODY, mut Scratch.new(), mut plain)?
-        assert !s.body_is_template(0) && s.chunk(0, C_BODY) is .Some(c) && c.raw_len.to_u64() > WIDE_BYTES
-        assert wide.list.data == plain.list.data && wide.list.offs == plain.list.offs && wide.present == plain.present
         let one = write_bodies(["one 1"], RG_ROWS)?
         defer Segment.close(move one)
         assert says(one, 0, "one")? == "ss" || says(one, 0, "one")? == "vv"

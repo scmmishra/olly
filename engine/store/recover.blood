@@ -9,6 +9,8 @@ priv struct Boot {
     frozen: Vec<MemGen>
     segs: Vec<LiveSeg>
     retired: Vec<Retired>
+    /// See `Core.batch_bytes`.
+    batch_bytes: Shared<Atomic<u64>>
     /// Largest generation and smallest unused sequence number seen on disk.
     max_gen: u64 = 0
     next_seq: u64 = 0
@@ -19,13 +21,14 @@ priv fn open_core(cfg: olly.engine.Config) -> Core needs { std.sys.Fs, std.tasks
     let wal_dir = std.path.join(cfg.data_dir, "wal")
     let seg_dir = std.path.join(cfg.data_dir, "seg")
     make_dirs(cfg.data_dir, wal_dir, seg_dir)?
-    let boot = Boot { frozen: Vec.new_linear(), segs: Vec.new_linear(), retired: [] }
+    let boot = Boot { frozen: Vec.new_linear(), segs: Vec.new_linear(), retired: [], batch_bytes: Shared.new(Atomic.new(0u64)) }
     let files = Shared.new(open_files_new())
     let r = provide { SegmentFs(files.share()) } { try recover(mut boot, wal_dir, seg_dir) }
-    let Boot { frozen, segs, retired, max_gen, next_seq, integrity_errors } = move boot
+    let Boot { frozen, segs, retired, batch_bytes, max_gen, next_seq, integrity_errors } = move boot
     match move r {
         .Ok(wal) => {
-            let core = core_new(cfg, wal_dir, seg_dir, move files, move wal, next_seq, move frozen, move segs, move retired, integrity_errors)
+            let core = core_new(cfg, wal_dir, seg_dir, move files, move wal, next_seq, move frozen, move segs, move retired, move batch_bytes, integrity_errors)
+            check_backlog(core)
             provide { SegmentFs(core.files.share()) } { finish_recovery(core) }
             core
         }
@@ -33,6 +36,7 @@ priv fn open_core(cfg: olly.engine.Config) -> Core needs { std.sys.Fs, std.tasks
             frozen.drain_with { move g => memgen_release(move g) }
             provide { SegmentFs(files.share()) } { livesegs_release(move segs) }
             release_files(move files)
+            batch_bytes.release()
             fail e
         }
     }
@@ -40,7 +44,7 @@ priv fn open_core(cfg: olly.engine.Config) -> Core needs { std.sys.Fs, std.tasks
 
 priv fn core_new(
     cfg: olly.engine.Config, wal_dir: str, seg_dir: str, move files: Shared<OpenFiles>, move wal: olly.wal.Wal, next_seq: u64,
-    move frozen: Vec<MemGen>, move segs: Vec<LiveSeg>, move retired: Vec<Retired>, integrity_errors: u64,
+    move frozen: Vec<MemGen>, move segs: Vec<LiveSeg>, move retired: Vec<Retired>, move batch_bytes: Shared<Atomic<u64>>, integrity_errors: u64,
 ) -> Core {
     let active = memgen_new(wal.gen)
     active.wal_bytes = wal.len
@@ -54,6 +58,7 @@ priv fn core_new(
         writer: Mutex.new(Writer { wal: move wal, next_seq, spare: .None, preparing: false, must_rotate: false })
         pending: Mutex.new(Pending { next_ticket: 1, items: Vec.new_linear(), bytes: 0, disk_bytes: 0, led: false, outcomes: Map.new() })
         view: Mutex.new(View { active: move active, frozen: move frozen, segs: move segs, wal_bytes, seg_bytes })
+        batch_bytes: move batch_bytes
         lane_a: Mutex.new(())
         lane_b: Mutex.new(())
         maint: Mutex.new(Maint { retired: move retired })
@@ -246,7 +251,7 @@ priv fn recover_wal(mut b: Boot, wal_dir: str, gen: u64, newest: bool) needs { s
     for e in move r.entries {
         let olly.wal.Entry { signal, rows } = move e
         let first_seq = rows.base_seq
-        memgen_push(mut g, batch_new(olly.seg.NewBatch.of(signal, move rows), first_seq))
+        memgen_push(mut g, batch_new(olly.seg.NewBatch.of(signal, move rows), first_seq, b.batch_bytes))
     }
     if g.rows == 0 {
         memgen_release(move g)

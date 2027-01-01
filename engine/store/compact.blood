@@ -117,7 +117,7 @@ priv fn run_merge(core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.task
             inputs.push_linear(liveseg_share(v.segs[i]))
         }
         // A full store has no room for a second copy, nor for the memory.
-        let used = view_mem_bytes(v)
+        let used = core.batch_bytes.with { n => n.load(.SeqCst) }
         let bytes: u64 = 0
         let need = if rows <= rewrite_rows(core) { rows * REWRITE_ROW_BYTES } else { olly.seg.JOIN_BYTES }
         for s in inputs.view_linear() {

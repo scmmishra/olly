@@ -100,7 +100,8 @@ priv fn admit(core: Core, signal: olly.core.Signal, move rows: olly.core.RowBuf)
         fail olly.engine.IngestError.TooLarge("the batch holds $bytes bytes of rows and the limit is $largest: send smaller batches")
     }
     let r: Result<Admitted, olly.engine.IngestError> = core.pending.with { mut p =>
-        let (mem, disk) = core.view.with { v => (view_mem_bytes(v), v.wal_bytes + v.seg_bytes) }
+        let mem = core.batch_bytes.with { n => n.load(.SeqCst) }
+        let disk = core.view.with { v => v.wal_bytes + v.seg_bytes }
         if max_disk > 0 && disk + p.disk_bytes + disk_bytes > max_disk {
             return .Err(olly.engine.IngestError.DiskFull("the disk ceiling is reached"))
         }
@@ -154,7 +155,7 @@ priv fn commit_group(core: Core, mut w: Writer, ticket: u64) -> Outcome needs { 
         let Waiting { ticket, batch, turn, .. } = move item
         let first_seq = batch.rows.base_seq
         places.push_linear(Place { ticket, turn: move turn, first_seq })
-        if ok { stored.push_linear(batch_new(move batch, first_seq)) }
+        if ok { stored.push_linear(batch_new(move batch, first_seq, core.batch_bytes)) }
     }
     queue_fresh(core, stored)
     let mine = settle(core, move places, why, bytes, disk_bytes, ticket, move stored)
@@ -317,6 +318,7 @@ priv fn rotate(core: Core, mut w: Writer) needs { std.sys.Fs } fails { std.sys.I
         let old = std.mem.replace(mut v.active, move next)
         v.frozen.push_linear(move old)
     }
+    check_backlog(core)
 }
 
 /// The WAL file of the next generation, counted in `wal_bytes`: the spare, or a new file.

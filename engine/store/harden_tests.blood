@@ -250,7 +250,7 @@ test "two generations are flushed at once, and a third tick still does its other
             let two = one && waiting(2)
             let c = try run_tick(core)
             // The rows of both count until their segments are visible.
-            let mem = core.view.with { v => view_mem_bytes(v) - v.active.bytes }
+            let mem = core.batch_bytes.with({ n => n.load(.SeqCst) }) - core.view.with({ v => v.active.bytes })
             let rows = core.view.with { v => v.frozen.view_linear()[0].bytes }
             Faults.set(FaultState {})
             let n = a.join_ok() + b.join_ok()
@@ -259,6 +259,49 @@ test "two generations are flushed at once, and a third tick still does its other
         assert first
         assert third is .Ok(t) && t.flushed_generations == 0 && t.deleted_segments == 1
         assert second == 2 && read_stats(core).frozen_generations == 0
+    }
+}
+
+test "rows that a snapshot still holds after their flush count against the memory ceiling" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let core: Core = open_core(olly.engine.Config { memtable_rows: 100, ..test_config() })?
+        defer close_core(move core)
+        let _ = ingest_batch(core, LOGS, rows_of(0, 100, T0, 1))?
+        let held = core.batch_bytes.with { n => n.load(.SeqCst) }
+        assert held > 0 && held == core.view.with { v => v.frozen.view_linear()[0].bytes }
+        let snap = take_snapshot(core, LOGS)
+        let flushed = try run_tick(core)
+        // The view has no row in memory any more, but the snapshot does.
+        let (rows, still) = (read_stats(core).memtable_rows, core.batch_bytes.with { n => n.load(.SeqCst) })
+        snap.release()
+        assert flushed is .Ok(t) && t.flushed_generations == 1 && rows == 0 && still == held
+        assert core.batch_bytes.with { n => n.load(.SeqCst) } == 0
+    }
+}
+
+test "flushes go before queries while more than a quarter of the memory waits for them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let one = {
+            let core: Core = open_core(olly.engine.Config { memtable_rows: 100, ..test_config() })?
+            defer close_core(move core)
+            let _ = ingest_batch(core, LOGS, rows_of(0, 100, T0, 1))?
+            let bytes = core.view.with { v => v.frozen.view_linear()[0].bytes }
+            let _ = run_tick(core)?
+            bytes
+        }
+        // One generation takes a bit less than a quarter.
+        let core: Core = open_core(olly.engine.Config { memtable_rows: 100, max_memory_bytes: one * 9 / 2, ..test_config() })?
+        defer close_core(move core)
+        let waits: Vec<bool> = []
+        for i in 0..2 {
+            let _ = ingest_batch(core, LOGS, rows_of(i * 100, 100, T0, 1))?
+            waits.push(core.gate.is_behind())
+        }
+        while read_stats(core).frozen_generations > 0 {
+            let _ = run_tick(core)?
+            waits.push(core.gate.is_behind())
+        }
+        assert waits == [false, true, false, false]
     }
 }
 

@@ -1,13 +1,35 @@
 namespace olly.core
 
-// Body templates. A token is a maximal run of `is_token_byte` bytes. A variable is always a whole
-// token: one with an ASCII digit, or a word where many words occur (seg/merge.blood). The template is the
-// body with each variable replaced by the byte VAR_MARK. Readers may assume nothing about a variable except
-// that it is a whole token.
-// UTF-8 text never holds VAR_MARK.
+// Body templates. A token is a maximal run of `is_token_byte` bytes. The template is the body with each
+// variable replaced by a mark. There are two kinds of variables:
+//
+//   VAR_MARK    a whole token: one with an ASCII digit, or a word where many words occur (seg/merge.blood).
+//   SPAN_MARK   any bytes, also none (seg/spans.blood).
+//
+// The byte of a template on each side of a mark is a separator, so every token of a body lies in the static text
+// or in one variable as a whole. Readers may assume nothing else about a variable. The pass in this file makes no spans.
+// UTF-8 text holds neither mark.
 
-/// Stands for one variable inside a template.
+/// Stands for a variable of one token inside a template.
 pub const VAR_MARK: u8 = 0xFF
+/// Stands for a variable that may hold separators.
+pub const SPAN_MARK: u8 = 0xFE
+
+@inline
+pub fn is_mark(c: u8) -> bool { c >= SPAN_MARK }
+
+/// Place of the first mark of `t` at or after `at`, or `t.len()`.
+@overflow(wrap)
+pub fn next_mark(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i + 16 <= t.len() {
+        let hits = std.simd.u8x16.in_range(std.simd.u8x16.load(t, i), SPAN_MARK, VAR_MARK).bitmask().to_u64()
+        if hits != 0 { return i + hits.trailing_zeros() }
+        i += 16
+    }
+    while i < t.len() && !is_mark(t[i]) { i += 1 }
+    i
+}
 
 /// `is_token_byte` as a table.
 pub const TOKEN_BYTE: [bool; 256] = token_bytes()
@@ -133,7 +155,7 @@ pub fn each_token(d: [u8], each: (u64, u64) -> ()) {
 /// Copies `src[from..to]` to `dst[at..]`. It writes up to 15 bytes too many, for which `dst` must have room.
 @inline
 @overflow(wrap)
-priv fn copy_wide(mut dst: [u8], at: u64, src: [u8], from: u64, to: u64) {
+pub fn copy_wide(mut dst: [u8], at: u64, src: [u8], from: u64, to: u64) {
     let k = from
     while k < to && k + 16 <= src.len() {
         std.simd.u8x16.store(std.simd.u8x16.load(src, k), mut dst, at + k - from)
@@ -146,11 +168,11 @@ priv fn copy_wide(mut dst: [u8], at: u64, src: [u8], from: u64, to: u64) {
 }
 
 /// Writes the template of `body` to `tmpl` and appends its variables to `vars`. False for a body that holds
-/// VAR_MARK, and then what it wrote means nothing.
+/// a mark, and then what it wrote means nothing.
 @overflow(wrap)
 pub fn split_body(body: [u8], mut m: ByteMap, mut tmpl: Vec<u8>, mut vars: StrList) -> bool {
     let n = body.len()
-    if std.bytes.find_byte(body, 0, n, VAR_MARK) < n { return false }
+    if next_mark(body, 0) < n { return false }
     map_bytes(mut m, body)
     let base = vars.data.len()
     // Neither can take more bytes than the body, but for the room that `copy_wide` needs.
@@ -183,13 +205,13 @@ pub fn split_body(body: [u8], mut m: ByteMap, mut tmpl: Vec<u8>, mut vars: StrLi
 
 /// Number of variables in a template.
 @inline
-pub fn marks_in(t: [u8]) -> u64 { std.bytes.count_byte(t, VAR_MARK) }
+pub fn marks_in(t: [u8]) -> u64 { std.bytes.count_byte(t, VAR_MARK) + std.bytes.count_byte(t, SPAN_MARK) }
 
 /// Appends template `t` with its marks replaced by the variables from `v` on, and moves `v` past them.
 pub fn fill_template(t: [u8], vars: StrList, mut v: u64, mut out: Vec<u8>) {
     let from: u64 = 0
     loop {
-        let mark = std.bytes.find_byte(t, from, t.len(), VAR_MARK)
+        let mark = next_mark(t, from)
         out.push_bytes(t[from..mark])
         if mark == t.len() { return }
         out.push_bytes(vars.entry(v))

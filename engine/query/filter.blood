@@ -239,7 +239,7 @@ priv fn range_verdict(op: olly.core.Op, lo: Ordering, hi: Ordering) -> u8 {
 // ---- evaluation ----
 
 /// Clears the bits of `sel` for the rows that fail `f`. Rows already cleared may be skipped.
-priv fn narrow(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+priv fn narrow(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     if !any_bit(sel) { return }
     match f {
         .True => ()
@@ -272,7 +272,7 @@ priv fn leaf_field(f: olly.core.Filter) -> olly.core.Field {
     }
 }
 
-priv fn narrow_leaf(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+priv fn narrow_leaf(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rows = seg.meta.groups[rg].rows
     let known = verdict(f, q, pats, seg, rg, mut no_evidence())
     if known == ALL { return }
@@ -289,7 +289,7 @@ priv fn narrow_leaf(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patt
 }
 
 /// Sets `out` to the rows whose value in column `p` passes the leaf `f`. Rows outside `sel` may be wrong.
-priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, p: Part, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, p: Part, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rows = seg.meta.groups[rg].rows
     let .Some(c) = seg.chunk(rg, p.col) else {
         clear_bits(mut out, rows)
@@ -331,14 +331,11 @@ priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Se
             bool_hits(f, s.bools[at].data, rows, mut out)
         }
         olly.core.T_STR => {
-            let at = if p.col == olly.seg.C_BODY { need_text(mut s, seg, rg)? } else { need_str(mut s, seg, rg, p.col)? }
+            let at = need_str(mut s, seg, rg, p.col)?
             str_hits(f, pats, s.strs[at].data, rows, sel, mut out)
         }
         K_BODY => body_hits(f, pats, seg, rg, sel, mut s, mut out)?
-        K_TRACE => {
-            need_trace(mut s, seg, rg)?
-            trace_hits(f, s.trace, rows, mut out)
-        }
+        K_TRACE => trace_hits(f, seg, rg, mut s, mut out)?
         _ => {
             let at = need_id(mut s, seg, rg, p.col)?
             id_hits(f, s.ids[at].data, rows, mut out)
@@ -487,17 +484,13 @@ priv fn str_hits(f: olly.core.Filter, pats: olly.api.Patterns, c: olly.seg.StrCo
     }
 }
 
-priv fn trace_hits(f: olly.core.Filter, c: olly.seg.TraceCol, rows: u64, mut out: Vec<u64>) {
-    clear_bits(mut out, rows)
+priv fn trace_hits(f: olly.core.Filter, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    clear_bits(mut out, seg.meta.groups[rg].rows)
     let .IdEq { id, .. } = f else { return }
     if id.len() != 16 { return }
-    for e in 0..c.dict_len() {
-        if c.dict.view_range(e * 16, e * 16 + 16).eq(id) {
-            let want = e.to_u32()
-            let ids = c.ids.view_of()
-            bits_where(rows, mut out) { i => ids[i] == want }
-            return
-        }
+    seg.find_trace_rows(rg, id, mut s.sc, mut out) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
     }
 }
 
@@ -511,7 +504,7 @@ priv fn id_hits(f: olly.core.Filter, c: olly.seg.IdCol, rows: u64, mut out: Vec<
     and_bits(mut out, c.present)
 }
 
-/// A string filter on template-encoded bodies. Reads the variables only when the templates do not decide.
+/// A string filter on bodies. Reads the variables only when the templates do not decide.
 priv fn body_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rows = seg.meta.groups[rg].rows
     clear_bits(mut out, rows)
@@ -525,28 +518,74 @@ priv fn body_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Se
     if !cls.any({ c => c != NO_ROW }) { return }
     need_ids_below(mut s, seg, rg, cls.len())?
     if cls.any({ c => c == EVERY_ROW }) { class_bits(s.body.ids, cls, EVERY_ROW, mut out) }
-    if cls.any({ c => c == SEARCH }) {
-        // The last class is that of a missing body.
-        let open: Vec<bool> = [c == SEARCH for c in cls[..cls.len() - 1]]
-        seg.search_vars(rg, s.body.ids, open, n.text, mut s.sc, { list, mut hits => find_vars(n, list, mut hits) }, mut out) catch {
-            std.sys.IoError { path, kind } => fail io_error(path, kind)
-            olly.seg.SegError { msg } => fail damaged(msg)
-        }
-    }
-    if cls.any({ c => c == REBUILD }) { rebuild_hits(f, pats, seg, rg, cls, sel, mut s, mut out)? }
+    let rebuild = cls.any({ c => c == REBUILD })
+    if rebuild { need_templates(mut s, seg, rg)? }
+    // The last class is that of a missing body.
+    let open: Vec<bool> = Vec.from_fn(cls.len() - 1) { e => cls[e] == SEARCH || (cls[e] == REBUILD && n.inside && has_span(s.body.templates.entry(e))) }
+    search_rows(seg, rg, n.text, n.ci, n.whole, open, mut s, mut out)?
+    if rebuild { rebuild_hits(f, n, pats, seg, rg, cls, sel, mut s, mut out)? }
 }
 
-priv fn rebuild_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, cls: [u8], sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+/// Sets the rows that have a variable with `text` inside, in the templates that are `open`. In a batch other templates count too.
+priv fn search_rows(seg: olly.seg.Segment, rg: u64, text: [u8], ci: bool, whole: bool, open: Vec<bool>, mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    if !open.any({ x => x }) { return }
+    let find = finder(text, ci)
+    seg.search_vars(rg, s.body.ids, open, text, mut s.sc, { list, mut hits => find_vars(find, whole, list, mut hits) }, mut out) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+/// The bodies of template `e` of `templates`, see `Segment.count_whole`, that the search `f` finds.
+priv fn count_whole(f: olly.core.Filter, seg: olly.seg.Segment, rg: u64, templates: u64, e: u64, mut s: Scan) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let n = prepare(f)
+    let find = finder(n.text, n.ci)
+    seg.count_whole(rg, templates, e, n.text, mut s.sc) { list, mut hits => find_vars(find, n.whole, list, mut hits) } catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+        olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+/// Rows that are rebuilt without a search for a piece of the needle first.
+priv const FEW_REBUILT: u64 = 64
+
+/// Sets the rows of `REBUILD` templates that pass `f`. Skips those that are set already.
+priv fn rebuild_hits(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, cls: [u8], sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rows: Vec<u32> = []
     for i in 0..s.body.ids.len() {
-        if cls[s.body.ids[i].to_u64()] == REBUILD && olly.seg.bit(sel, i) { rows.push(i.to_u32()) }
+        if cls[s.body.ids[i].to_u64()] == REBUILD && olly.seg.bit(sel, i) && !olly.seg.bit(out, i) { rows.push(i.to_u32()) }
     }
+    if rows.len() > FEW_REBUILT { drop_rows(n, seg, rg, cls, mut s, mut rows)? }
     if rows.len() == 0 { return }
-    need_templates(mut s, seg, rg)?
     seg.rebuild(rg, s.body.templates, s.body.ids, rows, mut s.sc) { k, text =>
         if str_holds(f, pats, text) { set_one(mut out, rows[k].to_u64()) }
     } catch {
         std.sys.IoError { path, kind } => fail io_error(path, kind)
         olly.seg.SegError { msg } => fail damaged(msg)
+    }
+}
+
+/// Drops the rows that cannot match: a piece of the needle is neither in the static text of their template nor in a variable.
+priv fn drop_rows(n: Needle, seg: olly.seg.Segment, rg: u64, cls: [u8], mut s: Scan, mut rows: Vec<u32>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+    // The piece that each template lacks in its static text: the longest, because it is the rarest.
+    let none = n.pieces.len()
+    let lacks: Vec<u64> = Vec.filled(cls.len(), none)
+    for e in 0..cls.len() {
+        if cls[e] != REBUILD { continue }
+        let held = held_by(n, s.body.templates.entry(e))
+        for i in 0..none {
+            if (held >> i.to_u32()) & 1 == 0 && (lacks[e] == none || n.pieces[i].text.len() > n.pieces[lacks[e]].text.len()) { lacks[e] = i }
+        }
+    }
+    let hits: Vec<Vec<u64>> = Vec.from_fn(none) { _ => [] }
+    for i in 0..none {
+        let open: Vec<bool> = Vec.from_fn(cls.len() - 1) { e => lacks[e] == i }
+        if !open.any({ x => x }) { continue }
+        clear_bits(mut hits[i], s.body.ids.len())
+        search_rows(seg, rg, n.pieces[i].text, true, n.pieces[i].whole, open, mut s, mut hits[i])?
+    }
+    rows.retain { r =>
+        let i = lacks[s.body.ids[r.to_u64()].to_u64()]
+        i == none || olly.seg.bit(hits[i], r.to_u64())
     }
 }

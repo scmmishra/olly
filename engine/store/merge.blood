@@ -80,7 +80,7 @@ priv fn merge_run(core: Core, move run: Run) needs { std.sys.Fs } {
         rows.release()
     }
     batches_release(move batches)
-    let merged = batch_new(olly.seg.NewBatch.of(signal, rb.finish()), first_seq)
+    let merged = batch_new(olly.seg.NewBatch.of(signal, rb.finish()), first_seq, core.batch_bytes)
     let old = core.view.with { mut v => replace_run(mut v.active, gen, first_seq, n, move merged) }
     batches_release(move old)
 }
@@ -101,5 +101,7 @@ priv fn replace_run(mut g: MemGen, gen: u64, first_seq: u64, n: u64, move merged
     for _ in 1..n {
         if (try g.batches.remove(at + 1)).ok() is .Some(b) { out.push_linear(move b) }
     }
+    g.bytes += g.batches[at].bytes
+    for b in out.view_linear() { g.bytes -= b.bytes }
     out
 }

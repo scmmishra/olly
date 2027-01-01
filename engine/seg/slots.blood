@@ -3,13 +3,13 @@ namespace olly.seg
 // Variables of templates on disk ("vars"). In memory they are a list in row order and then in text
 // order. On disk they are grouped into streams of values that look alike, because zstd then finds
 // more. A variable has two contexts. The long one is the text around its place in the template: LONG
-// bytes before it, where olly.core.VAR_MARK stands for an earlier variable, and one byte after it. The short one
+// bytes before it, where the mark stands for an earlier variable, and one byte after it. The short one
 // is one byte on each side. Different templates share contexts, so this works for texts whose words
-// give a template to nearly every row.
+// give a template to nearly every row. Variables of one token and spans (olly.core.SPAN_MARK) never share one.
 //
 // A long context with at least MIN_STREAM variables in the row group has a stream of its own. The
 // variables that are left are grouped by their short context in the same way, and the rest share the
-// last stream. A stream holds its variables in row order, and the streams are ordered by their form. Only
+// last stream, or for spans the one after it. The template of whole bodies always has a stream of its own. A stream holds its variables in row order, and the streams are ordered by their form. Only
 // the writer knows about contexts. The file says which stream every variable place of every template takes
 // its values from:
 //
@@ -21,16 +21,19 @@ namespace olly.seg
 //
 // The kind of a stream says how its bytes are laid out, and what it can hold, so that a search skips most
 // streams without a look at them: form + longest * 2^8 + letters * 2^16. `longest` is the length of the longest
-// value, at most 255. `letters` has bit 0 to 25 for the letters a to z that may occur, in either case, and
-// bit 26 for any other byte that is not a digit.
+// value, at most 255. `letters` has bit 0 to 25 for the letters a to z that may occur, in either case,
+// bit 26 for any other byte that is not a digit, and bit 27 for a separator.
 //
-//   FORM_TEXT      list(n)
+//   FORM_TEXT      filter, list(n)
 //   FORM_DECIMAL   ints(n), at least one byte wide. Values are decimal numbers without a leading zero.
 //   FORM_HEX       longest / 2 planes of n bytes: every first byte, then every second, ...
 //                  Every value has `longest` lowercase hex digits.
-//   FORM_WORDS     k: u8, list(k) of at most MAX_WORD bytes each, then n index bytes
+//   FORM_WORDS     k: u16, filter, list(k) of at most MAX_WORD bytes each, then n index bytes, and for k > 256 the n
+//                  high bytes of the indexes
 //   FORM_FIXED     `longest` planes of n bytes: every first byte, then every second, ...
 //   FORM_PREFIXED  len: u8 and the prefix, then as FORM_DECIMAL. Every value is the prefix and a number.
+// A filter is b: u8 and 2^b bytes, or only b = NO_FILTER when it would not pay. It is a Bloom filter with one probe over every
+// three bytes in a row of the values, in small letters. A search that finds a part of its needle missing skips the stream.
 // Each form takes at least one byte per variable, so a chunk can not claim more variables than bytes.
 
 priv const LONG: u64 = 6
@@ -47,10 +50,12 @@ priv const FORM_PREFIXED: u8 = 5
 priv const HEX_LETTERS: u64 = 0x3F
 
 /// A stream with at most MAX_WORDS distinct values that repeat MIN_REPEATS times on average is stored as words.
-priv const MAX_WORDS: u64 = 255
+priv const MAX_WORDS: u64 = 4096
 priv const MIN_REPEATS: u64 = 4
+/// Different values after which a stream is given up when less than half of its values so far came again.
+priv const TRY_WORDS: u64 = 1024
 /// Bounds what a small damaged chunk can expand to.
-priv const MAX_WORD: u64 = 64
+priv const MAX_WORD: u64 = 512
 /// Longer values of one length are kept as text, where zstd can find a repeated one as a whole.
 priv const MAX_FIXED: u64 = 8
 
@@ -62,6 +67,8 @@ priv struct SlotPlan {
     stream: Vec<u32>
     /// Index of the first variable of each stream when all streams are put in a row, plus one end entry.
     start: Vec<u64>
+    /// Whether each stream holds spans.
+    spans: Vec<bool>
     /// Rows per template.
     uses: Vec<u64>
     /// Short context of each slot.
@@ -73,11 +80,15 @@ priv struct SlotPlan {
 }
 
 priv fn plan_new() -> SlotPlan {
-    SlotPlan { first_slot: [], stream: [], start: [], uses: [], short: [], keys: [], counts: [], table: [] }
+    SlotPlan { first_slot: [], stream: [], start: [], spans: [], uses: [], short: [], keys: [], counts: [], table: [] }
 }
 
 /// Marks a key as one of a long context, so it differs from every short one.
 priv const LONG_KEY: u64 = 1u64 << 56
+/// Marks a key as one of a span.
+priv const SPAN_KEY: u64 = 1u64 << 57
+/// The key of the variable of `WHOLE` (spans.blood), which has a stream of its own however few there are.
+priv const WHOLE_KEY: u64 = 1u64 << 58 | SPAN_KEY
 
 /// The last LONG bytes of a run of bytes, the newest in the lowest place.
 priv const LONG_MASK: u64 = (1u64 << (LONG * 8)) - 1
@@ -94,7 +105,7 @@ priv fn plan_slots(mut p: SlotPlan, templates: olly.core.StrList, ids: [u32]) {
     p.counts.clear()
     olly.core.fill_all(mut p.uses, n + 1, 0u64)
     for e in ids { p.uses[e.to_u64()] += 1 }
-    let marks = std.bytes.count_byte(templates.data, olly.core.VAR_MARK)
+    let marks = olly.core.marks_in(templates.data)
     let size: u64 = 64
     while size < marks * 4 { size *= 2 }
     olly.core.fill_all(mut p.table, size, 0u32)
@@ -104,11 +115,12 @@ priv fn plan_slots(mut p: SlotPlan, templates: olly.core.StrList, ids: [u32]) {
         // The bytes before `at`, the newest in the lowest place.
         let before: u64 = 0
         for at in 0..t.len() {
-            if t[at] == olly.core.VAR_MARK {
+            if olly.core.is_mark(t[at]) {
                 // Two variables never touch, so olly.core.VAR_MARK can stand for the end of the template.
                 let after = (if at + 1 < t.len() { t[at + 1] } else { olly.core.VAR_MARK }).to_u64()
-                let c = context_number(mut p, ((before & LONG_MASK) << 8) | after | LONG_KEY)
-                p.short.push(((before & 255) << 8) | after)
+                let kind = if t[at] == olly.core.SPAN_MARK { SPAN_KEY } else { 0 }
+                let c = context_number(mut p, if t.eq(WHOLE) { WHOLE_KEY } else { ((before & LONG_MASK) << 8) | after | LONG_KEY | kind })
+                p.short.push(((before & 255) << 8) | after | kind)
                 p.stream.push(c.to_u32())
                 p.counts[c] += p.uses[e]
             }
@@ -125,15 +137,19 @@ priv fn regroup_rare(mut p: SlotPlan, templates: u64) {
     let long = p.counts.len()
     for e in 0..templates {
         for k in p.first_slot[e].to_u64()..p.first_slot[e + 1].to_u64() {
-            if p.counts[p.stream[k].to_u64()] >= MIN_STREAM { continue }
+            if own_stream(p, p.stream[k].to_u64()) { continue }
             let c = context_number(mut p, p.short[k])
             p.stream[k] = c.to_u32()
             p.counts[c] += p.uses[e]
         }
     }
     // Their slots have moved.
-    for c in 0..long { if p.counts[c] < MIN_STREAM { p.counts[c] = 0 } }
+    for c in 0..long { if !own_stream(p, c) { p.counts[c] = 0 } }
 }
+
+/// Whether the variables of context `c` have a stream of their own.
+@inline
+priv fn own_stream(p: SlotPlan, c: u64) -> bool { p.counts[c] >= MIN_STREAM || (p.keys[c] == WHOLE_KEY && p.counts[c] > 0) }
 
 /// Number of the context `key` in order of first use.
 @overflow(wrap)
@@ -155,22 +171,41 @@ priv fn context_number(mut p: SlotPlan, key: u64) -> u64 {
 /// Turns context numbers into stream numbers and lays out the streams. No stream is empty.
 priv fn number_streams(mut p: SlotPlan) {
     p.start.clear()
+    p.spans.clear()
     let total: u64 = 0
-    let rest: u64 = 0
-    // `keys` is no longer needed as such: it now maps a context to its stream.
+    // Variables that share the last streams: those of one token, and spans.
+    let rest: [u64; 2] = [0; 2]
     for c in 0..p.counts.len() {
-        p.keys[c] = std.u64.MAX
-        if p.counts[c] < MIN_STREAM {
-            rest += p.counts[c]
+        let span = p.keys[c] & SPAN_KEY != 0
+        if !own_stream(p, c) {
+            rest[if span { 1 } else { 0 }] += p.counts[c]
             continue
         }
-        p.keys[c] = p.start.len()
         p.start.push(total)
+        p.spans.push(span)
         total += p.counts[c]
     }
-    let last = p.start.len()
+    let shared: [u64; 2] = [0; 2]
+    for k in 0u64..2 {
+        shared[k] = p.start.len()
+        if rest[k] == 0 { continue }
+        p.start.push(total)
+        p.spans.push(k == 1)
+        total += rest[k]
+    }
     p.start.push(total)
-    if rest > 0 { p.start.push(total + rest) }
+    // `keys` is no longer needed as such: it now maps a context to its stream.
+    let next: u64 = 0
+    for c in 0..p.counts.len() {
+        if own_stream(p, c) {
+            p.keys[c] = next
+            next += 1
+        } else {
+            p.keys[c] = shared[if p.keys[c] & SPAN_KEY != 0 { 1 } else { 0 }]
+        }
+    }
+    // A template without rows may point past the last stream.
+    let last = std.num.max(p.spans.len(), 1) - 1
     for k in 0..p.stream.len() { p.stream[k] = std.num.min(p.keys[p.stream[k].to_u64()], last).to_u32() }
 }
 
@@ -205,7 +240,7 @@ priv fn put_vars(mut out: Vec<u8>, vars: olly.core.StrList, p: SlotPlan, ids: [u
     for s in 0..k {
         let one: Vec<u8> = []
         let inner: Vec<Cut> = []
-        kinds.push(put_stream(mut one, vars, order[p.start[s]..p.start[s + 1]], mut nums, mut words, mut inner))
+        kinds.push(put_stream(mut one, vars, order[p.start[s]..p.start[s + 1]], p.spans[s], mut nums, mut words, mut inner))
         made.push(one)
         made_cuts.push(inner)
     }
@@ -267,30 +302,33 @@ priv fn may_hold(kind: u64, len: u64, letters: u64) -> bool {
     (kind >> 16) & letters == letters && (len <= longest_of(kind) || longest_of(kind) == 255)
 }
 
-/// Appends one stream and returns its kind.
-priv fn put_stream(mut out: Vec<u8>, vars: olly.core.StrList, order: [u32], mut nums: Vec<u64>, mut words: olly.core.Interner, mut cuts: Vec<Cut>) -> u64 {
+/// Appends one stream and returns its kind. Spans are words or text.
+priv fn put_stream(mut out: Vec<u8>, vars: olly.core.StrList, order: [u32], spans: bool, mut nums: Vec<u64>, mut words: olly.core.Interner, mut cuts: Vec<Cut>) -> u64 {
     cuts.push(Cut { at: out.len(), unit: 0 })
     let longest: u64 = 0
     for v in order { longest = std.num.max(longest, vars.entry(v.to_u64()).len()) }
-    let chars = hex_chars(vars, order)
+    let chars = if spans { 0 } else { hex_chars(vars, order) }
     // Short digit runs are smaller as numbers, long ones of one length are more likely ids.
-    if chars < 8 && all_decimal(vars, order, 0, mut nums) {
+    if !spans && chars < 8 && all_decimal(vars, order, 0, mut nums) {
         put_decimals(mut out, nums, mut cuts)
         return kind_of(FORM_DECIMAL, longest, 0)
     }
-    if find_words(vars, order, mut words, mut nums) {
-        out.push_byte(words.list.len().to_u8())
+    if longest <= MAX_WORD && find_words(vars, order, mut words, mut nums) {
+        out.push_u16_le(words.list.len().to_u16())
+        put_filter(mut out, words.list, Vec.from_fn(words.list.len()) { e => e.to_u32() })
         let lens: Vec<u64> = []
         put_list(mut out, words.list, mut lens, mut cuts)
-        cuts.push(Cut { at: out.len(), unit: FRAME_ROWS })
-        for x in nums { out.push_byte(x.to_u8()) }
+        for k in 0..word_planes(words.list.len()) {
+            cuts.push(Cut { at: out.len(), unit: FRAME_ROWS })
+            for x in nums { out.push_byte((x >> (k * 8)).to_u8()) }
+        }
         return kind_of(FORM_WORDS, longest, letters_in(words.list.data))
     }
     if chars > 0 {
         put_hex(mut out, vars, order, chars / 2, mut cuts)
         return kind_of(FORM_HEX, chars, HEX_LETTERS)
     }
-    let stem = shared_stem(vars, order)
+    let stem = if spans { 0 } else { shared_stem(vars, order) }
     if stem > 0 && all_decimal(vars, order, stem, mut nums) {
         let prefix = vars.entry(order[0].to_u64())[..stem]
         out.push_byte(stem.to_u8())
@@ -300,7 +338,7 @@ priv fn put_stream(mut out: Vec<u8>, vars: olly.core.StrList, order: [u32], mut 
     }
     let letters: u64 = 0
     for v in order { letters |= letters_in(vars.entry(v.to_u64())) }
-    let len = fixed_len(vars, order)
+    let len = if spans { 0 } else { fixed_len(vars, order) }
     if len > 0 {
         for k in 0..len {
             cuts.push(Cut { at: out.len(), unit: FRAME_ROWS })
@@ -310,10 +348,91 @@ priv fn put_stream(mut out: Vec<u8>, vars: olly.core.StrList, order: [u32], mut 
     }
     nums.clear()
     for v in order { nums.push(vars.entry(v.to_u64()).len()) }
+    put_filter(mut out, vars, order)
+    cuts.push(Cut { at: out.len(), unit: 0 })
     put_lens(mut out, nums, mut cuts)
     cuts.push(Cut { at: out.len(), unit: FRAME_TEXT })
     for v in order { out.push_bytes(vars.entry(v.to_u64())) }
     kind_of(FORM_TEXT, longest, letters)
+}
+
+/// Index bytes of a variable in a stream of `words` words.
+@inline
+priv fn word_planes(words: u64) -> u64 { if words > 256 { 2 } else { 1 } }
+
+// ---- the filter of a stream ----
+
+priv const NO_FILTER: u8 = 255
+/// Values with fewer bytes together are searched without a filter.
+priv const MIN_FILTERED: u64 = 4096
+/// A filter takes at most this part of the bytes of the values.
+priv const FILTER_SHARE: u64 = 16
+/// A filter grows while more than one in FILTER_SPARSE of its bits would be set, up to MAX_FILTER_BITS.
+priv const FILTER_SPARSE: u64 = 4
+priv const MAX_FILTER_BITS: u64 = 131_072
+
+/// The bit of three bytes in a filter of any size: its low bits count.
+@inline
+@overflow(wrap)
+priv fn filter_hash(t: u32) -> u64 { (t.to_u64() * 0x9E37_79B9_7F4A_7C15) >> 40 }
+
+/// Appends the filter of the values `order` of `vars`.
+@overflow(wrap)
+priv fn put_filter(mut out: Vec<u8>, vars: olly.core.StrList, order: [u32]) {
+    let bytes: u64 = 0
+    for v in order { bytes += vars.entry(v.to_u64()).len() }
+    if bytes < MIN_FILTERED {
+        out.push_byte(NO_FILTER)
+        return
+    }
+    let bits: Vec<u64> = Vec.filled(MAX_FILTER_BITS / 64, 0u64)
+    for v in order {
+        let s = vars.entry(v.to_u64())
+        let t: u32 = 0
+        for i in 0..s.len() {
+            t = (t >> 8) | (olly.core.ascii_lower(s[i]).to_u32() << 16)
+            if i >= 2 { set_bit(mut bits, filter_hash(t) & (MAX_FILTER_BITS - 1)) }
+        }
+    }
+    let ones: u64 = 0
+    for w in bits { ones += w.popcount() }
+    // A filter of half the size has the bits of both halves.
+    while bits.len() > 1 {
+        let half = bits.len() / 2
+        let both: u64 = 0
+        for i in 0..half { both += (bits[i] | bits[half + i]).popcount() }
+        if both * FILTER_SPARSE > half * 64 { break }
+        for i in 0..half { bits[i] |= bits[half + i] }
+        bits.truncate(half)
+        ones = both
+    }
+    let size = bits.len() * 8
+    if ones * 2 > size * 8 || size * FILTER_SHARE > bytes {
+        out.push_byte(NO_FILTER)
+        return
+    }
+    out.push_byte(size.trailing_zeros().to_u8())
+    put_words(mut out, bits)
+}
+
+/// Bytes of a filter after its size byte.
+priv fn filter_len(size: u8) -> u64 fails { SegError } {
+    if size == NO_FILTER { return 0 }
+    if size < 3 || size > 14 { fail bad("impossible filter") }
+    1u64 << size.to_u64()
+}
+
+/// False when a stream whose filter starts at raw offset `at` holds no value with `needle` inside. Moves `at` past the filter.
+priv fn filter_passes(mut z: Lazy, mut at: u64, needle: [u8]) -> bool fails { SegError } {
+    let n = filter_len(lazy_u8(mut z, mut at)?)?
+    if n == 0 { return true }
+    let d = lazy_get(mut z, at, n)?
+    at += n
+    for i in 2..std.num.max(needle.len(), 2) {
+        let h = filter_hash(trigram_of(needle, i - 2)) & (n * 8 - 1)
+        if (d[h / 8] >> (h % 8).to_u8()) & 1 == 0 { return false }
+    }
+    true
 }
 
 @overflow(wrap)
@@ -347,15 +466,24 @@ priv const MAX_STEM: u64 = 64
 /// The letters of `s` as in the kind of a stream.
 @inline
 priv fn letters_in(s: [u8]) -> u64 {
-    let mask: u64 = 0
-    for c in s {
-        let low = olly.core.ascii_lower(c)
-        if low >= 'a' && low <= 'z' { mask |= 1u64 << (low - 'a').to_u64() } else if !is_digit(c) { mask |= OTHER_LETTER }
-    }
-    mask
+    let mask: u32 = 0
+    for c in s { mask |= LETTER_BIT[c.to_u64()] }
+    mask.to_u64()
 }
 
-priv const OTHER_LETTER: u64 = 0x400_0000
+priv const LETTER_BIT: [u32; 256] = letter_bits()
+
+priv fn letter_bits() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    for i in 0u32..256 {
+        let c = i.to_u8()
+        let low = olly.core.ascii_lower(c)
+        let bit: u32 = if low >= 'a' && low <= 'z' { 1u32 << (low - 'a').to_u32() } else if is_digit(c) { 0 } else { 1u32 << 26 }
+        if !olly.core.is_token_byte(c) { bit |= 1u32 << 27 }
+        t[i.to_u64()] = bit
+    }
+    t
+}
 
 /// The common length of the variables, or 0 when they differ in length or are longer than MAX_FIXED.
 priv fn fixed_len(vars: olly.core.StrList, order: [u32]) -> u64 {
@@ -369,13 +497,14 @@ priv fn fixed_len(vars: olly.core.StrList, order: [u32]) -> u64 {
 /// stream does not suit FORM_WORDS.
 priv fn find_words(vars: olly.core.StrList, order: [u32], mut words: olly.core.Interner, mut at: Vec<u64>) -> bool {
     let most = std.num.min(MAX_WORDS, order.len() / MIN_REPEATS)
-    olly.core.interner_reset(mut words, most + 1)
+    olly.core.interner_reset(mut words, std.num.min(most, 256) + 1)
     at.clear()
     for v in order {
         let x = vars.entry(v.to_u64())
-        if x.len() > MAX_WORD { return false }
         at.push(olly.core.intern(mut words, x))
-        if words.list.len() > most { return false }
+        let n = words.list.len()
+        // A stream that starts with so many different values will not repeat enough.
+        if n > most || (n == TRY_WORDS && at.len() < TRY_WORDS * 2) { return false }
     }
     true
 }
@@ -486,7 +615,7 @@ priv fn read_slots(d: [u8], templates: u64, from: u64, mut s: Slots) fails { Seg
     let from_streams = at
     let _ = ints_head(d, mut at, m)?
     let k = take_u32(d, mut at)?
-    if k > m { fail bad("more streams than variable places") }
+    if k > m || (k == 0 && m > 0) { fail bad("the streams do not match the variable places") }
     at = from_streams
     get_u32s(d, mut at, m, std.num.max(k, 1) - 1, mut s.stream)?
     let _ = take_u32(d, mut at)?
@@ -560,24 +689,39 @@ priv fn lazy_slots(mut z: Lazy, from: u64, templates: u64, mut p: Slots) fails {
     read_slots(lazy_get(mut z, at, n)?, templates, at + n, mut p)?
 }
 
+/// The streams of open templates that can hold `needle`. `open` has an entry per template.
+priv fn streams_with(p: Slots, open: [bool], needle: [u8]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(p.count.len(), false)
+    let letters = letters_in(needle)
+    for e in 0..open.len() {
+        if !open[e] { continue }
+        for k in p.first[e]..p.first[e + 1] {
+            let s = p.stream[k.to_u64()].to_u64()
+            out[s] = may_hold(p.kind[s], needle.len(), letters)
+        }
+    }
+    out
+}
+
+/// The raw bytes of these streams.
+priv fn stream_ranges(p: Slots, wanted: [bool]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for s in 0..wanted.len() { if wanted[s] { out.push((p.at[s], p.at[s + 1])) } }
+    out
+}
+
 /// Marks in `out` the texts that have a variable which `find` marks. `find` gets the variables of one stream, or
 /// the different words of a stream of words, and sets the bits of those that match. `open` has an entry per
 /// template. Only the streams of open templates whose kind can hold `needle` are decoded.
-priv fn search_vars(mut z: Lazy, ids: [u32], open: [bool], needle: [u8], mut p: Slots, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
-    lazy_slots(mut z, 0, open.len(), mut p)?
+/// `p` is the head, and `wanted` comes from `streams_with`.
+priv fn search_vars(mut z: Lazy, ids: [u32], open: [bool], needle: [u8], p: Slots, wanted: [bool], find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
     let count = p.count.len()
-    let wanted: Vec<bool> = Vec.filled(count, false)
-    for e in 0..open.len() {
-        if !open[e] { continue }
-        for k in p.first[e]..p.first[e + 1] { wanted[p.stream[k.to_u64()].to_u64()] = true }
-    }
     let hits: Vec<Vec<u64>> = Vec.from_fn(count) { _ => [] }
-    let letters = letters_in(needle)
     let digits = needle.any({ c => is_digit(c) })
     let some = false
     for s in 0..count {
-        if !wanted[s] || !may_hold(p.kind[s], needle.len(), letters) { continue }
-        find_in_stream(mut z, p, s, digits, find, mut hits[s])?
+        if !wanted[s] { continue }
+        find_in_stream(mut z, p, s, needle, digits, find, mut hits[s])?
         some = some || hits[s].len() > 0
     }
     if !some { return }
@@ -592,6 +736,15 @@ priv fn search_vars(mut z: Lazy, ids: [u32], open: [bool], needle: [u8], mut p: 
     }
     first.push(slots.len().to_u32())
     mark_texts(p, ids, slots, first, hits, mut out)?
+}
+
+/// How many variables of stream `s` match, see `search_vars`.
+priv fn count_in_stream(mut z: Lazy, p: Slots, s: u64, needle: [u8], find: (olly.core.StrList, mut Vec<u64>) -> ()) -> u64 fails { SegError } {
+    let hits: Vec<u64> = []
+    find_in_stream(mut z, p, s, needle, needle.any({ c => is_digit(c) }), find, mut hits)?
+    let n: u64 = 0
+    for w in hits { n += w.popcount() }
+    n
 }
 
 /// Sets the bit of every text that has a variable set in `hits`. Text `i` with template `e` takes a variable from
@@ -621,7 +774,7 @@ priv fn mark_texts(p: Slots, ids: [u32], slots: [u32], first: [u32], hits: Vec<V
 
 /// Fills `out` with the matching variables of stream `s`. Leaves it empty without a match. `digits` says whether
 /// the needle holds a digit.
-priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, digits: bool, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
+priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, needle: [u8], digits: bool, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
     let n = p.count[s]
     let form = form_of(p.kind[s])
     let vals = olly.core.StrList.new()
@@ -641,9 +794,10 @@ priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, digits: bool, find: (olly.
         olly.core.list_clear(mut vals)
     }
     if form == FORM_WORDS {
-        find_in_words(mut z, p.at[s], n, find, mut out)?
+        find_in_words(mut z, p.at[s], n, needle, find, mut out)?
         return
     }
+    if form == FORM_TEXT && !filter_passes(mut z, mut p.at[s].clone(), needle)? { return }
     let at: u64 = 0
     get_stream(lazy_get(mut z, p.at[s], p.at[s + 1] - p.at[s])?, mut at, n, p.kind[s], mut vals)?
     find(vals, mut out)
@@ -651,23 +805,22 @@ priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, digits: bool, find: (olly.
 }
 
 /// The part of `find_in_stream` for the stream of words at raw offset `from`.
-priv fn find_in_words(mut z: Lazy, from: u64, n: u64, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
+priv fn find_in_words(mut z: Lazy, from: u64, n: u64, needle: [u8], find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
     let at = from
-    let k = lazy_u8(mut z, mut at)?.to_u64()
+    let k = word_count(mut z, mut at)?
+    if !filter_passes(mut z, mut at, needle)? { return }
     let l = pick_list(mut z, at, k)?
     let words = olly.core.StrList.new()
-    for e in 0..k {
-        let (to, len) = list_at(mut z, mut l, e)?
-        olly.core.list_push(mut words, lazy_get(mut z, to, len)?)
-    }
+    list_all(mut z, l, mut words)?
     let good: Vec<u64> = []
     find(words, mut good)
     if good.all({ w => w == 0 }) { return }
-    let d = lazy_get(mut z, list_end(mut z, mut l)?, n)?
+    let wide = word_planes(k) == 2
+    let d = lazy_get(mut z, list_end(mut z, l)?, n * word_planes(k))?
     let some = false
     olly.core.fill_all(mut out, words_for(n), 0u64)
     for i in 0..n {
-        let e = d[i].to_u64()
+        let e = d[i].to_u64() | (if wide { d[n + i].to_u64() << 8 } else { 0 })
         if e >= k { fail bad("word index out of range") }
         if bit(good, e) {
             set_bit(mut out, i)
@@ -675,6 +828,14 @@ priv fn find_in_words(mut z: Lazy, from: u64, n: u64, find: (olly.core.StrList, 
         }
     }
     if !some { out.clear() }
+}
+
+/// Reads the number of words of a stream of words.
+priv fn word_count(mut z: Lazy, mut at: u64) -> u64 fails { SegError } {
+    at += 2
+    let k = std.bytes.load_u16_le(lazy_get(mut z, at - 2, 2)?, 0).to_u64()
+    if k > MAX_WORDS { fail bad("too many words") }
+    k
 }
 
 /// Bytes per value of a stream of planes.
@@ -691,6 +852,8 @@ priv fn get_stream(d: [u8], mut at: u64, n: u64, kind: u64, mut out: olly.core.S
     match form_of(kind) {
         FORM_TEXT => {
             let part = olly.core.StrList.new()
+            let size = take_u8(d, mut at)?
+            let _ = take(d, mut at, filter_len(size)?)?
             get_list(d, mut at, n, mut part)?
             let base = out.data.len()
             check_list_size(base + part.data.len())?
@@ -724,17 +887,24 @@ priv fn check_list_size(bytes: u64) fails { SegError } {
 priv fn get_words_form(d: [u8], mut at: u64, n: u64, mut out: olly.core.StrList) fails { SegError } {
     let words = olly.core.StrList.new()
     get_word_list(d, mut at, mut words)?
-    let ids = take(d, mut at, n)?
-    check_list_size(out.data.len() + n * MAX_WORD)?
-    for id in ids {
-        if id.to_u64() >= words.len() { fail bad("word index out of range") }
-        olly.core.list_push(mut out, words.entry(id.to_u64()))
+    let planes = word_planes(words.len())
+    let ids = take(d, mut at, n * planes)?
+    let longest: u64 = 0
+    for e in 0..words.len() { longest = std.num.max(longest, words.entry(e).len()) }
+    check_list_size(out.data.len() + n * longest)?
+    for i in 0..n {
+        let e = ids[i].to_u64() | (if planes == 2 { ids[n + i].to_u64() << 8 } else { 0 })
+        if e >= words.len() { fail bad("word index out of range") }
+        olly.core.list_push(mut out, words.entry(e))
     }
 }
 
 /// Reads the different values of a stream of words.
 priv fn get_word_list(d: [u8], mut at: u64, mut words: olly.core.StrList) fails { SegError } {
-    let k = take_u8(d, mut at)?.to_u64()
+    let k = std.bytes.load_u16_le(take(d, mut at, 2)?, 0).to_u64()
+    if k > MAX_WORDS { fail bad("too many words") }
+    let size = take_u8(d, mut at)?
+    let _ = take(d, mut at, filter_len(size)?)?
     get_list(d, mut at, k, mut words)?
     for e in 0..k { if words.entry(e).len() > MAX_WORD { fail bad("word is too long") } }
 }

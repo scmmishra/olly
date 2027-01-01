@@ -24,6 +24,8 @@ priv struct BatchPart {
     trace: Vec<u32>
     /// Keys of its bodies, see textindex.blood.
     body: Vec<u32>
+    /// What counts the bytes of the batch until nobody holds it.
+    tally: Option<(Shared<Atomic<u64>>, u64)>
 }
 
 /// Indexes in `RowBuf.cols` and `RowBuf.group_cols`, NOWHERE for none.
@@ -46,7 +48,7 @@ pub fn NewBatch.of(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> New
     add_part(mut counter, count_kinds(rows))
     let counts = finish_counts(counter, rows.byte_len())
     let trace = trace_keys(distinct_ids(rows.trace))
-    let part = body_part(mut text_scratch_new(), rows.templates, rows.vars, false)
+    let part = body_part(mut text_scratch_new(), rows.templates, rows.vars, [])
     g.longest_hex = part.longest_hex
     g.word_vars = part.word_vars
     let meta = Meta {
@@ -70,12 +72,21 @@ pub fn NewBatch.bytes(b: NewBatch) -> u64 {
 }
 
 /// Gives the rows the sequence numbers from `base_seq` on.
-pub fn NewBatch.number(move b: NewBatch, base_seq: u64) -> Segment {
+pub fn NewBatch.number(move b: NewBatch, base_seq: u64) -> Segment { numbered(move b, base_seq, .None) }
+
+/// Like `number`. The bytes of the batch are part of `total` until the last holder closes the segment.
+pub fn NewBatch.number_counted(move b: NewBatch, base_seq: u64, total: Shared<Atomic<u64>>) -> Segment {
+    let bytes = b.bytes()
+    total.with { t => let _ = t.fetch_add(bytes, .SeqCst) }
+    numbered(move b, base_seq, .Some((total.share(), bytes)))
+}
+
+priv fn numbered(move b: NewBatch, base_seq: u64, move tally: Option<(Shared<Atomic<u64>>, u64)>) -> Segment {
     let NewBatch { rows, meta, cols, trace, body } = move b
     rows.base_seq = base_seq
     meta.min_seq = base_seq
     meta.max_seq += base_seq
-    Segment { path: "", file_bytes: 0, id: 0, meta, fd: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64), batch: .Some(BatchPart { rows: Shared.new(move rows), cols, trace, body }) }
+    Segment { path: "", file_bytes: 0, id: 0, meta, fd: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64), batch: .Some(BatchPart { rows: Shared.new(move rows), cols, trace, body, tally: move tally }) }
 }
 
 /// A handle to the rows of a batch, or `.None` for a segment file.
@@ -115,9 +126,8 @@ priv fn add_core_chunks(b: olly.core.RowBuf, mut g: RowGroup) {
     add_name_chunk(b.service, C_SERVICE, mut g)
     add_name_chunk(b.name, C_NAME, mut g)
     let none = b.templates.len().to_u32()
-    let bodies: u64 = 0
-    for e in b.template_ids { if e != none { bodies += 1 } }
-    if bodies > 0 { add_chunk(mut g, C_BODY, batch_chunk(bodies, std.u64.MAX, 0, b.templates.data.len() + b.vars.data.len())) }
+    let bodies: Vec<u64> = [e.to_u64() for e in b.template_ids if e != none]
+    if bodies.len() > 0 { add_chunk(mut g, C_BODY, batch_chunk(bodies.len(), std.u64.MAX, longest_text(b.templates, bodies, b.vars), b.templates.data.len() + b.vars.data.len())) }
 }
 
 priv fn add_byte_chunk(n: u64, vals: Vec<u8>, col: u32, mut g: RowGroup) {
@@ -144,9 +154,9 @@ priv fn add_name_chunk(s: olly.core.Strs, col: u32, mut g: RowGroup) {
     if some == 0 { return }
     let fp = list_fingerprint(s.list)
     if s.list.len() == 1 && s.list.data.len() <= MAX_CONST_STR {
-        add_chunk(mut g, col, const_chunk(some, s.list.data.clone(), fp, 0))
+        add_chunk(mut g, col, const_chunk(some, s.list.data.clone(), fp, s.list.data.len()))
     } else {
-        add_chunk(mut g, col, batch_chunk(some, fp, 0, s.list.data.len()))
+        add_chunk(mut g, col, batch_chunk(some, fp, longest_in(s.list), s.list.data.len()))
     }
 }
 
@@ -177,7 +187,7 @@ priv fn add_attr_chunks(b: olly.core.RowBuf, mut cols: Vec<BatchCol>, mut attrs:
         let raw = attr_text(b, at) + present * 4
         let one = at.own == NOWHERE || at.shared == NOWHERE
         if one && present == b.len() && c.ty == olly.core.T_STR && c.strs.is_dict && c.strs.list.len() == 1 && c.strs.list.data.len() <= MAX_CONST_STR {
-            add_chunk(mut g, C_ATTRS + (cols.len() - 1).to_u32(), const_chunk(present, c.strs.list.data.clone(), lo, 0))
+            add_chunk(mut g, C_ATTRS + (cols.len() - 1).to_u32(), const_chunk(present, c.strs.list.data.clone(), lo, hi))
         } else {
             add_chunk(mut g, C_ATTRS + (cols.len() - 1).to_u32(), batch_chunk(present, lo, hi, raw))
             // With values of rows and of groups in one column, the statistic says nothing.
@@ -216,7 +226,7 @@ priv fn attr_range(b: olly.core.RowBuf, at: BatchCol) -> (u64, u64) {
     if at.own == NOWHERE || at.shared == NOWHERE { return (lo, hi) }
     let (l2, h2) = col_range(b.group_cols[at.shared.to_u64()])
     match b.cols[at.own.to_u64()].ty {
-        olly.core.T_STR => (lo | l2, 0)
+        olly.core.T_STR => (lo | l2, std.num.max(hi, h2))
         olly.core.T_INT => (std.num.min(lo.to_i64(), l2.to_i64()).to_u64(), std.num.max(hi.to_i64(), h2.to_i64()).to_u64())
         olly.core.T_FLOAT => float_range([lo, l2, hi, h2])
         _ => (0, 0)
@@ -225,7 +235,7 @@ priv fn attr_range(b: olly.core.RowBuf, at: BatchCol) -> (u64, u64) {
 
 priv fn col_range(c: olly.core.AttrCol) -> (u64, u64) {
     match c.ty {
-        olly.core.T_STR => (if c.strs.is_dict { list_fingerprint(c.strs.list) } else { std.u64.MAX }, 0)
+        olly.core.T_STR => (if c.strs.is_dict { list_fingerprint(c.strs.list) } else { std.u64.MAX }, longest_in(c.strs.list))
         olly.core.T_INT => {
             let lo = c.nums[0].to_i64()
             let hi = lo
@@ -587,29 +597,25 @@ priv fn names_of(c: StrCol, row_of: [u32]) -> olly.core.Strs {
     olly.core.Strs { ids, list: t.list }
 }
 
+/// Splits the bodies anew, so that a batch has the templates of the first pass, whatever the file has.
 priv fn bodies_of(s: Segment, rg: u64, row_of: [u32], mut sc: Scratch, mut b: olly.core.RowBuf) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let c = BodyCol.new()
     s.read_body(rg, mut sc, mut c)?
-    if c.is_template {
-        b.templates = c.templates.clone()
-        for r in row_of {
-            b.template_ids.push(c.ids[r.to_u64()])
-            olly.core.list_append_range(mut b.vars, c.vars, c.first_var[r.to_u64()].to_u64(), c.first_var[r.to_u64() + 1].to_u64())
-        }
-        return
-    }
     let t = olly.core.interner_new()
     let m = olly.core.ByteMap.new()
+    let body: Vec<u8> = []
     let text: Vec<u8> = []
     let missing: Vec<u64> = []
     for i in 0..row_of.len() {
-        if c.text.get(row_of[i].to_u64()) is .Some(x) {
-            if !olly.core.split_body(x, mut m, mut text, mut b.vars) { fail bad("a body is not UTF-8") }
-            b.template_ids.push(olly.core.intern(mut t, text).to_u32())
-        } else {
+        body.clear()
+        c.append_row(row_of[i].to_u64(), mut body)
+        if body.len() == 0 {
             missing.push(i)
             b.template_ids.push(0)
+            continue
         }
+        if !olly.core.split_body(body, mut m, mut text, mut b.vars) { fail bad("a body is not UTF-8") }
+        b.template_ids.push(olly.core.intern(mut t, text).to_u32())
     }
     b.templates = t.list
     for i in missing { b.template_ids[i] = b.templates.len().to_u32() }

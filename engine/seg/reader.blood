@@ -30,7 +30,7 @@ pub struct Scratch {
     priv order_key: Option<SourceKey>
 }
 
-/// What identifies a source: the checksum, the length and the value count of its chunk.
+/// What identifies a source: the checksum of the table, the length and the value count of its chunk.
 @derive(Copy, Eq)
 priv struct SourceKey {
     sum: u64
@@ -45,6 +45,9 @@ pub fn Scratch.new() -> Scratch {
         slots: slots_new(), by_stream: olly.core.StrList.new(), source: StrCol.new(), source_key: .None, row_of: [], order_key: .None
     }
 }
+
+/// What the reads with this scratch space have cost since it was made.
+pub fn Scratch.cost(sc: Scratch) -> ReadCost { sc.z.cost }
 
 /// Opens a segment: reads and checks the trailer and the footer. Keeps the file open.
 pub fn Segment.open(path: str) -> Segment needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
@@ -69,8 +72,12 @@ pub fn Segment.close(move s: Segment) needs { std.sys.Fs } {
     let _ = kept.into_inner()
     if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
     if move batch is .Some(b) {
-        let BatchPart { rows, .. } = move b
+        let BatchPart { rows, tally, .. } = move b
         rows.release()
+        if move tally is .Some((total, bytes)) {
+            total.with { t => let _ = t.fetch_sub(bytes, .SeqCst) }
+            total.release()
+        }
     }
 }
 
@@ -103,10 +110,12 @@ priv fn read_file(s: Segment, at: u64, len: u64, mut buf: std.bytes.Bytes) needs
     if s.fd is .Some(fd) { read_exact(fd, at, len, mut buf)? } else { fail bad("a batch has no file") }
 }
 
-/// Reads exactly `len` bytes at `at` into the empty buffer `buf`.
+/// Appends exactly `len` bytes at `at` to `buf`.
 priv fn read_exact(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    while buf.len() < len {
-        let n = std.sys.Fs.read_at(fd, at + buf.len(), len - buf.len(), mut buf)?
+    let start = buf.len()
+    while buf.len() < start + len {
+        let got = buf.len() - start
+        let n = std.sys.Fs.read_at(fd, at + got, len - got, mut buf)?
         if n == 0 { fail bad("file is shorter than its footer says") }
     }
 }
@@ -128,7 +137,7 @@ pub fn Segment.chunk(s: Segment, rg: u64, col: u32) -> Option<view Chunk> from {
 }
 
 // ---- column reads ----
-// Each reads one column of one row group with one positional read, checks the checksum, and
+// Each reads one column of one row group, checks the checksums of what it uses, and
 // replaces the contents of `out`. A column without any value gives a column of missing rows.
 
 priv fn rows_of(s: Segment, rg: u64) -> u64 fails { SegError } {
@@ -140,22 +149,51 @@ priv fn damaged(s: Segment, rg: u64, col: u32, why: str) -> SegError {
     SegError { msg: "${s.path}: row group $rg, column $col: $why" }
 }
 
-/// Reads a chunk, unless `hold_columns` did, and checks it. `sc.z` then expands what is asked of it.
-priv fn open_chunk(s: Segment, c: Chunk, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+/// Reads a chunk, unless it is held, and checks its table. `sc.z` then checks and expands what is asked of it.
+priv fn open_chunk(s: Segment, c: Chunk, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } { open_some(s, c, c.stored_len.to_u64(), mut sc)? }
+
+/// Like `open_chunk`, but the chunk is read up to its `most`-th byte only, or a bit further when its table is longer. `want` reads more.
+priv fn open_some(s: Segment, c: Chunk, most: u64, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let len = c.stored_len.to_u64()
     if len == 0 {
         lazy_bytes(mut sc.z, c.value)
         return
     }
+    let from: u64 = 0
+    let to = std.num.min(std.num.max(most, c.table_len.to_u64()), len)
     sc.z.stored.clear()
-    if c.off >= sc.z.held_at && c.off - sc.z.held_at + len <= sc.z.held.len() {
-        let from = c.off - sc.z.held_at
-        sc.z.stored.push_bytes(sc.z.held.view_range(from, from + len))
-    } else {
-        read_file(s, c.off, len, mut sc.z.stored)?
+    sc.z.from_held = false
+    for r in sc.z.ranges {
+        if c.off >= r.off && c.off + len <= r.off + r.len {
+            sc.z.from_held = true
+            from = r.at + c.off - r.off
+            to = from + len
+        }
     }
-    if std.hash.xxh64(sc.z.stored, 0) != c.sum { fail bad("chunk checksum mismatch") }
-    lazy_start(mut sc.z, 0, len, c.raw_len.to_u64())?
+    if !sc.z.from_held { read_counted(s, c.off, to, mut sc.z.stored, mut sc.z.cost)? }
+    let table = from + c.table_len.to_u64()
+    if std.hash.xxh64(if sc.z.from_held { sc.z.held.view_range(from, table) } else { sc.z.stored.view_range(from, table) }, 0) != c.sum { fail bad("chunk checksum mismatch") }
+    lazy_open(mut sc.z, from, to, len, c.raw_len.to_u64())?
+}
+
+/// Reads what the raw bytes `ranges` of the open chunk `c` need, with few reads.
+priv fn want(s: Segment, c: Chunk, ranges: [(u64, u64)], mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    // The stored bytes of the parts follow the table.
+    let base = c.off + c.table_len.to_u64()
+    for (from, to) in lazy_want(sc.z, ranges) {
+        let at = sc.z.stored.len()
+        read_counted(s, base + from, to - from, mut sc.z.stored, mut sc.z.cost)?
+        for b in mut sc.z.blocks { if b.at >= from && b.at + b.len <= to && b.pos == NO_PLACE { b.pos = at + b.at - from } }
+    }
+}
+
+/// Appends `len` bytes of the file at `at` to `buf`.
+priv fn read_counted(s: Segment, at: u64, len: u64, mut buf: std.bytes.Bytes, mut cost: ReadCost) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let t0 = std.perf.now_ns()
+    read_file(s, at, len, mut buf)?
+    cost.reads += 1
+    cost.read_bytes += len
+    cost.read_ns += std.perf.now_ns() - t0
 }
 
 /// Loads a chunk and returns all its raw bytes.
@@ -164,26 +202,39 @@ priv fn load(s: Segment, c: Chunk, mut sc: Scratch) -> [u8] from { sc } needs { 
     lazy_all(mut sc.z)?
 }
 
-/// Reads the chunks of columns `from..to` at once. Until `release_columns`, `open_chunk` takes them from memory.
-/// `sc` must not read another segment before that.
-priv fn hold_columns(s: Segment, rg: u64, from: u32, to: u32, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    let start = std.u64.MAX
-    let end: u64 = 0
+/// Chunks that are larger are not held as a whole: a fetch reads what it needs of them.
+priv const MAX_HELD: u64 = 65_536
+
+/// Reads the chunks of row group `rg` that `wanted` names, with one read for those that lie close together. Until `release_chunks`, they are
+/// taken from memory. `sc` must not read another segment before that.
+priv fn hold_chunks(s: Segment, rg: u64, wanted: (u32, Chunk) -> bool, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let spans: Vec<(u64, u64)> = []
     for i in 0..s.meta.groups[rg].cols.len() {
-        let col = s.meta.groups[rg].cols[i]
-        let len = s.meta.groups[rg].chunks[i].stored_len.to_u64()
-        if col < from || col >= to || len == 0 { continue }
-        let at = s.meta.groups[rg].chunks[i].off
-        start = std.num.min(start, at)
-        end = std.num.max(end, at + len)
+        let c = s.meta.groups[rg].chunks.get_view(i)
+        let .Some(c) = c else { continue }
+        let len = c.stored_len.to_u64()
+        if len > 0 && len <= MAX_HELD && wanted(s.meta.groups[rg].cols[i], c) { spans.push((c.off, c.off + len)) }
     }
-    sc.z.held.clear()
-    if start >= end { return }
-    sc.z.held_at = start
-    read_file(s, start, end - start, mut sc.z.held)?
+    spans.sort_by_key { x => x.0 }
+    release_chunks(mut sc)
+    let k: u64 = 0
+    while k < spans.len() {
+        let (from, to) = spans[k]
+        k += 1
+        while k < spans.len() && spans[k].0 <= to + NEAR_BYTES {
+            to = std.num.max(to, spans[k].1)
+            k += 1
+        }
+        let at = sc.z.held.len()
+        read_counted(s, from, to - from, mut sc.z.held, mut sc.z.cost)?
+        sc.z.ranges.push(Held { off: from, len: to - from, at })
+    }
 }
 
-priv fn release_columns(mut sc: Scratch) { sc.z.held.clear() }
+priv fn release_chunks(mut sc: Scratch) {
+    sc.z.held.clear()
+    sc.z.ranges.clear()
+}
 
 priv fn const8(c: Chunk) -> u64 fails { SegError } {
     if c.value.len() != 8 { fail bad("bad constant") }
@@ -375,8 +426,7 @@ pub fn Segment.read_bool(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out
     decode_bools(load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
 }
 
-/// `C_SERVICE`, `C_NAME`, a string attribute, or `C_BODY` of a row group where `body_is_template` is false.
-/// Missing rows include empty `service`, `name` and `body` values, but not empty attribute strings.
+/// `C_SERVICE`, `C_NAME` or a string attribute. Missing rows include empty `service` and `name` values, but not empty attribute strings.
 pub fn Segment.read_str(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out: StrCol) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
     let .Some(c) = s.chunk(rg, col) else {
@@ -388,21 +438,14 @@ pub fn Segment.read_str(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out:
         .Batch => if s.batch is .Some(p) { batch_str(p, col, mut out) }
         .Dict => decode_dict(load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
         .Derived => read_derived(s, rg, c, mut sc, mut out)?
-        .Plain | .Prefixed | .Numbered | .Ipv4 | .Split => decode_flat(c.enc, load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
+        .ByTrace => {
+            let traces = TraceCol {}
+            s.read_trace(rg, mut sc, mut traces)?
+            decode_by_trace(load(s, c, mut sc)?, rows, c.present.to_u64(), traces, mut out)?
+        }
+        .Plain | .Prefixed | .Numbered | .Ip | .Split => decode_flat(c.enc, load(s, c, mut sc)?, rows, c.present.to_u64(), mut out)?
         _ => fail damaged(s, rg, col, "not a string column")
     }
-}
-
-/// `read_str` for a body that is stored as plain strings. It expands a large one on several threads.
-pub fn Segment.read_text(s: Segment, rg: u64, mut sc: Scratch, mut out: StrCol) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
-    let rows = rows_of(s, rg)?
-    if s.chunk(rg, C_BODY) is .Some(c) && c.raw_len.to_u64() >= WIDE_BYTES && c.enc is .Plain | .Prefixed {
-        open_chunk(s, c, mut sc)?
-        expand_wide(mut sc.z)?
-        decode_flat(c.enc, lazy_all(mut sc.z)?, rows, c.present.to_u64(), mut out)?
-        return
-    }
-    s.read_str(rg, C_BODY, mut sc, mut out)?
 }
 
 /// Reads the values of a string column and the number of rows with each, without the rows. `counts` gets one more
@@ -462,6 +505,11 @@ priv fn read_source(s: Segment, rg: u64, col: u32, mut sc: Scratch) needs { std.
 
 /// Trace id of every row, as a dictionary plus ids.
 pub fn Segment.read_trace(s: Segment, rg: u64, mut sc: Scratch, mut out: TraceCol) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    read_trace_by_rank(s, rg, mut sc, mut out)?
+    if s.chunk(rg, C_TRACE).is_some() && !s.is_batch() && need_order(s, rg, mut sc)? { to_rows(sc.row_of, mut out.ids) }
+}
+
+priv fn read_trace_by_rank(s: Segment, rg: u64, mut sc: Scratch, mut out: TraceCol) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
     let .Some(c) = s.chunk(rg, C_TRACE) else {
         out.dict.clear()
@@ -474,7 +522,32 @@ pub fn Segment.read_trace(s: Segment, rg: u64, mut sc: Scratch, mut out: TraceCo
     }
     if c.enc != Enc.Trace { fail damaged(s, rg, C_TRACE, "wrong encoding") }
     decode_trace(load(s, c, mut sc)?, rows, mut out)?
-    if need_order(s, rg, mut sc)? { to_rows(sc.row_of, mut out.ids) }
+}
+
+/// Sets in `out` the rows with this trace id of 16 bytes. Most row groups do not have it, and then only the different ids are read.
+pub fn Segment.find_trace_rows(s: Segment, rg: u64, id: [u8], mut sc: Scratch, mut out: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    let .Some(c) = s.chunk(rg, C_TRACE) else { return }
+    if s.batch is .Some(p) {
+        p.rows.with { b => for i in 0..rows { if b.trace.view_range(i * 16, i * 16 + 16).eq(id) { set_bit(mut out, i) } } }
+        return
+    }
+    if c.enc != Enc.Trace { fail damaged(s, rg, C_TRACE, "wrong encoding") }
+    open_chunk(s, c, mut sc)?
+    let at: u64 = 0
+    let n = lazy_u32(mut sc.z, mut at)?
+    let want = std.bytes.load_u64_le(id, 0)
+    let list = lazy_get(mut sc.z, at, n * 16)?
+    let e: u64 = 0
+    while e < n && !(std.bytes.load_u64_le(list, e * 16) == want && list[e * 16..e * 16 + 16].eq(id)) { e += 1 }
+    if e == n { return }
+    at += n * 16
+    let ids: Vec<u64> = []
+    int_run(mut sc.z, pick_ints(mut sc.z, mut at, rows)?, 0, rows, mut ids)?
+    let ranks: Vec<u64> = []
+    for i in 0..rows { if ids[i] == e { ranks.push(i) } }
+    let mapped = need_order(s, rg, mut sc)?
+    for r in ranks { set_bit(mut out, if mapped { sc.row_of[r].to_u64() } else { r }) }
 }
 
 /// `C_SPAN` or `C_PARENT`.
@@ -507,7 +580,9 @@ priv fn read_id_by_rank(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out:
     if c.enc == Enc.Parents && col == C_PARENT {
         let spans = IdCol {}
         read_id_by_rank(s, rg, C_SPAN, mut sc, mut spans)?
-        decode_parents(load(s, c, mut sc)?, rows, c.present.to_u64(), spans, mut out)?
+        let traces = TraceCol {}
+        read_trace_by_rank(s, rg, mut sc, mut traces)?
+        decode_parents(load(s, c, mut sc)?, rows, c.present.to_u64(), traces, spans, mut out)?
         return
     }
     if c.enc != Enc.Fixed8 { fail damaged(s, rg, col, "not an id column") }
@@ -516,13 +591,7 @@ priv fn read_id_by_rank(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out:
 
 // ---- body ----
 
-/// True when the body of row group `rg` is stored as templates. False when it is a string column
-/// (`read_str` with `C_BODY`) or when no row has a body.
-pub fn Segment.body_is_template(s: Segment, rg: u64) -> bool {
-    if s.chunk(rg, C_BODY) is .Some(c) { c.enc == Enc.Templates || c.enc == Enc.Batch } else { false }
-}
-
-/// The template dictionary alone. Fails when `body_is_template` is false.
+/// The template dictionary alone. Fails when no row has a body.
 pub fn Segment.read_templates(s: Segment, rg: u64, mut sc: Scratch, mut out: olly.core.StrList) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
     if s.batch is .Some(p) {
@@ -585,9 +654,29 @@ pub fn Segment.search_vars(s: Segment, rg: u64, ids: [u32], open: [bool], needle
     }
     let .Some(c) = s.chunk(rg, C_BODY_VARS) else { return }
     if c.enc != Enc.Vars || ids.len() != rows || out.len() != words_for(rows) { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
-    open_chunk(s, c, mut sc)?
-    search_vars(mut sc.z, ids, open, needle, mut sc.slots, find, mut out)?
+    open_vars(s, c, open.len(), mut sc)?
+    let wanted = streams_with(sc.slots, open, needle)
+    want(s, c, stream_ranges(sc.slots, wanted), mut sc)?
+    search_vars(mut sc.z, ids, open, needle, sc.slots, wanted, find, mut out)?
 }
+
+/// How many bodies that share no template (see `is_whole`) have a match of `find`. The arguments are those of `search_vars`. `template` is
+/// the number of theirs among the `templates` of the row group.
+pub fn Segment.count_whole(s: Segment, rg: u64, templates: u64, template: u64, needle: [u8], mut sc: Scratch, find: (olly.core.StrList, mut Vec<u64>) -> ()) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let .Some(c) = s.chunk(rg, C_BODY_VARS) else { return 0 }
+    if c.enc != Enc.Vars || template >= templates { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
+    open_vars(s, c, templates, mut sc)?
+    if sc.slots.first[template] + 1 != sc.slots.first[template + 1] { fail damaged(s, rg, C_BODY_VARS, "variables do not match the templates") }
+    let wanted = streams_with(sc.slots, Vec.from_fn(templates) { e => e == template }, needle)
+    let stream = sc.slots.stream[sc.slots.first[template].to_u64()].to_u64()
+    if !wanted[stream] { return 0 }
+    want(s, c, stream_ranges(sc.slots, wanted), mut sc)?
+    count_in_stream(mut sc.z, sc.slots, stream, needle, find)?
+}
+
+/// True for the template of the bodies that share none with enough others. Its variable is the whole body, and no other
+/// template has variables in the same stream.
+pub fn is_whole(t: [u8]) -> bool { t.eq(WHOLE) }
 
 /// Hands the body of every row in `rows`, which ascend, to `put` with its place in `rows`. The caller has read
 /// the templates and the template ids.
@@ -605,14 +694,30 @@ pub fn Segment.rebuild(s: Segment, rg: u64, templates: olly.core.StrList, ids: [
         }
         return
     }
-    let vars: Option<u64> = .None
+    let places: Vec<u64> = [r.to_u64() for r in rows]
     if s.chunk(rg, C_BODY_VARS) is .Some(c) {
         if c.enc != Enc.Vars { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
-        open_chunk(s, c, mut sc)?
-        vars = .Some(0)
+        open_vars(s, c, templates.len(), mut sc)?
+        want(s, c, stream_ranges(sc.slots, streams_of(sc.slots, ids, places)), mut sc)?
+    } else {
+        // No template has a mark.
+        sc.slots = slots_new()
+        olly.core.fill_all(mut sc.slots.first, templates.len() + 1, 0u32)
     }
-    let places: Vec<u64> = [r.to_u64() for r in rows]
-    pick_texts(mut sc.z, vars, templates, ids, places, mut sc.slots, put)?
+    pick_texts(mut sc.z, templates, ids, places, sc.slots, put)?
+}
+
+/// Stored bytes of the variables that are read with their head. Most heads are shorter.
+priv const VARS_HEAD: u64 = 16_384
+
+/// Opens the variables of a row group with so many templates and reads their head into `sc.slots`. The streams must be asked for with `want`.
+priv fn open_vars(s: Segment, c: Chunk, templates: u64, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    open_some(s, c, VARS_HEAD, mut sc)?
+    want(s, c, [(0, 4)], mut sc)?
+    let at: u64 = 0
+    let n = lazy_u32(mut sc.z, mut at)?
+    want(s, c, [(4, 4 + n)], mut sc)?
+    lazy_slots(mut sc.z, 0, templates, mut sc.slots)?
 }
 
 priv fn decode_vars(d: [u8], templates: u64, ids: [u32], mut slots: Slots, mut by_stream: olly.core.StrList, mut out: olly.core.StrList) fails { SegError } {
@@ -632,9 +737,11 @@ priv fn decode_counted_list(d: [u8], max: u64, mut out: olly.core.StrList) fails
 
 /// All parts of the body column, ready for `BodyCol.append_row` and `BodyCol.append_all`.
 pub fn Segment.read_body(s: Segment, rg: u64, mut sc: Scratch, mut out: BodyCol) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    out.is_template = s.body_is_template(rg)
-    if !out.is_template {
-        s.read_str(rg, C_BODY, mut sc, mut out.text)?
+    if s.chunk(rg, C_BODY).is_none() {
+        olly.core.list_clear(mut out.templates)
+        olly.core.list_clear(mut out.vars)
+        olly.core.fill_all(mut out.ids, rows_of(s, rg)?, 0u32)
+        olly.core.fill_all(mut out.first_var, out.ids.len() + 1, 0u32)
         return
     }
     s.read_templates(rg, mut sc, mut out.templates)?
@@ -644,8 +751,6 @@ pub fn Segment.read_body(s: Segment, rg: u64, mut sc: Scratch, mut out: BodyCol)
 }
 
 // ---- indexes ----
-
-pub fn Segment.has_templates(s: Segment) -> bool { s.meta.templates.len > 0 }
 
 /// Loads the template index of the segment. Without one it covers no row group.
 pub fn Segment.load_templates(s: Segment) -> TemplateIndex needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {

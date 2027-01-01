@@ -18,6 +18,9 @@ priv fn wide_rec(i: u64) -> olly.core.Record {
     r.body = if i % 50 == 1 { "note ${"word ".repeat(x % 40)}" } else { slot_body(i) }
     let put = [("zone", "z${x % 5 % 3}"), ("pod", "pod-${x % 11}"), ("node", "node-${x % 11 % 4}"), ("many", "many ${x % 5000} and more"), ("ip", ip_text(i)), ("path", "/api/v${x % 3}/item/${x % 100_000}/${std.enc.hex_str(le8(x))}")]
     for (k, v) in put { r.attrs.push(str_attr(k, v)) }
+    r.attrs.push(str_attr("address", any_address(i)))
+    // The same in all rows of a trace that have it.
+    if i % 3 != 0 && x % 4 != 0 { r.attrs.push(str_attr("who", "who${std.hash.mix64(i / 9) % 700}")) }
     if x % 4 != 0 { r.attrs.push(str_attr("user", "usr_${x % 9_000_000}")) }
     if x % 5 != 0 { r.attrs.push(str_attr("pre", "p-${"q".repeat(x % 9)}${x % 1000}z")) }
     if x % 2 == 0 { r.attrs.push(str_attr("free", "Ω${"r".repeat(x % 11)}${std.text.show(x % 26)}$x")) }
@@ -27,6 +30,21 @@ priv fn wide_rec(i: u64) -> olly.core.Record {
     if x % 7 != 0 { r.attrs.push(olly.core.Attr { key: "raw", val: olly.core.Value.Float((x % 1000).to_f64() / 7.0) }) }
     if x % 6 != 0 { r.attrs.push(olly.core.Attr { key: "ok", val: olly.core.Value.Bool(x % 12 < 6) }) }
     r
+}
+
+/// IPv4, IPv6 in its one form and in others, and something else.
+priv fn any_address(i: u64) -> str {
+    let x = std.hash.mix64(i)
+    match x % 16 {
+        0 => "unknown"
+        1 => "2001:db8:0:0:0:0:0:1"
+        2 | 3 | 4 => {
+            let out: Vec<u8> = []
+            push_ipv6(mut out, 0x2001_0db8_0000_0000 | (x >> 48), std.hash.mix64(x) >> (x % 64))
+            std.text.from_utf8_lossy(out)
+        }
+        _ => ip_text(i)
+    }
 }
 
 priv fn write_wide(path: str, n: u64) -> Vec<olly.core.Record> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -79,7 +97,7 @@ test "whole columns of a large row group equal the rows written" {
         defer Segment.close(move s)
         let sc = Scratch.new()
         let met: Vec<Enc> = [c.enc for c in s.meta.groups[0].chunks]
-        for e in [Enc.Delta, Enc.Ints, Enc.Decimal, Enc.Float, Enc.Bool, Enc.Trace, Enc.Fixed8, Enc.Parents, Enc.Dict, Enc.Derived, Enc.DerivedBytes, Enc.Bytes, Enc.Ipv4, Enc.Split, Enc.Numbered, Enc.Templates, Enc.Vars, Enc.Order] {
+        for e in [Enc.Delta, Enc.Ints, Enc.Decimal, Enc.Float, Enc.Bool, Enc.Trace, Enc.Fixed8, Enc.Parents, Enc.Dict, Enc.Derived, Enc.DerivedBytes, Enc.Bytes, Enc.Ip, Enc.Split, Enc.Numbered, Enc.Templates, Enc.Vars, Enc.Order, Enc.ByTrace] {
             assert met.contains(e)
         }
         let ts: Vec<i64> = []
@@ -118,7 +136,37 @@ test "whole columns of a large row group equal the rows written" {
 }
 
 /// The file with chunk `at` of row group 0 replaced by one with these stored bytes, all checksums valid.
-priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], raw_len: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+/// Gives the blocks of a chunk checksums that are right, as far as its table can be read. Returns the length of the table.
+priv fn reseal(mut stored: Vec<u8>) -> u64 {
+    let d = stored.clone()
+    let at: u64 = 0
+    let lens: Vec<u64> = []
+    let n = take_varint(d, mut at) catch { _ => return d.len() }
+    if n > d.len() { return d.len() }
+    for _ in 0..n {
+        let _ = take_varint(d, mut at) catch { _ => return d.len() }
+        lens.push(take_varint(d, mut at) catch { _ => return d.len() })
+    }
+    if lens.len() == 0 { return at }
+    let blocks: Vec<u64> = [0]
+    for k in 0..lens.len() {
+        blocks[blocks.len() - 1] += lens[k]
+        if ends_block(blocks[blocks.len() - 1], k + 1 == lens.len()) && k + 1 < lens.len() { blocks.push(0) }
+    }
+    let table = at + blocks.len() * 4
+    let from = table
+    for b in blocks {
+        if from > d.len() || b > d.len() - from || at + 4 > d.len() { return std.num.min(table, d.len()) }
+        let sum: Vec<u8> = []
+        sum.push_u32_le(block_sum(d[from..from + b]))
+        for i in 0u64..4 { stored[at + i] = sum[i] }
+        at += 4
+        from += b
+    }
+    table
+}
+
+priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], table: u64, raw_len: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     std.sys.Fs.write("/base.seg", file.clone())?
     let s = Segment.open("/base.seg")?
     let meta = s.meta.clone()
@@ -130,7 +178,8 @@ priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], raw_len: u64) -> Vec<u8
     meta.groups[0].chunks[at].off = end
     meta.groups[0].chunks[at].stored_len = stored.len().to_u32()
     meta.groups[0].chunks[at].raw_len = raw_len.to_u32()
-    meta.groups[0].chunks[at].sum = std.hash.xxh64(stored, 0)
+    meta.groups[0].chunks[at].table_len = table.to_u32()
+    meta.groups[0].chunks[at].sum = std.hash.xxh64(stored[..table], 0)
     put_footer(0, encode_footer(meta), mut out)
     out
 }
@@ -157,9 +206,10 @@ test "picking rows from damaged chunks with valid checksums never traps" (seed: 
                 } else {
                     mutate(mut raw, mut t)
                     if raw.len() > 0 && t.bool() { raw[t.pick(std.num.min(raw.len(), 40))] = t.pick(256).to_u8() }
-                    pack(mut packer_new(), raw, [], mut stored)
+                    let _ = pack(mut packer_new(), raw, [], mut stored)
                 }
-                std.sys.Fs.write("/x.seg", with_chunk(file, i, stored, raw.len())?)?
+                let table = reseal(mut stored)
+                std.sys.Fs.write("/x.seg", with_chunk(file, i, stored, table, raw.len())?)?
                 // A chunk that lost all its bytes is refused with the footer.
                 let x = Segment.open("/x.seg") catch {
                     e => {
@@ -186,7 +236,7 @@ test "the parts of a chunk expand to its bytes, all at once or range by range" (
     }
     let z = lazy_new()
     let b: Vec<u8> = [1, 2, 3]
-    pack(mut packer_new(), raw, cuts, mut b)
+    let _ = pack(mut packer_new(), raw, cuts, mut b)
     z.stored = std.bytes.Bytes.from_vec(move b)
     lazy_start(mut z, 3, z.stored.len(), raw.len())?
     assert lazy_all(mut z)?.eq(raw)
@@ -198,4 +248,80 @@ test "the parts of a chunk expand to its bytes, all at once or range by range" (
     }
     assert try { let _ = lazy_get(mut z, raw.len(), 1)?; false } catch { SegError { .. } => true }
     assert (try lazy_start(mut z, 3, z.stored.len(), raw.len() + 1)) is .Err(_)
+}
+
+test "parts expanded on several threads are the same bytes" {
+    provide { std.tasks.PoolTasks } {
+        let raw = std.bytes.of_str(std.text.join(Vec.from_fn(200_000) { i => "${std.hash.mix64(i) % 5000}" }, " "))
+        assert raw.len() > WIDE_BYTES / 2
+        let stored: Vec<u8> = []
+        let _ = pack(mut packer_new(), raw, [Cut { at: 7, unit: FRAME_TEXT }], mut stored)
+        let z = lazy_new()
+        z.stored = std.bytes.Bytes.from_vec(move stored)
+        lazy_start(mut z, 0, z.stored.len(), raw.len())?
+        expand_wide(mut z)?
+        assert lazy_all(mut z)?.eq(raw)
+    }
+}
+
+test "a flipped bit in any part fails the fetch or is in no part that the fetch needs" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let n: u64 = 4500
+        let _ = write_wide("/w.seg", n)?
+        let file = std.sys.Fs.read("/w.seg")?
+        let s = Segment.open("/w.seg")?
+        defer Segment.close(move s)
+        let rows: Vec<u32> = Vec.from_fn(1 + t.pick(40)) { k => (k * 100 + t.pick(100)).to_u32() }
+        let good = s.materialize(0, rows, mut Scratch.new())?
+        let failed: u64 = 0
+        for c in s.meta.groups[0].chunks {
+            if c.stored_len == 0 { continue }
+            for _ in 0..3 {
+                let b = file.clone()
+                // The table is as likely as the parts.
+                let span = if t.bool() { c.table_len.to_u64() } else { c.stored_len.to_u64() }
+                b[c.off + t.pick(span)] ^= 1u8 << t.pick(8).to_u8()
+                std.sys.Fs.write("/x.seg", b)?
+                let x = Segment.open("/x.seg")?
+                defer Segment.close(move x)
+                let got: Option<Vec<olly.core.Record>> = try x.materialize(0, rows, mut Scratch.new())
+                if got is .Some(g) { assert same_all(g, good) } else { failed += 1 }
+            }
+        }
+        assert failed > 0
+    }
+}
+
+test "a fetch reads little of a large chunk" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Two streams of ids, far apart in the variables, and a third that the picked rows do not use.
+        let recs: Vec<olly.core.Record> = Vec.from_fn(12_000) { i =>
+            let id = "${std.enc.hex_str(le8(std.hash.mix64(i)))}${std.enc.hex_str(le8(std.hash.mix64(i + 99_999)))}"
+            olly.core.Record { ts: i.to_i64(), body: if i % 3 == 0 { "a=$id" } else if i % 3 == 1 { "b $id;" } else { "[$id] (${some_words(i, i % 40)})" } }
+        }
+        let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
+        let _ = write_batches("/l.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions {})?
+        let s = Segment.open("/l.seg")?
+        defer Segment.close(move s)
+        let .Some(c) = s.chunk(0, C_BODY_VARS) else { fail bad("no variables") }
+        assert c.stored_len.to_u64() > MAX_HELD * 4
+        let sc = Scratch.new()
+        let rows: Vec<u32> = [6000, 6001, 6003, 11_998]
+        let got = s.materialize(0, rows, mut sc)?
+        for k in 0..rows.len() { assert got[k].body == recs[rows[k].to_u64()].body }
+        // What a search needs of the same chunk.
+        let cost = sc.cost()
+        assert cost.hashed_bytes < c.stored_len.to_u64() / 2
+        let ids: Vec<u32> = []
+        let templates = olly.core.StrList.new()
+        s.read_templates(0, mut sc, mut templates)?
+        s.read_template_ids(0, mut sc, mut ids)?
+        let found: Vec<u64> = Vec.filled(words_for(12_000), 0u64)
+        let needle = std.bytes.of_str(recs[7000].body)[3..20].to_vec()
+        s.search_vars(0, ids, Vec.filled(templates.len(), true), needle, mut sc, { list, mut hits =>
+            olly.core.fill_all(mut hits, words_for(list.len()), 0u64)
+            for i in 0..list.len() { if olly.core.find_sub(list.entry(i), needle, false) < list.entry(i).len() { set_bit(mut hits, i) } }
+        }, mut found)?
+        for i in 0..12_000 { assert bit(found, i) == (i == 7000) }
+    }
 }

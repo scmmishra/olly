@@ -23,15 +23,19 @@ priv fn hits(f: olly.core.Filter, patterns: [str], recs: [olly.core.Record], w: 
     n
 }
 
-priv fn all_templates(w: World) -> bool {
+/// True when every row group of the first segment has templates of its own for some bodies.
+priv fn all_shaped(w: World) -> bool needs { std.sys.Fs } {
     w.segs[0].with { f =>
-        let ok = f.group_count() > 0
-        for rg in 0..f.group_count() { ok = ok && f.body_is_template(rg) }
-        ok
+        let l = olly.core.StrList.new()
+        for rg in 0..f.group_count() {
+            f.read_templates(rg, mut olly.seg.Scratch.new(), mut l) catch { _ => return false }
+            if olly.seg.is_whole(l.data) { return false }
+        }
+        f.group_count() > 0
     }
 }
 
-/// 60 rows in 4 row groups: six shapes, ten rows each.
+/// 60 rows in 2 row groups: six shapes, ten rows each.
 priv fn shaped() -> Vec<olly.core.Record> {
     Vec.from_fn(60) { i =>
         let k = i / 6
@@ -52,9 +56,9 @@ test "contains on templates: static, variable, and across both" {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let recs = shaped()
-        let w = one_segment(dir, recs, 16)?
+        let w = one_segment(dir, recs, 30)?
         defer close_world(move w)
-        assert all_templates(w)
+        assert all_shaped(w)
         let cases: [(str, bool, u64); 30] = [
             ("logged in", false, 10), ("Logged in", false, 0), ("logged in", true, 10), ("reset", false, 10),
             // Inside a variable, a whole one, and every variable of the shape.
@@ -80,7 +84,7 @@ test "prefix, token, regex and equality on templates" {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let recs = shaped()
-        let w = one_segment(dir, recs, 16)?
+        let w = one_segment(dir, recs, 30)?
         defer close_world(move w)
         let prefixes: [(str, bool, u64); 14] = [
             ("User", false, 10), ("Us", false, 10), ("User ", false, 10), ("User 7", false, 1), ("User 7 logged in from 10.0", false, 1),
@@ -195,10 +199,9 @@ test "differential: body searches on random templates" (seed: u64) {
             s.push(random_text(mut r, 4))
             shapes.push(s)
         }
-        let recs: Vec<olly.core.Record> = Vec.from_fn(90) { i => body_rec(i, from_shape(mut r, shapes[r.below(6)])) }
-        let w = one_segment(dir, recs, 30)?
+        let recs: Vec<olly.core.Record> = Vec.from_fn(150) { i => body_rec(i, from_shape(mut r, shapes[r.below(6)])) }
+        let w = one_segment(dir, recs, 50)?
         defer close_world(move w)
-        assert all_templates(w)
         let wrong: u64 = 0
         for _ in 0..80 {
             let f = random_search(mut r, recs)
@@ -208,12 +211,12 @@ test "differential: body searches on random templates" (seed: u64) {
     }
 }
 
-test "differential: body searches on plain bodies, templates and a batch" (seed: u64) {
+test "differential: body searches on bodies that share no template, templates and a batch" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let r = std.rand.seeded(seed)
-        // Row group 0 has a shape per row, which no template fits. Row group 1 has few shapes.
+        // Row group 0 has a shape per row. Row group 1 has few shapes.
         let recs: Vec<olly.core.Record> = Vec.from_fn(1300) { i =>
             let many = i < 600 || i >= 1200
             let shape = if many { "${random_text(mut r, 5)}#${random_text(mut r, 9)}#${".".repeat(i % 600)}" } else { ["a1 #-ab", "B #", "# é ab"][r.below(3)].clone() }
@@ -221,7 +224,6 @@ test "differential: body searches on plain bodies, templates and a batch" (seed:
         }
         let w = one_segment(dir, recs[..1200], 600)?
         defer close_world(move w)
-        assert w.segs[0].with { f => !f.body_is_template(0) && f.body_is_template(1) }
         w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[1200..])))
         let wrong: u64 = 0
         for i in 0..40 {

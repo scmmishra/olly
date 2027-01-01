@@ -2,7 +2,7 @@ namespace olly.seg
 
 // Reading single values of a chunk that is open in a `Lazy`, for the few rows of a fetch. Each reader here
 // knows a layout of cols.blood or slots.blood and expands only the parts that hold what it is asked for.
-// Readers keep the place of the last value, so asking in ascending order is cheap.
+// It gets all places that it should read at once, in ascending order, because finding a part costs more than reading a value.
 
 /// Stands for "this row has no value".
 priv const NO_PLACE: u64 = std.u64.MAX
@@ -37,30 +37,49 @@ priv fn end_of(mut z: Lazy, ends: u64, f: u64) -> u64 fails { SegError } {
     lazy_u32(mut z, mut at)?
 }
 
-/// Value `i`. Wraps like `get_ints`.
+/// The values at the places `at`, which ascend, into `out`. Wraps like `get_ints`.
 @overflow(wrap)
-priv fn int_at(mut z: Lazy, p: IntsPick, i: u64) -> u64 fails { SegError } {
-    if i >= p.n { fail bad("value index out of range") }
-    if p.planes {
-        let v: u64 = 0
-        for k in 0..p.width { v |= lazy_get(mut z, p.at + k * p.n + i, 1)?[0].to_u64() << (k * 8) }
-        return p.base + v
+priv fn ints_at(mut z: Lazy, p: IntsPick, at: [u64], mut out: Vec<u64>) fails { SegError } {
+    olly.core.fill_all(mut out, at.len(), p.base)
+    if at.len() > 0 && at[at.len() - 1] >= p.n { fail bad("value index out of range") }
+    let planes: u64 = if p.planes { p.width } else { 1 }
+    let w: u64 = if p.planes { 1 } else { p.width }
+    if w == 0 { return }
+    for k in 0..planes {
+        let i: u64 = 0
+        while i < at.len() {
+            let from = at[i]
+            let j = i + 1
+            while j < at.len() && at[j] - from < NEAR_VALUES { j += 1 }
+            let d = lazy_get(mut z, p.at + k * p.n + from * w, (at[j - 1] - from + 1) * w)?
+            while i < j {
+                let o = (at[i] - from) * w
+                let v: u64 = 0
+                for b in 0..w { v |= d[o + b].to_u64() << (b * 8) }
+                out[i] += v << (k * 8)
+                i += 1
+            }
+        }
     }
-    let v: u64 = 0
-    let d = lazy_get(mut z, p.at + i * p.width, p.width)?
-    for k in 0..p.width { v |= d[k].to_u64() << (k * 8) }
-    p.base + v
 }
+
+/// Values that lie within so many others are taken from one range.
+priv const NEAR_VALUES: u64 = 256
 
 /// Values `from..from + n` into `out`.
 @overflow(wrap)
 priv fn int_run(mut z: Lazy, p: IntsPick, from: u64, n: u64, mut out: Vec<u64>) fails { SegError } {
     olly.core.set_len(mut out, n, 0u64)
-    if !p.planes && p.width != 0 {
-        for i in 0..n { out[i] = int_at(mut z, p, from + i)? }
+    for i in 0..n { out[i] = p.base }
+    if !p.planes && p.width > 1 {
+        let d = lazy_get(mut z, p.at + from * p.width, n * p.width)?
+        for i in 0..n {
+            let v: u64 = 0
+            for b in 0..p.width { v |= d[i * p.width + b].to_u64() << (b * 8) }
+            out[i] += v
+        }
         return
     }
-    for i in 0..n { out[i] = p.base }
     for k in 0..p.width {
         let d = lazy_get(mut z, p.at + k * p.n + from, n)?
         for i in 0..n { out[i] += d[i].to_u64() << (k * 8) }
@@ -75,9 +94,6 @@ priv struct ListPick {
     ends: u64
     /// Raw offset of the entry bytes.
     bytes: u64
-    /// Bytes before entry `next`.
-    next: u64 = 0
-    pos: u64 = 0
 }
 
 /// Reads the head of list(n). `list_end` says where the list ends.
@@ -87,40 +103,55 @@ priv fn pick_list(mut z: Lazy, at: u64, n: u64) -> ListPick fails { SegError } {
     ListPick { lens, ends: to, bytes: to + frames_in(n) * 4 }
 }
 
-priv fn list_end(mut z: Lazy, mut l: ListPick) -> u64 fails { SegError } {
+/// Raw offset after the last entry.
+priv fn list_end(mut z: Lazy, l: ListPick) -> u64 fails { SegError } {
     let n = l.lens.n
     if n > FRAME_ROWS { return l.bytes + end_of(mut z, l.ends, frames_in(n))? }
-    if n == 0 { return l.bytes }
-    let (from, len) = list_at(mut z, mut l, n - 1)?
-    from + len
-}
-
-/// Raw offset and length of entry `i`.
-priv fn list_at(mut z: Lazy, mut l: ListPick, i: u64) -> (u64, u64) fails { SegError } {
-    let f = i / FRAME_ROWS
-    if i < l.next || l.next < f * FRAME_ROWS {
-        l.next = f * FRAME_ROWS
-        l.pos = end_of(mut z, l.ends, f)?
-    }
-    while l.next < i {
-        l.pos += entry_len(int_at(mut z, l.lens, l.next)?)?
-        l.next += 1
-    }
-    (l.bytes + l.pos, entry_len(int_at(mut z, l.lens, i)?)?)
+    let lens: Vec<u64> = []
+    int_run(mut z, l.lens, 0, n, mut lens)?
+    let end = l.bytes
+    for x in lens { end += entry_len(x)? }
+    end
 }
 
 priv fn entry_len(n: u64) -> u64 fails { SegError } { if n > 0xFFFF_FFFF { fail bad("string data is too long") } else { n } }
 
-/// Hands entry `ids[k]` of a list of `n` to `put(k, ..)`, for every `ids[k]` below `n`.
-priv fn put_entries(mut z: Lazy, mut l: ListPick, ids: [u64], put: (u64, [u8]) -> ()) fails { SegError } {
-    // In the order of the entries, because that is how a list is read best.
+/// Hands the entries `at`, which ascend and may repeat, to `put` with their places in `at`.
+priv fn entries_at(mut z: Lazy, l: ListPick, at: [u64], put: (u64, [u8]) -> ()) fails { SegError } {
+    let lens: Vec<u64> = []
+    let i: u64 = 0
+    while i < at.len() {
+        let start = at[i] / FRAME_ROWS * FRAME_ROWS
+        let j = i + 1
+        while j < at.len() && at[j] < start + FRAME_ROWS { j += 1 }
+        if at[j - 1] >= l.lens.n { fail bad("value index out of range") }
+        int_run(mut z, l.lens, start, at[j - 1] - start + 1, mut lens)?
+        // Where the bytes of entry `e` start.
+        let pos = l.bytes + end_of(mut z, l.ends, start / FRAME_ROWS)?
+        let e = start
+        while i < j {
+            while e < at[i] {
+                pos += entry_len(lens[e - start])?
+                e += 1
+            }
+            put(i, lazy_get(mut z, pos, entry_len(lens[e - start])?)?)
+            i += 1
+        }
+    }
+}
+
+/// Hands entry `ids[k]` of a list to `put(k, ..)`, for every `ids[k]` below the number of entries.
+priv fn put_entries(mut z: Lazy, l: ListPick, ids: [u64], put: (u64, [u8]) -> ()) fails { SegError } {
     let order: Vec<u64> = []
     for k in 0..ids.len() { if ids[k] < l.lens.n { order.push((ids[k] << 32) | k) } }
     order.sort_u64()
-    for x in order {
-        let (from, len) = list_at(mut z, mut l, x >> 32)?
-        put(x & 0xFFFF_FFFF, lazy_get(mut z, from, len)?)
-    }
+    entries_at(mut z, l, [x >> 32 for x in order]) { i, x => put(order[i] & 0xFFFF_FFFF, x) }?
+}
+
+/// Reads all entries into `out`.
+priv fn list_all(mut z: Lazy, l: ListPick, mut out: olly.core.StrList) fails { SegError } {
+    olly.core.list_clear(mut out)
+    entries_at(mut z, l, Vec.from_fn(l.lens.n) { e => e }) { _, x => olly.core.list_push(mut out, x) }?
 }
 
 /// Reads the head of an open Dict chunk: the entries, and the rows of each and of none.
@@ -129,12 +160,8 @@ priv fn dict_counts(mut z: Lazy, rows: u64, mut list: olly.core.StrList, mut cou
     let n = lazy_u32(mut z, mut at)?
     if n > rows { fail bad("more dictionary entries than rows") }
     let l = pick_list(mut z, at, n)?
-    olly.core.list_clear(mut list)
-    for e in 0..n {
-        let (from, len) = list_at(mut z, mut l, e)?
-        olly.core.list_push(mut list, lazy_get(mut z, from, len)?)
-    }
-    at = list_end(mut z, mut l)?
+    list_all(mut z, l, mut list)?
+    at = list_end(mut z, l)?
     let p = pick_ints(mut z, mut at, n + 1)?
     let nums: Vec<u64> = []
     int_run(mut z, p, 0, n + 1, mut nums)?
@@ -174,13 +201,26 @@ priv fn pick_places(mut z: Lazy, mut at: u64, rows: u64, np: u64, picks: [u32], 
     }
 }
 
+/// The places that are not NO_PLACE, and the index of each in `places`.
+priv fn real_places(places: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let at: Vec<u64> = Vec.with_capacity(places.len())
+    let which: Vec<u64> = Vec.with_capacity(places.len())
+    for k in 0..places.len() {
+        if places[k] == NO_PLACE { continue }
+        at.push(places[k])
+        which.push(k)
+    }
+    (at, which)
+}
+
 /// Hands the int of every picked row that has one to `put`.
 priv fn pick_int_col(mut z: Lazy, at: u64, places: [u64], np: u64, put: (u64, u64) -> ()) fails { SegError } {
     let to = at
     let p = pick_ints(mut z, mut to, np)?
-    for k in 0..places.len() {
-        if places[k] != NO_PLACE { put(k, int_at(mut z, p, places[k])?) }
-    }
+    let (some, which) = real_places(places)
+    let vals: Vec<u64> = []
+    ints_at(mut z, p, some, mut vals)?
+    for i in 0..which.len() { put(which[i], vals[i]) }
 }
 
 /// Picked values of a Delta chunk.
@@ -223,9 +263,11 @@ priv fn pick_decimals(mut z: Lazy, from: u64, places: [u64], np: u64, put: (u64,
     let list = at
     at += odd * 12
     let p = pick_ints(mut z, mut at, np)?
-    for k in 0..places.len() {
-        let i = places[k]
-        if i == NO_PLACE { continue }
+    let (some, which) = real_places(places)
+    let vals: Vec<u64> = []
+    ints_at(mut z, p, some, mut vals)?
+    for k in 0..some.len() {
+        let i = some[k]
         let lo: u64 = 0
         let hi = odd
         while lo < hi {
@@ -235,90 +277,82 @@ priv fn pick_decimals(mut z: Lazy, from: u64, places: [u64], np: u64, put: (u64,
         }
         let x = list + lo * 12
         if lo < odd && lazy_u32(mut z, mut x)? == i {
-            put(k, lazy_u64(mut z, mut x)?)
+            put(which[k], lazy_u64(mut z, mut x)?)
         } else {
-            put(k, std.f64.to_bits(from_scaled((int_at(mut z, p, i)? ^ SIGN).to_i64(), TENS[scale])))
+            put(which[k], std.f64.to_bits(from_scaled((vals[k] ^ SIGN).to_i64(), TENS[scale])))
         }
     }
 }
 
 // ---- variables ----
 
-/// One open stream of variables, see slots.blood.
-@derive(Copy)
-priv struct StreamPick {
-    form: u8
-    /// Variables in the stream.
-    n: u64
-    /// Raw offset of the planes, of the word indexes or of the prefix.
-    at: u64 = 0
-    /// Planes, or bytes of the prefix.
-    count: u64 = 0
-    /// Numbers.
-    ints: IntsPick = NO_INTS
-    /// Texts or words.
-    list: ListPick = ListPick { lens: NO_INTS, ends: 0, bytes: 0 }
-}
-
-priv const NO_INTS: IntsPick = IntsPick { base: 0, width: 0, planes: false, n: 0, at: 0 }
-
-/// A stream that was not opened yet.
-priv const FORM_CLOSED: u8 = 255
-
-priv fn open_stream(mut z: Lazy, from: u64, n: u64, kind: u64) -> StreamPick fails { SegError } {
-    let at = from
-    let s = StreamPick { form: form_of(kind), n }
-    match s.form {
-        FORM_TEXT => s.list = pick_list(mut z, at, n)?
-        FORM_DECIMAL => s.ints = pick_ints(mut z, mut at, n)?
-        FORM_HEX | FORM_FIXED => {
-            s.count = plane_count(kind)?
-            s.at = at
+/// Appends the variables `at`, which ascend, of stream `s` to `out`. See slots.blood for the forms.
+priv fn take_variables(mut z: Lazy, p: Slots, s: u64, at: [u64], mut out: olly.core.StrList) fails { SegError } {
+    let n = p.count[s]
+    let from = p.at[s]
+    if at.len() > 0 && at[at.len() - 1] >= n { fail bad("variable count does not match the templates") }
+    let vals: Vec<u64> = []
+    match form_of(p.kind[s]) {
+        FORM_TEXT => {
+            skip_filter(mut z, mut from)?
+            entries_at(mut z, pick_list(mut z, from, n)?, at) { _, x => olly.core.list_push(mut out, x) }?
+        }
+        FORM_DECIMAL => {
+            ints_at(mut z, pick_ints(mut z, mut from, n)?, at, mut vals)?
+            push_numbers([], vals, mut out)
         }
         FORM_PREFIXED => {
-            s.count = lazy_u8(mut z, mut at)?.to_u64()
-            s.at = at
-            at += s.count
-            s.ints = pick_ints(mut z, mut at, n)?
+            let len = lazy_u8(mut z, mut from)?.to_u64()
+            let prefix = lazy_get(mut z, from, len)?.to_vec()
+            from += len
+            ints_at(mut z, pick_ints(mut z, mut from, n)?, at, mut vals)?
+            push_numbers(prefix, vals, mut out)
+        }
+        FORM_HEX | FORM_FIXED => {
+            let hex = form_of(p.kind[s]) == FORM_HEX
+            let planes = plane_count(p.kind[s])?
+            let bytes: Vec<Vec<u64>> = Vec.from_fn(planes) { _ => [] }
+            for k in 0..planes { ints_at(mut z, IntsPick { base: 0, width: 1, planes: false, n, at: from + k * n }, at, mut bytes[k])? }
+            for i in 0..at.len() {
+                for k in 0..planes {
+                    let b = bytes[k][i].to_u8()
+                    if hex {
+                        out.data.push_byte(hex_digit(b >> 4))
+                        out.data.push_byte(hex_digit(b & 15))
+                    } else {
+                        out.data.push_byte(b)
+                    }
+                }
+                out.offs.push(out.data.len().to_u32())
+            }
         }
         FORM_WORDS => {
-            let k = lazy_u8(mut z, mut at)?.to_u64()
-            s.list = pick_list(mut z, at, k)?
-            s.at = list_end(mut z, mut s.list)?
+            let k = word_count(mut z, mut from)?
+            skip_filter(mut z, mut from)?
+            let l = pick_list(mut z, from, k)?
+            let ids = IntsPick { base: 0, width: word_planes(k), planes: word_planes(k) > 1, n, at: list_end(mut z, l)? }
+            ints_at(mut z, ids, at, mut vals)?
+            if vals.any({ e => e >= k }) { fail bad("word index out of range") }
+            let words = olly.core.StrList.new()
+            list_all(mut z, l, mut words)?
+            for e in 0..k { if words.entry(e).len() > MAX_WORD { fail bad("word is too long") } }
+            for e in vals { olly.core.list_push(mut out, words.entry(e)) }
         }
         _ => fail bad("unknown variable form")
     }
-    s
 }
 
-/// Appends variable `i` of a stream to `out`.
-priv fn stream_value(mut z: Lazy, mut s: StreamPick, i: u64, mut out: Vec<u8>) fails { SegError } {
-    if i >= s.n { fail bad("variable count does not match the templates") }
-    if s.form == FORM_DECIMAL || s.form == FORM_PREFIXED {
-        if s.form == FORM_PREFIXED { out.push_bytes(lazy_get(mut z, s.at, s.count)?) }
-        push_number(mut out, int_at(mut z, s.ints, i)?)
-        return
+priv fn push_numbers(prefix: [u8], vals: [u64], mut out: olly.core.StrList) {
+    for x in vals {
+        out.data.push_bytes(prefix)
+        push_number(mut out.data, x)
+        out.offs.push(out.data.len().to_u32())
     }
-    if s.form == FORM_HEX || s.form == FORM_FIXED {
-        for k in 0..s.count {
-            let b = lazy_get(mut z, s.at + k * s.n + i, 1)?[0]
-            if s.form == FORM_HEX {
-                out.push_byte(hex_digit(b >> 4))
-                out.push_byte(hex_digit(b & 15))
-            } else {
-                out.push_byte(b)
-            }
-        }
-        return
-    }
-    let e = i
-    if s.form == FORM_WORDS {
-        e = lazy_get(mut z, s.at + i, 1)?[0].to_u64()
-        if e >= s.list.lens.n { fail bad("word index out of range") }
-    }
-    let (from, len) = list_at(mut z, mut s.list, e)?
-    if s.form == FORM_WORDS && len > MAX_WORD { fail bad("word is too long") }
-    out.push_bytes(lazy_get(mut z, from, len)?)
+}
+
+priv fn skip_filter(mut z: Lazy, mut at: u64) fails { SegError } {
+    let n = filter_len(lazy_u8(mut z, mut at)?)?
+    at += n
 }
 
 /// Fills `out` with the template ids of the texts in every frame that has a text of `places`. The others are 0.
@@ -336,27 +370,30 @@ priv fn pick_template_ids(mut z: Lazy, mut p: IntsPick, places: [u64], mut out: 
     }
 }
 
-/// Rebuilds texts from templates. `ids` holds the template of every text of the row group, or at least of the
-/// frames with a picked one. `places` are the picked ones, ascending. The vars layout starts at raw offset `from`; without one no template may have a mark.
-priv fn pick_texts(mut z: Lazy, from: Option<u64>, templates: olly.core.StrList, ids: [u32], places: [u64], mut p: Slots, put: (u64, [u8]) -> ()) fails { SegError } {
-    for e in ids { if e.to_u64() > templates.len() { fail bad("template id out of range") } }
-    if from is .Some(a) {
-        lazy_slots(mut z, a, templates.len(), mut p)?
-    } else {
-        olly.core.fill_all(mut p.first, templates.len() + 1, 0u32)
-        p.count.clear()
-        p.before.clear()
+/// The streams that the texts at `places` take variables from.
+priv fn streams_of(p: Slots, ids: [u32], places: [u64]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(p.count.len(), false)
+    for x in places {
+        if x >= ids.len() || ids[x].to_u64() + 1 >= p.first.len() { continue }
+        let e = ids[x].to_u64()
+        for k in p.first[e]..p.first[e + 1] { out[p.stream[k.to_u64()].to_u64()] = true }
     }
+    out
+}
+
+/// Rebuilds texts from templates. `ids` holds the template of every text of the row group, or at least of the
+/// frames with a picked one. `places` are the picked ones, ascending. `p` is the head of the variables.
+priv fn pick_texts(mut z: Lazy, templates: olly.core.StrList, ids: [u32], places: [u64], p: Slots, put: (u64, [u8]) -> ()) fails { SegError } {
+    for e in ids { if e.to_u64() > templates.len() { fail bad("template id out of range") } }
     let count = p.count.len()
-    let streams: Vec<StreamPick> = Vec.filled(count, StreamPick { form: FORM_CLOSED, n: 0 })
     // Index of the next variable of each stream, after the texts before `done`.
     let next: Vec<u64> = Vec.filled(count, 0u64)
     let seen: Vec<u64> = Vec.filled(templates.len() + 1, 0u64)
     let touched: Vec<u32> = []
     let done: u64 = 0
-    let text: Vec<u8> = []
-    for k in 0..places.len() {
-        let place = places[k]
+    // Stream and index of every variable that is needed, in the order of the texts.
+    let need: Vec<(u32, u32)> = []
+    for place in places {
         if place == NO_PLACE { continue }
         if place >= ids.len() || place < done { fail bad("value index out of range") }
         let frame = place / FRAME_ROWS
@@ -381,18 +418,42 @@ priv fn pick_texts(mut z: Lazy, from: Option<u64>, templates: olly.core.StrList,
         done = place + 1
         let e = ids[place].to_u64()
         if e == templates.len() { continue }
-        text.clear()
-        let t = templates.entry(e)
-        let copied: u64 = 0
         for slot in p.first[e]..p.first[e + 1] {
-            let mark = std.bytes.find_byte(t, copied, t.len(), olly.core.VAR_MARK)
+            let s = p.stream[slot.to_u64()].to_u64()
+            if next[s] >= p.count[s] { fail bad("variable count does not match the templates") }
+            need.push((p.stream[slot.to_u64()], next[s].to_u32()))
+            next[s] += 1
+        }
+    }
+    // Stream by stream, each in ascending order.
+    let start: Vec<u64> = Vec.filled(count + 1, 0u64)
+    for (s, _) in need { start[s.to_u64() + 1] += 1 }
+    for s in 0..count { start[s + 1] += start[s] }
+    let to = start.clone()
+    let at: Vec<u64> = Vec.filled(need.len(), 0u64)
+    // Entry in `vars` of every needed variable.
+    let entry: Vec<u64> = Vec.with_capacity(need.len())
+    for (s, i) in need {
+        at[to[s.to_u64()]] = i.to_u64()
+        entry.push(to[s.to_u64()])
+        to[s.to_u64()] += 1
+    }
+    let vars = olly.core.StrList.new()
+    for s in 0..count { if start[s] < start[s + 1] { take_variables(mut z, p, s, at[start[s]..start[s + 1]], mut vars)? } }
+    let text: Vec<u8> = []
+    let v: u64 = 0
+    for k in 0..places.len() {
+        if places[k] == NO_PLACE || ids[places[k]].to_u64() == templates.len() { continue }
+        text.clear()
+        let t = templates.entry(ids[places[k]].to_u64())
+        let copied: u64 = 0
+        for _ in p.first[ids[places[k]].to_u64()]..p.first[ids[places[k]].to_u64() + 1] {
+            let mark = olly.core.next_mark(t, copied)
             if mark == t.len() { fail bad("variables do not match the templates") }
             text.push_bytes(t[copied..mark])
+            text.push_bytes(vars.entry(entry[v]))
             copied = mark + 1
-            let s = p.stream[slot.to_u64()].to_u64()
-            if streams[s].form == FORM_CLOSED { streams[s] = open_stream(mut z, p.at[s], p.count[s], p.kind[s])? }
-            stream_value(mut z, mut streams[s], next[s], mut text)?
-            next[s] += 1
+            v += 1
         }
         text.push_bytes(t[copied..])
         put(k, text)

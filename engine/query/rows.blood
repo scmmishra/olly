@@ -125,8 +125,13 @@ priv fn scan_rounds(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>, best: std
     let most: u64 = 1
     loop {
         open_ahead(p, best.with({ mut t => bar(t).hi }), walk)?
-        let ended = std.tasks.par_map_dynamic(worker_ids(n), 1) { _ => try row_worker(j, p, walk, best, scanned, most) }
-        for r in move ended { r? }
+        if n == 1 {
+            // The first round of most queries. To wake another thread takes about as long.
+            row_worker(j, p, walk, best, scanned, most)?
+        } else {
+            let ended = std.tasks.par_map_dynamic(worker_ids(n), 1) { _ => try row_worker(j, p, walk, best, scanned, most) }
+            for r in move ended { r? }
+        }
         let (worst, have) = best.with { mut t => (bar(t), t.heap.len()) }
         let (left, guess) = walk.with { mut w => (work_left(w, worst.hi), units_for(w, j.q.limit - have, have)) }
         if left == 0 { return }
@@ -286,7 +291,8 @@ priv fn fetch_rows(j: RowJob, units: [Unit], hits: Vec<Hit>) -> Vec<olly.core.Re
     let most = bytes_held(j.g)
     for p in picks { most += j.segs[p.unit.src.to_u64()].with { f => most_bytes(f, p) } }
     let measure = most > j.g.max_bytes
-    // With fewer picks than threads, several tasks share the columns of one.
+    // With fewer picks than threads, several tasks share the columns of one. Even for a few rows this takes a quarter less time than
+    // one thread: most of the work is to expand about a hundred parts.
     let each = if measure { 1 } else { std.num.min(std.tasks.Tasks.width() / std.num.max(picks.len(), 1), MAX_PARTS) }
     let jobs: Vec<Fetch> = []
     for i in 0..picks.len() {
@@ -382,14 +388,18 @@ priv fn record_bytes(r: olly.core.Record) -> u64 {
     n
 }
 
-/// A size that `pick_bytes` hardly ever passes, from the footer alone: a value is seldom longer than its
-/// decoded chunk. The records are measured again once they are built, so a miss costs memory only briefly.
+/// A size that `pick_bytes` never passes, from the footer alone.
 priv fn most_bytes(seg: olly.seg.Segment, p: Pick) -> u64 {
     let g = seg.meta.groups[p.unit.at.to_u64()]
     let row = RECORD_BYTES
     for i in 0..g.cols.len() {
-        row += g.chunks[i].raw_len.to_u64() + g.chunks[i].value.len()
-        if attr_of(seg, g.cols[i]) is .Some(a) { row += ATTR_BYTES + a.key.len() }
+        let text = g.cols[i] == olly.seg.C_SERVICE || g.cols[i] == olly.seg.C_NAME || g.cols[i] == olly.seg.C_BODY
+        if attr_of(seg, g.cols[i]) is .Some(a) {
+            row += ATTR_BYTES + a.key.len()
+            text = a.ty == olly.core.T_STR
+        }
+        // The longest value of a string column.
+        if text { row += g.chunks[i].hi }
     }
     row * p.rows.len()
 }

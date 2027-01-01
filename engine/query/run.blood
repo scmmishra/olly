@@ -131,7 +131,7 @@ priv fn check_filter(q: olly.core.Query, f: olly.core.Filter) fails { olly.core.
 // ---- selecting rows ----
 
 /// Sets `sel` to the visible rows of the row group that pass `f`.
-priv fn select_rows(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, u: Unit, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+priv fn select_rows(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, u: Unit, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     let rg = u.at.to_u64()
     s.cls = u.cls.clone()
     s.live = u.live

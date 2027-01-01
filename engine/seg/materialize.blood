@@ -13,18 +13,31 @@ priv struct Fetch {
     /// Record of each picked row.
     slots: Vec<u32>
     places: Vec<u64>
-    /// Column whose dictionary entries are in `source_ids`, for derived columns.
-    source: Option<u32>
-    source_ids: Vec<u64>
-    /// Run of each picked row.
+    /// Dictionary columns that were read. Others follow from them or have the same chunk.
+    dicts: Vec<PickedDict>
+    /// Run of each picked row, and the different ones.
     runs: Vec<u64>
+    run_set: Vec<u64>
+    /// Trace entry of each picked row, when a column has one value per trace.
+    traces: Vec<u64>
+}
+
+/// The picked rows of a dictionary column.
+priv struct PickedDict {
+    /// Offset of its chunk in the file.
+    off: u64
+    /// Entry of each row.
+    ids: Vec<u64>
+    /// Values, and the index of the row of each.
+    texts: olly.core.StrList
+    which: Vec<u64>
 }
 
 /// A fetch of `picks`, which may come in any order but have no duplicates.
 priv fn fetch_of(rg: u64, rows: u64, picks: [u32]) -> Fetch {
     let order: Vec<u64> = Vec.from_fn(picks.len()) { k => (picks[k].to_u64() << 32) | k }
     order.sort_u64()
-    Fetch { rg, rows, picks: [(x >> 32).to_u32() for x in order], slots: [(x & 0xFFFF_FFFF).to_u32() for x in order], places: [], source: .None, source_ids: [], runs: [] }
+    Fetch { rg, rows, picks: [(x >> 32).to_u32() for x in order], slots: [(x & 0xFFFF_FFFF).to_u32() for x in order], places: [], dicts: [], runs: [], run_set: [], traces: [] }
 }
 
 /// Full records of the listed rows of row group `rg`, in the order of `rows`, which has no row twice.
@@ -84,26 +97,31 @@ pub fn Segment.materialize_at(s: Segment, rg: u64, rows: [u32], ranks: [u32], co
     if rows.len() == 0 { return out }
     fill_records(s, mut fetch_of(rg, n, rows), mut fetch_of(rg, n, ranks), cols, mut sc, mut out) catch {
         e => {
-            release_columns(mut sc)
+            release_chunks(mut sc)
             fail e
         }
     }
-    release_columns(mut sc)
+    release_chunks(mut sc)
     out
 }
 
 priv fn fill_records(s: Segment, mut f: Fetch, mut by_rank: Fetch, cols: (u32, u32), mut sc: Scratch, mut out: Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    hold_columns(s, f.rg, cols.0, cols.1, mut sc)?
     fill_runs(s, mut f)
+    hold_chunks(s, f.rg, { col, c => is_fetched(f, cols, col, c) }, mut sc)?
     let slots = f.slots.clone()
     let ranked = by_rank.slots.clone()
     let g = s.meta.groups.get_view(f.rg)
     let .Some(g) = g else { return }
     for i in 0..g.cols.len() {
+        if g.chunks[i].enc != Enc.ByTrace || !is_fetched(f, cols, g.cols[i], g.chunks[i]) { continue }
+        fill_traces(s, mut f, by_rank, mut sc)?
+        break
+    }
+    for i in 0..g.cols.len() {
         let col = g.cols[i]
-        if col < cols.0 || col >= cols.1 { continue }
         let c = g.chunks.get_view(i)
         let .Some(c) = c else { continue }
+        if !is_fetched(f, cols, col, c) { continue }
         match col {
             C_TS => {
                 if c.enc != Enc.Time { fail wrong_enc() }
@@ -120,11 +138,15 @@ priv fn fill_records(s: Segment, mut f: Fetch, mut by_rank: Fetch, cols: (u32, u
             C_SERVICE => fetch_strs(s, c, mut f, mut sc) { k, x => out[slots[k].to_u64()].service = std.text.from_utf8_lossy(x) }?
             C_NAME => fetch_strs(s, c, mut f, mut sc) { k, x => out[slots[k].to_u64()].name = std.text.from_utf8_lossy(x) }?
             C_BODY => fetch_bodies(s, c, mut f, mut sc) { k, x => out[slots[k].to_u64()].body = std.text.from_utf8_lossy(x) }?
-            C_BODY_IDS | C_BODY_VARS | C_ORDER => ()
-            // Most columns have no value in the runs of the picked rows, and then nothing is read.
-            _ => if f.runs.any({ r => c.in_run(r) }) { fetch_attr(s, (col - C_ATTRS).to_u64(), c, mut f, mut sc, mut out)? }
+            C_BODY_IDS | C_BODY_VARS => ()
+            _ => fetch_attr(s, (col - C_ATTRS).to_u64(), c, mut f, mut sc, mut out)?
         }
     }
+}
+
+/// Whether the picked rows can have a value in this column. Most columns have none in the runs of the rows, and then nothing is read.
+priv fn is_fetched(f: Fetch, cols: (u32, u32), col: u32, c: Chunk) -> bool {
+    col >= cols.0 && col < cols.1 && col != C_ORDER && (col < C_ATTRS || f.run_set.any({ r => c.in_run(r) }))
 }
 
 priv fn fetch_attr(s: Segment, at: u64, c: Chunk, mut f: Fetch, mut sc: Scratch, mut out: Vec<olly.core.Record>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
@@ -202,9 +224,9 @@ priv fn fetch_bytes(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u
         return
     }
     if c.enc == Enc.DerivedBytes {
-        need_source(s, c.source, mut f, mut sc)?
+        let ids = source_ids(s, c.source, mut f, mut sc)?
         open_chunk(s, c, mut sc)?
-        for k in 0..f.picks.len() { put(k, lazy_get(mut sc.z, f.source_ids[k], 1)?[0]) }
+        for k in 0..ids.len() { put(k, lazy_get(mut sc.z, ids[k], 1)?[0]) }
         return
     }
     if c.enc != Enc.Bytes { fail wrong_enc() }
@@ -220,10 +242,11 @@ priv fn fetch_trace(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u
     let dict = at
     at += n * 16
     let ids = pick_ints(mut sc.z, mut at, f.rows)?
-    for k in 0..f.picks.len() {
-        let e = int_at(mut sc.z, ids, f.picks[k].to_u64())?
-        if e > n { fail bad("value out of range") }
-        if e < n { put(k, lazy_get(mut sc.z, dict + e * 16, 16)?) }
+    let vals: Vec<u64> = []
+    ints_at(mut sc.z, ids, [r.to_u64() for r in f.picks], mut vals)?
+    for k in 0..vals.len() {
+        if vals[k] > n { fail bad("value out of range") }
+        if vals[k] < n { put(k, lazy_get(mut sc.z, dict + vals[k] * 16, 16)?) }
     }
 }
 
@@ -248,25 +271,32 @@ priv fn fetch_parents(s: Segment, c: Chunk, from: u64, mut f: Fetch, mut sc: Scr
     let ends = list + n * 8
     at = ends + frames_in(np) * 4
     let codes = pick_ints(mut sc.z, mut at, np)?
-    // Rows whose span id is wanted, with the picked row.
-    let others: Vec<u64> = []
-    for k in 0..f.picks.len() {
-        let i = f.places[k]
-        if i == NO_PLACE { continue }
-        let code = int_at(mut sc.z, codes, i)?
+    // Picked rows whose parent is in this row group, and the coded way from each to it.
+    let inside: Vec<u64> = []
+    let steps: Vec<u64> = []
+    let (some, which) = real_places(f.places)
+    let vals: Vec<u64> = []
+    ints_at(mut sc.z, codes, some, mut vals)?
+    let frame_codes: Vec<u64> = []
+    for j in 0..some.len() {
+        let i = some[j]
+        let k = which[j]
+        let code = vals[j]
         if code != 0 {
-            let other = row_before(f.picks[k].to_u64(), code - 1)
-            if other >= f.rows { fail bad("parent row has no span id") }
-            others.push((other << 32) | k)
+            inside.push(k)
+            steps.push(code - 1)
             continue
         }
         let frame = i / FRAME_ROWS
         let used = end_of(mut sc.z, ends, frame)?
-        for j in frame * FRAME_ROWS..i { if int_at(mut sc.z, codes, j)? == 0 { used += 1 } }
+        int_run(mut sc.z, codes, frame * FRAME_ROWS, i - frame * FRAME_ROWS, mut frame_codes)?
+        for x in frame_codes { if x == 0 { used += 1 } }
         if used >= n { fail bad("too few listed ids") }
         put(k, lazy_get(mut sc.z, list + used * 8, 8)?)
     }
-    if others.len() == 0 { return }
+    if inside.len() == 0 { return }
+    let rows_of_parents = rows_near(s, f, [f.picks[k].to_u64() for k in inside], steps, mut sc)?
+    let others: Vec<u64> = Vec.from_fn(inside.len()) { j => (rows_of_parents[j] << 32) | inside[j] }
     others.sort_u64()
     let .Some(spans) = s.chunk(f.rg, C_SPAN) else { fail bad("parent row has no span id") }
     if spans.enc != Enc.Fixed8 { fail wrong_enc() }
@@ -280,6 +310,55 @@ priv fn fetch_parents(s: Segment, c: Chunk, from: u64, mut f: Fetch, mut sc: Scr
     }
 }
 
+/// For this many rows `rows_near` lists the rows of all traces. For fewer it looks for the neighbours of each.
+priv const MANY_PARENTS: u64 = 64
+
+/// For each of `rows`, which ascend, the row that is so many rows of its trace away, see Parents in cols.blood.
+priv fn rows_near(s: Segment, f: Fetch, rows: [u64], steps: [u64], mut sc: Scratch) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let out: Vec<u64> = Vec.with_capacity(rows.len())
+    if s.chunk(f.rg, C_TRACE).is_none() {
+        // All rows count as one trace.
+        for j in 0..rows.len() { out.push(row_before(rows[j], steps[j])) }
+        if out.any({ r => r >= f.rows }) { fail bad("parent row has no span id") }
+        return out
+    }
+    let (p, n) = open_traces(s, f, mut sc)?
+    if rows.len() > MANY_PARENTS {
+        let vals: Vec<u64> = []
+        int_run(mut sc.z, p, 0, f.rows, mut vals)?
+        if vals.any({ e => e > n }) { fail bad("value out of range") }
+        let ids: Vec<u32> = [e.to_u32() for e in vals]
+        let t = trace_rows(ids, n + 1)
+        for j in 0..rows.len() {
+            let .Some(r) = near_row(t, ids, rows[j], steps[j]) else { fail bad("parent row has no span id") }
+            out.push(r)
+        }
+        return out
+    }
+    // The entries of one frame of rows, and where it starts.
+    let frame: Vec<u64> = []
+    let have = NO_PLACE
+    for j in 0..rows.len() {
+        let later = steps[j] & 1 == 1
+        let left = if later { (steps[j] >> 1) + 1 } else { steps[j] >> 1 }
+        let trace = NO_PLACE
+        let r = rows[j]
+        loop {
+            let start = r / FRAME_ROWS * FRAME_ROWS
+            if start != have {
+                int_run(mut sc.z, p, start, std.num.min(FRAME_ROWS, f.rows - start), mut frame)?
+                have = start
+            }
+            if trace == NO_PLACE { trace = frame[r - start] } else if frame[r - start] == trace { left -= 1 }
+            if left == 0 { break }
+            if (later && r + 1 == f.rows) || (!later && r == 0) { fail bad("parent row has no span id") }
+            if later { r += 1 } else { r -= 1 }
+        }
+        out.push(r)
+    }
+    out
+}
+
 priv fn fill_runs(s: Segment, mut f: Fetch) {
     let runs = s.meta.groups[f.rg].runs.view_of()
     let run: u64 = 0
@@ -290,41 +369,40 @@ priv fn fill_runs(s: Segment, mut f: Fetch) {
             end += runs[run]
         }
         f.runs.push(run)
+        if f.run_set.len() == 0 || f.run_set[f.run_set.len() - 1] != run { f.run_set.push(run) }
     }
 }
 
-/// Fills `f.source_ids` with the dictionary entry of every picked row in column `col`.
-priv fn need_source(s: Segment, col: u32, mut f: Fetch, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    if f.source == .Some(col) { return }
-    f.source = .None
-    if col == C_ORDER {
-        f.source_ids = f.runs.clone()
-        f.source = .Some(col)
-        return
-    }
+/// The dictionary entry of every picked row in column `col`, from which another column follows.
+priv fn source_ids(s: Segment, col: u32, mut f: Fetch, mut sc: Scratch) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    if col == C_ORDER { return f.runs.clone() }
     let .Some(c) = s.chunk(f.rg, col) else { fail bad("source column is missing") }
     if c.enc != Enc.Dict { fail wrong_enc() }
-    open_chunk(s, c, mut sc)?
-    f.source_ids.clear()
-    let _ = dict_ids(mut sc.z, f, mut f.source_ids)?
-    f.source = .Some(col)
+    f.dicts[need_dict(s, c, mut f, mut sc)?].ids.clone()
 }
 
-/// Reads the entry of every picked row in the open Dict chunk. Returns its list.
-priv fn dict_ids(mut z: Lazy, f: Fetch, mut out: Vec<u64>) -> ListPick fails { SegError } {
+/// Reads the picked rows of a Dict chunk, unless a column with the same bytes was read before. Returns their index in `f.dicts`.
+priv fn need_dict(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    for i in 0..f.dicts.len() { if f.dicts[i].off == c.off && c.stored_len > 0 { return i } }
+    open_chunk(s, c, mut sc)?
     let at: u64 = 0
-    let n = lazy_u32(mut z, mut at)?
+    let n = lazy_u32(mut sc.z, mut at)?
     if n > f.rows { fail bad("more dictionary entries than rows") }
-    let list = pick_list(mut z, at, n)?
-    at = list_end(mut z, mut list)?
-    let _ = pick_ints(mut z, mut at, n + 1)?
-    let ids = pick_ints(mut z, mut at, f.rows)?
-    for r in f.picks {
-        let e = int_at(mut z, ids, r.to_u64())?
-        if e > n { fail bad("value out of range") }
-        out.push(e)
-    }
-    list
+    let list = pick_list(mut sc.z, at, n)?
+    at = list_end(mut sc.z, list)?
+    let _ = pick_ints(mut sc.z, mut at, n + 1)?
+    let p = pick_ints(mut sc.z, mut at, f.rows)?
+    let ids: Vec<u64> = []
+    ints_at(mut sc.z, p, [r.to_u64() for r in f.picks], mut ids)?
+    if ids.any({ e => e > n }) { fail bad("value out of range") }
+    let texts = olly.core.StrList.new()
+    let which: Vec<u64> = []
+    put_entries(mut sc.z, list, ids) { k, x =>
+        which.push(k)
+        olly.core.list_push(mut texts, x)
+    }?
+    f.dicts.push(PickedDict { off: c.off, ids, texts, which })
+    f.dicts.len() - 1
 }
 
 priv fn fetch_strs(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u64, [u8]) -> ()) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
@@ -333,13 +411,12 @@ priv fn fetch_strs(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u6
             for k in 0..f.picks.len() { put(k, c.value) }
         }
         .Dict => {
-            open_chunk(s, c, mut sc)?
-            let ids: Vec<u64> = []
-            let list = dict_ids(mut sc.z, f, mut ids)?
-            put_entries(mut sc.z, mut list, ids, put)?
+            let i = need_dict(s, c, mut f, mut sc)?
+            for j in 0..f.dicts[i].which.len() { put(f.dicts[i].which[j], f.dicts[i].texts.entry(j)) }
         }
         .Derived => fetch_derived(s, c, mut f, mut sc, put)?
-        .Plain | .Prefixed | .Numbered | .Ipv4 | .Split => {
+        .ByTrace => fetch_by_trace(s, c, mut f, mut sc, put)?
+        .Plain | .Prefixed | .Numbered | .Ip | .Split => {
             let at = start_places(s, c, mut f, mut sc)?
             fetch_flat(c, at, f, mut sc, put)?
         }
@@ -348,17 +425,56 @@ priv fn fetch_strs(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u6
 }
 
 priv fn fetch_derived(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u64, [u8]) -> ()) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    need_source(s, c.source, mut f, mut sc)?
+    let source = source_ids(s, c.source, mut f, mut sc)?
     open_chunk(s, c, mut sc)?
     let at: u64 = 0
     let n = lazy_u32(mut sc.z, mut at)?
     let list = pick_list(mut sc.z, at, n)?
-    at = list_end(mut sc.z, mut list)?
+    at = list_end(mut sc.z, list)?
     let m = lazy_u32(mut sc.z, mut at)?
     let map = pick_ints(mut sc.z, mut at, m)?
+    let entry_of: Vec<u64> = []
+    int_run(mut sc.z, map, 0, m, mut entry_of)?
+    if source.any({ e => e >= m }) { fail bad("value index out of range") }
+    put_entries(mut sc.z, list, [entry_of[e] for e in source], put)?
+}
+
+/// Fills `f.traces`. `by_rank` are the same rows.
+priv fn fill_traces(s: Segment, mut f: Fetch, by_rank: Fetch, mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let (ids, _) = open_traces(s, f, mut sc)?
+    let vals: Vec<u64> = []
+    ints_at(mut sc.z, ids, [r.to_u64() for r in by_rank.picks], mut vals)?
+    let of_record: Vec<u64> = Vec.filled(vals.len(), 0u64)
+    for k in 0..vals.len() { of_record[by_rank.slots[k].to_u64()] = vals[k] }
+    f.traces = [of_record[x.to_u64()] for x in f.slots]
+}
+
+/// Opens the trace ids of the row group. Returns the entries of the rows and the number of traces.
+priv fn open_traces(s: Segment, f: Fetch, mut sc: Scratch) -> (IntsPick, u64) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let .Some(c) = s.chunk(f.rg, C_TRACE) else { fail bad("no trace ids") }
+    if c.enc != Enc.Trace { fail wrong_enc() }
+    open_chunk(s, c, mut sc)?
+    let at: u64 = 0
+    let n = lazy_u32(mut sc.z, mut at)?
+    at += n * 16
+    (pick_ints(mut sc.z, mut at, f.rows)?, n)
+}
+
+priv fn fetch_by_trace(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u64, [u8]) -> ()) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let at = start_places(s, c, mut f, mut sc)?
+    let n = lazy_u32(mut sc.z, mut at)?
+    let list = pick_list(mut sc.z, at, n)?
+    at = list_end(mut sc.z, list)?
+    let m = lazy_u32(mut sc.z, mut at)?
+    let map = pick_ints(mut sc.z, mut at, m)?
+    let entry_of: Vec<u64> = []
+    int_run(mut sc.z, map, 0, m, mut entry_of)?
     let ids: Vec<u64> = []
-    for e in f.source_ids { ids.push(int_at(mut sc.z, map, e)?) }
-    put_entries(mut sc.z, mut list, ids, put)?
+    for k in 0..f.places.len() {
+        if f.places[k] != NO_PLACE && (f.traces[k] >= m || entry_of[f.traces[k]] >= n) { fail bad("a value is missing") }
+        ids.push(if f.places[k] == NO_PLACE { n } else { entry_of[f.traces[k]] })
+    }
+    put_entries(mut sc.z, list, ids, put)?
 }
 
 /// String encodings without a dictionary. `from` is the raw offset after the bitmap.
@@ -370,16 +486,8 @@ priv fn fetch_flat(c: Chunk, from: u64, f: Fetch, mut sc: Scratch, put: (u64, [u
         return
     }
     let text: Vec<u8> = []
-    if c.enc == Enc.Ipv4 {
-        for k in 0..f.places.len() {
-            let i = f.places[k]
-            if i == NO_PLACE { continue }
-            let ip: u32 = 0
-            for b in 0u64..4 { ip |= lazy_get(mut sc.z, at + b * np + i, 1)?[0].to_u32() << (b * 8).to_u32() }
-            text.clear()
-            push_ipv4(mut text, ip)
-            put(k, text)
-        }
+    if c.enc == Enc.Ip {
+        fetch_ips(np, at, f, mut sc, put)?
         return
     }
     if c.enc != Enc.Plain {
@@ -398,13 +506,73 @@ priv fn fetch_flat(c: Chunk, from: u64, f: Fetch, mut sc: Scratch, put: (u64, [u
         return
     }
     let list = pick_list(mut sc.z, at, np)?
-    for k in 0..f.places.len() {
-        if f.places[k] == NO_PLACE { continue }
-        let (to, len) = list_at(mut sc.z, mut list, f.places[k])?
+    let (some, which) = real_places(f.places)
+    entries_at(mut sc.z, list, some) { k, x =>
         text.truncate(stem)
-        text.push_bytes(lazy_get(mut sc.z, to, len)?)
-        put(k, text)
+        text.push_bytes(x)
+        put(which[k], text)
+    }?
+}
+
+priv fn fetch_ips(np: u64, from: u64, f: Fetch, mut sc: Scratch, put: (u64, [u8]) -> ()) fails { SegError } {
+    let at = from
+    let n6 = lazy_u32(mut sc.z, mut at)?
+    let nw = lazy_u32(mut sc.z, mut at)?
+    let nt = lazy_u32(mut sc.z, mut at)?
+    if n6 + nw + nt > np { fail bad("more addresses than values") }
+    let n4 = np - n6 - nw - nt
+    let (some, which) = real_places(f.places)
+    if some.len() == 0 { return }
+    // Places among the values of the same kind, and the picked row of each.
+    let places: [Vec<u64>; 4] = [[], [], [], []]
+    let owners: [Vec<u64>; 4] = [[], [], [], []]
+    if n4 == np {
+        places[0] = some
+        owners[0] = which
+    } else {
+        let kinds = lazy_get(mut sc.z, at, np)?
+        let seen: [u64; 4] = [0; 4]
+        let i: u64 = 0
+        for k in 0..some.len() {
+            while i <= some[k] {
+                if kinds[i] > KIND_TEXT { fail bad("unknown kind of address") }
+                seen[kinds[i].to_u64()] += 1
+                i += 1
+            }
+            let kind = kinds[some[k]].to_u64()
+            places[kind].push(seen[kind] - 1)
+            owners[kind].push(which[k])
+        }
+        at += np
     }
+    let text: Vec<u8> = []
+    let vals: Vec<u64> = []
+    ints_at(mut sc.z, IntsPick { base: 0, width: 4, planes: true, n: n4, at }, places[0], mut vals)?
+    at += n4 * 4
+    for k in 0..vals.len() {
+        text.clear()
+        push_ipv4(mut text, vals[k].to_u32())
+        put(owners[0][k], text)
+    }
+    for kind in [KIND_V6, KIND_WIDTHS] {
+        let n = if kind == KIND_V6 { n6 } else { nw }
+        let mine = places[kind.to_u64()].view_of()
+        let low: Vec<u64> = []
+        let widths: Vec<u64> = []
+        ints_at(mut sc.z, IntsPick { base: 0, width: 8, planes: true, n, at }, mine, mut vals)?
+        ints_at(mut sc.z, IntsPick { base: 0, width: 8, planes: true, n, at: at + n * 8 }, mine, mut low)?
+        at += n * 16
+        if kind == KIND_WIDTHS {
+            ints_at(mut sc.z, IntsPick { base: 0, width: 2, planes: true, n, at }, mine, mut widths)?
+            at += n * 2
+        }
+        for k in 0..vals.len() {
+            text.clear()
+            if kind == KIND_V6 { push_ipv6(mut text, vals[k], low[k]) } else { push_wide_ipv6(mut text, vals[k], low[k], widths[k]) }
+            put(owners[kind.to_u64()][k], text)
+        }
+    }
+    if places[3].len() > 0 { entries_at(mut sc.z, pick_list(mut sc.z, at, nt)?, places[3]) { k, x => put(owners[3][k], x) }? }
 }
 
 priv fn fetch_split(np: u64, from: u64, f: Fetch, mut sc: Scratch, put: (u64, [u8]) -> ()) fails { SegError } {
@@ -414,24 +582,18 @@ priv fn fetch_split(np: u64, from: u64, f: Fetch, mut sc: Scratch, put: (u64, [u
     let n = lazy_u32(mut sc.z, mut at)?
     if n > np { fail bad("more templates than rows") }
     let list = pick_list(mut sc.z, at, n)?
-    for e in 0..n {
-        let (to, len) = list_at(mut sc.z, mut list, e)?
-        olly.core.list_push(mut templates, lazy_get(mut sc.z, to, len)?)
-    }
-    at = list_end(mut sc.z, mut list)?
+    list_all(mut sc.z, list, mut templates)?
+    at = list_end(mut sc.z, list)?
     let p = pick_ints(mut sc.z, mut at, np)?
     let ids: Vec<u32> = []
     pick_template_ids(mut sc.z, mut p, f.places, mut ids)?
     for k in f.places { if k != NO_PLACE && ids[k] >= n { fail bad("value without a template") } }
-    pick_texts(mut sc.z, .Some(at), templates, ids, f.places, mut sc.slots, put)?
+    lazy_slots(mut sc.z, at, n, mut sc.slots)?
+    pick_texts(mut sc.z, templates, ids, f.places, sc.slots, put)?
 }
 
-/// `body` of a row group: templates in three chunks, or a string column.
+/// `body` of a row group.
 priv fn fetch_bodies(s: Segment, c: Chunk, mut f: Fetch, mut sc: Scratch, put: (u64, [u8]) -> ()) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    if c.enc != Enc.Templates {
-        fetch_strs(s, c, mut f, mut sc, put)?
-        return
-    }
     let templates = olly.core.StrList.new()
     s.read_templates(f.rg, mut sc, mut templates)?
     let ids: Vec<u32> = []

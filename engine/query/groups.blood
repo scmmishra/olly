@@ -264,7 +264,9 @@ priv fn add_group(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan,
     let only_rows = j.q.group_by.len() == 0 && !j.plan.wants.any({ x => x.kind != S_ROWS })
     if u.known == UNKNOWN && add_runs(j, u, seg, mut w, mut t)? { return }
     let n = u.known.to_u64()
-    if u.known == UNKNOWN || !only_rows || !covers(u.t, u.min_ts, u.max_ts) {
+    if u.known == UNKNOWN && u.whole is .Some((e, count)) && only_rows && covers(u.t, u.min_ts, u.max_ts) {
+        n = u.sure.to_u64() + count_whole(j.f, seg, u.at.to_u64(), count.to_u64(), e.to_u64(), mut w.s)?
+    } else if u.known == UNKNOWN || !only_rows || !covers(u.t, u.min_ts, u.max_ts) {
         select_rows(j.f, j.q, j.pats, seg, u, mut w.s, mut w.sel)?
         n = count_bits(w.sel)
     }

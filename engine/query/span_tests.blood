@@ -1,0 +1,155 @@
+namespace olly.query
+
+// Body searches on templates with spans (seg/spans.blood), against the oracle.
+
+/// True when some template of row group `rg` holds the mark of a span.
+priv fn spans_in(w: World, rg: u64) -> bool needs { std.sys.Fs } {
+    w.segs[0].with { f =>
+        let l = olly.core.StrList.new()
+        f.read_templates(rg, mut olly.seg.Scratch.new(), mut l) catch { _ => return false }
+        has_span(l.data)
+    }
+}
+
+/// Row groups of 60 rows, each with spans of another kind.
+priv fn spanned() -> Vec<olly.core.Record> {
+    let words: [str; 7] = ["left7", "Right", "über", "a", "x1", "ÜBER_b", "deadbeef"]
+    Vec.from_fn(420) { i =>
+        let k = i % 60
+        let run = std.text.join(Vec.from_fn(1 + k % 6) { j => words[(k * 3 + j * (1 + k / 7)) % 7].clone() }, if k % 4 == 0 { ", " } else { " " })
+        let body = match i / 60 {
+            // A run between separators, with a word at its start, in its middle and at its end.
+            0 => "[$run] took ${k}ms"
+            // A run that static words touch, which it may hold as well.
+            1 => "Right left7 $run x1 end"
+            // A string that may be empty, and holds the separators around it.
+            2 => "{\"m\":\"${"a:b-\\\" ".repeat(k % 5)}\",\"n\":$k}"
+            // Everything after a line break, which may be nothing.
+            3 => "left7 $k\n${"\tat a.b(x:$k)\n".repeat(k % 4)}"
+            // A span next to a variable of one token.
+            4 => "$k ($run) k$k"
+            // Two spans with one separator between them.
+            5 => "$run;$run"
+            // Nothing but separators in some rows.
+            _ => "\"${" -".repeat(k % 5)}\"\"$run\""
+        }
+        body_rec(i, body)
+    }
+}
+
+test "every part of a body with spans is found where it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = spanned()
+        let w = one_segment(dir, recs, 60)?
+        defer close_world(move w)
+        for rg in 0..7 { assert spans_in(w, rg) }
+        let wrong: u64 = 0
+        for i in 0..recs.len() {
+            if i % 13 != 0 { continue }
+            let s = recs[i].body.clone()
+            for from in 0..s.len() {
+                if !s.is_char_boundary(from) { continue }
+                for len in [1u64, 2, 3, 5, 8, 13, 30] {
+                    if from + len > s.len() || !s.is_char_boundary(from + len) { continue }
+                    let part = s[from..from + len].clone()
+                    if hits(body_contains(part, false), [], recs, w) == std.u64.MAX { wrong += 1 }
+                    if hits(body_contains(std.text.ascii_lower_str(part), true), [], recs, w) == std.u64.MAX { wrong += 1 }
+                    if hits(body_token(std.text.ascii_lower_str(part)), [], recs, w) == std.u64.MAX { wrong += 1 }
+                }
+            }
+            for len in 0..s.len() + 1 {
+                if !s.is_char_boundary(len) { continue }
+                let part = s[..len].clone()
+                for f in [body_prefix(part, false), body_cmp(.Eq, part), body_cmp(.Ne, part), body_cmp(.Le, part)] { if hits(f, [], recs, w) == std.u64.MAX { wrong += 1 } }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+test "needles that are in no body although their parts are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = spanned()
+        let w = one_segment(dir, recs, 60)?
+        defer close_world(move w)
+        let texts: [str; 24] = [
+            "left7 x1 left7", "eft", "left", "left7] took", "[left7 ", "RIGHT left7", "a] took 0ms", "end x1", "(a) k", "0 (left7", "\"\"", "\"\",\"n\":0", "\n\n", "left7 0\n", "left7 4\n",
+            ";", "a;a", "\" -\"", " - -", "-\"\"a", "deadbee", "deadbeef0", "ber_b", "k5 ",
+        ]
+        for text in texts {
+            let low = std.text.ascii_lower_str(text)
+            for f in [body_contains(text, false), body_contains(low, true), body_prefix(text, false), body_prefix(low, true), body_token(low), body_cmp(.Eq, text), body_cmp(.Ne, text)] {
+                let n = hits(f, [], recs, w)
+                assert n != std.u64.MAX && hits(.Not(Box.new(f.clone())), [], recs, w) == recs.len() - n
+            }
+            assert hits(olly.core.Filter.In { field: olly.core.Field.Body, values: [.Str(text.clone()), .Str(recs[7].body.clone()), .Str(recs[184].body.clone())] }, [], recs, w) != std.u64.MAX
+        }
+        for re in ["^left7 [0-9]+\n$", r"\(a[ ,]", "(?i)über.*;", "^\"\""] { assert hits(olly.core.Filter.Regex { field: olly.core.Field.Body, re: 0 }, [re.clone()], recs, w) != std.u64.MAX }
+    }
+}
+
+// A `str` cannot hold a mark, so the templates are judged directly.
+test "a needle with the mark of a span matches no template, and no search finds a mark" {
+    let pats = olly.api.Patterns.compile([])?
+    let mark: [u8; 1] = [olly.core.SPAN_MARK]
+    // The template of "id 7 x".
+    let t: [u8; 6] = [0x69, 0x64, 0x20, olly.core.SPAN_MARK, 0x20, 0x78]
+    for f in [body_contains("id ", true), body_prefix("id ", false), body_token("id")] {
+        let n = prepare(f)
+        assert classify(f, n, pats, t) == EVERY_ROW
+        n.in_no_text = has_mark(mark)
+        assert n.in_no_text && classify(f, n, pats, t) == NO_ROW
+    }
+    // In the span, across its start, across its end, over all of it, and nowhere.
+    assert classify(body_contains("a b", false), prepare(body_contains("a b", false)), pats, t) == SEARCH
+    for text in ["d a", "a x", "a b x", "id a b c x", "d  x", " "] {
+        let f = body_contains(text, false)
+        assert classify(f, prepare(f), pats, t) == if text == " " { EVERY_ROW } else { REBUILD }
+    }
+    for text in ["id x", "id a b x"] { assert classify(body_cmp(.Eq, text), prepare(body_cmp(.Eq, text)), pats, t) == REBUILD }
+    for text in ["ix a", "ida", "id "] { assert classify(body_cmp(.Eq, text), prepare(body_cmp(.Eq, text)), pats, t) == NO_ROW }
+}
+
+/// A value for a place of a shape: nothing, a token, or several.
+priv fn random_value(mut r: std.rand.Rng) -> str {
+    let s = ""
+    for k in 0..r.below(5) {
+        if k > 0 { s.push([" ", " ", " ", ", ", "-", ". "][r.below(6)]) }
+        s.push(["1", "2a", "a1", "é2", "a", "B", "ab", "é", "aab", "_"][r.below(10)])
+    }
+    s
+}
+
+test "differential: body searches on random spans" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let shapes: Vec<(str, str, str)> = Vec.from_fn(3) { _ =>
+            let wrap: [(str, str); 6] = [("[", "]"), ("\"", "\""), ("a ", " b1"), (" ", "."), ("x\n", ""), ("(", ") a")]
+            let w = wrap[r.below(6)]
+            let start = random_text(mut r, 3)
+            let end = random_text(mut r, 3)
+            ("$start${w.0}", "${w.1}$end", wrap[r.below(6)].0.clone())
+        }
+        let recs: Vec<olly.core.Record> = Vec.from_fn(160) { i =>
+            let (a, b, c) = shapes[r.below(3)].clone()
+            let body = if i < 120 { "$a${random_value(mut r)}$b" } else { "$a${random_value(mut r)}$b$c${random_value(mut r)}" }
+            body_rec(i, body)
+        }
+        let w = one_segment(dir, recs[..130], 65)?
+        defer close_world(move w)
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[130..])))
+        let wrong: u64 = 0
+        for i in 0..80 {
+            let f = random_search(mut r, recs)
+            let g = if i % 5 == 0 { olly.core.Filter.Not(Box.new(f)) } else if i % 5 == 1 { olly.core.Filter.And([f, olly.core.Filter.Not(Box.new(random_search(mut r, recs)))]) } else { f }
+            if hits(g, [], recs, w) == std.u64.MAX { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}

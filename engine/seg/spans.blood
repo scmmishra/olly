@@ -1,0 +1,420 @@
+namespace olly.seg
+
+// Third pass over the templates of a row group, for bodies only. The second pass (merge.blood) joins templates with the
+// same separators and the same number of tokens. So a run of words, a JSON wrapper or a stack trace gives a template to
+// every length. This pass cuts a template into items, and a place where items differ becomes a span.
+//
+// It goes in stages. A template with FINAL_ROWS rows or more after a stage is final. Only the others go on, because a span
+// hides the numbers and ids inside it from the forms of slots.blood. The items of a stage are
+//
+//   1. a run of tokens joined by one space or by ", ", and everything after the first line break
+//   2. the same, and everything between two quotes
+//
+// Each stage starts from the templates of the second pass. Templates with the same bytes around their items form a group,
+// which becomes one template. Items that are equal in the whole group stay static text. Of the others, what all of them
+// start or end with, up to a separator, stays static as well. What is left becomes a variable: VAR_MARK when it is one
+// token in every template of the group, else SPAN_MARK. Variables of the second pass inside a span are put back into it.
+//
+// At the end a template with less than KEEP_ROWS rows is dropped, and so are the ones with the fewest rows while all
+// together take more than MAX_TEMPLATE_BYTES. Their bodies go to one template that is a single SPAN_MARK, `WHOLE`: the
+// whole body is its variable. So a row group of any bodies has few templates.
+//
+// The result depends on the texts and their order alone. The time is linear in the size of the templates and the bodies.
+
+priv const FINAL_ROWS: u64 = 16
+priv const STAGES: u64 = 2
+priv const KEEP_ROWS: u64 = 4
+/// Bounds the template list of a row group, and with it the template index of a segment.
+priv const MAX_TEMPLATE_BYTES: u64 = 131_072
+
+/// The template of the bodies that share none.
+priv const WHOLE: [u8; 1] = [olly.core.SPAN_MARK]
+
+/// A part of a template as a range of the bytes of the list.
+@derive(Copy)
+priv struct Range {
+    from: u32
+    to: u32
+}
+
+/// A variable of a new template, in the template of the second pass.
+@derive(Copy)
+priv struct Hole {
+    from: u32
+    to: u32
+    span: bool
+}
+
+/// What happens to one place of a group: the first `head` and the last `tail` bytes of its items stay.
+@derive(Copy)
+priv struct Place {
+    same: bool
+    head: u32
+    tail: u32
+    span: bool
+}
+
+/// Working space, reused for every row group.
+priv struct Spanner {
+    rows: Vec<u64>
+    /// Templates that are not final yet.
+    open: Vec<u32>
+    /// Items of the open templates, and the first of each of them, plus one end entry.
+    items: Vec<Range>
+    first: Vec<u32>
+    shapes: olly.core.Interner
+    shape: Vec<u8>
+    shape_of: Vec<u32>
+    places: Vec<Place>
+    /// The new templates, and the one of each old template.
+    made: olly.core.Interner
+    made_of: Vec<u32>
+    /// The variables of each old template in its new one. Empty for a template that stays as it is.
+    holes: Vec<Hole>
+    holes_of: Vec<Range>
+    stays: Vec<bool>
+    vars: olly.core.StrList
+    /// Bitmap of the variables that are spans. Empty when there are none.
+    spans: Vec<u64>
+}
+
+priv fn spanner_new() -> Spanner {
+    Spanner {
+        rows: [], open: [], items: [], first: [], shapes: olly.core.interner_new(), shape: [], shape_of: [], places: [], made: olly.core.interner_new()
+        made_of: [], holes: [], holes_of: [], stays: [], vars: olly.core.StrList.new(), spans: []
+    }
+}
+
+/// Joins templates in `list` by spans. `ids` holds the template of each text and `vars` the variables of all texts, in
+/// order. Both follow the change. `x.spans` says which variables are spans.
+priv fn span_templates(mut x: Spanner, mut list: olly.core.StrList, mut ids: Vec<u64>, mut vars: olly.core.StrList) {
+    let n = list.len()
+    x.spans.clear()
+    olly.core.fill_all(mut x.rows, n, 0u64)
+    for e in ids { x.rows[e] += 1 }
+    x.open.clear()
+    for e in 0..n { if x.rows[e] < FINAL_ROWS { x.open.push(e.to_u32()) } }
+    if x.open.len() == 0 && list.data.len() <= MAX_TEMPLATE_BYTES { return }
+    olly.core.interner_reset(mut x.made, n)
+    olly.core.fill_all(mut x.made_of, n, 0u32)
+    olly.core.fill_all(mut x.holes_of, n, Range { from: 0, to: 0 })
+    olly.core.fill_all(mut x.stays, n, true)
+    x.holes.clear()
+    for e in 0..n { if x.rows[e] >= FINAL_ROWS { x.made_of[e] = olly.core.intern(mut x.made, list.entry(e)).to_u32() } }
+    for stage in 1..STAGES + 1 { run_stage(mut x, list, stage) }
+    drop_templates(mut x, list)
+    fill_holes(mut x, list, ids, vars)
+    std.mem.swap(mut x.vars, mut vars)
+    for i in 0..ids.len() { ids[i] = x.made_of[ids[i]].to_u64() }
+    list = x.made.list.clone()
+}
+
+/// Moves the bodies of templates that are not worth their place to `WHOLE`.
+priv fn drop_templates(mut x: Spanner, list: olly.core.StrList) {
+    let made = std.mem.replace(mut x.made, olly.core.interner_new())
+    let n = made.list.len()
+    let rows: Vec<u64> = Vec.filled(n, 0u64)
+    for e in 0..list.len() { rows[x.made_of[e].to_u64()] += x.rows[e] }
+    // Those with the most rows first.
+    let order: Vec<u64> = Vec.from_fn(n) { t => t }
+    order.sort_by { a, b => if rows[a] == rows[b] { a.cmp(b) } else { rows[b].cmp(rows[a]) } }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    let bytes: u64 = 0
+    for t in order {
+        let len = made.list.entry(t).len()
+        if rows[t] < KEEP_ROWS || len > MAX_TEMPLATE_BYTES - bytes { continue }
+        keep[t] = true
+        bytes += len
+    }
+    let number: Vec<u32> = []
+    for t in 0..n { number.push(if keep[t] { olly.core.intern(mut x.made, made.list.entry(t)).to_u32() } else { 0 }) }
+    for e in 0..list.len() {
+        let t = x.made_of[e].to_u64()
+        if keep[t] {
+            x.made_of[e] = number[t]
+            continue
+        }
+        x.made_of[e] = olly.core.intern(mut x.made, WHOLE).to_u32()
+        x.stays[e] = false
+        x.holes_of[e] = Range { from: x.holes.len().to_u32(), to: x.holes.len().to_u32() + 1 }
+        x.holes.push(Hole { from: list.offs[e], to: list.offs[e + 1], span: true })
+    }
+}
+
+/// Groups the open templates and makes a template of every group that is final after this stage. The others stay open.
+priv fn run_stage(mut x: Spanner, list: olly.core.StrList, stage: u64) {
+    x.items.clear()
+    x.first.clear()
+    x.shape_of.clear()
+    olly.core.interner_reset(mut x.shapes, x.open.len())
+    x.shape.resize_u8(shape_room(longest_in(list)), 0)
+    for e in x.open {
+        x.first.push(x.items.len().to_u32())
+        let n = cut_items(list, e.to_u64(), stage > 1, mut x.items, mut x.shape.slice_mut(0, x.shape.len()))
+        x.shape_of.push(olly.core.intern(mut x.shapes, x.shape.view_range(0, n)).to_u32())
+    }
+    x.first.push(x.items.len().to_u32())
+    // Members of every group, as places in `open`, in order.
+    let ends: Vec<u64> = Vec.filled(x.shapes.list.len() + 1, 0u64)
+    for s in x.shape_of { ends[s.to_u64() + 1] += 1 }
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let next = ends.clone()
+    let members: Vec<u32> = Vec.filled(x.open.len(), 0u32)
+    for k in 0..x.open.len() {
+        let s = x.shape_of[k].to_u64()
+        members[next[s]] = k.to_u32()
+        next[s] += 1
+    }
+    let left: Vec<u32> = []
+    for g in 0..ends.len() - 1 {
+        let group = members[ends[g]..ends[g + 1]]
+        let rows: u64 = 0
+        for k in group { rows += x.rows[x.open[k.to_u64()].to_u64()] }
+        if rows >= FINAL_ROWS || stage == STAGES { join_group(mut x, list, group) } else { for k in group { left.push(x.open[k.to_u64()]) } }
+    }
+    // The groups come in the order of their first members, and the templates of the next stage in the order of the list.
+    std.slice.sort_u32(mut left)
+    x.open = left
+}
+
+@inline
+priv fn in_token(t: [u8], at: u64) -> bool { at < t.len() && olly.core.TOKEN_BYTE[t[at].to_u64()] }
+
+/// Bytes that the shape of a template of `len` bytes may take. Empty strings make it longer.
+priv fn shape_room(len: u64) -> u64 { len * 2 + 2 }
+
+/// Appends the items of template `e` and writes its bytes with a mark for each item to `shape`, which has `shape_room`. Returns how many bytes
+/// it wrote.
+@overflow(wrap)
+priv fn cut_items(list: olly.core.StrList, e: u64, quotes: bool, mut items: Vec<Range>, mut shape: [u8]) -> u64 {
+    let c = ItemCutter { base: list.offs[e], quotes }
+    let t = list.entry(e)
+    olly.core.each_token(t) { from, to =>
+        // Tokens before `done` are inside an item that was cut already.
+        if from >= c.done {
+            if c.open && joins_run(t, c.to, from) {
+                c.to = to
+            } else {
+                close_run(t, mut c, mut items, mut shape)
+                if cut_strings(t, mut c, from, mut items, mut shape) {
+                    c.open = true
+                    c.from = from
+                    c.to = to
+                }
+            }
+        }
+    }
+    close_run(t, mut c, mut items, mut shape)
+    let _ = cut_strings(t, mut c, t.len(), mut items, mut shape)
+    c.n
+}
+
+/// Where `cut_items` is in a template.
+priv struct ItemCutter {
+    /// Offset of the template in the list.
+    base: u32
+    quotes: bool
+    /// The bytes before this place are in the shape, or in an item.
+    done: u64 = 0
+    /// Bytes of the shape so far.
+    n: u64 = 0
+    /// The run of tokens `from..to` goes on.
+    open: bool = false
+    from: u64 = 0
+    to: u64 = 0
+    /// No quote before this place starts a string that ends.
+    unclosed: u64 = 0
+}
+
+/// True when only one space or ", " is between two tokens.
+@inline
+priv fn joins_run(t: [u8], to: u64, from: u64) -> bool { (from - to == 1 && t[to] == ' ') || (from - to == 2 && t[to] == ',' && t[to + 1] == ' ') }
+
+@inline
+@overflow(wrap)
+priv fn put_item(mut c: ItemCutter, from: u64, to: u64, mut items: Vec<Range>, mut shape: [u8]) {
+    shape[c.n] = olly.core.SPAN_MARK
+    c.n += 1
+    items.push(Range { from: c.base + from.to_u32(), to: c.base + to.to_u32() })
+    c.done = to
+}
+
+/// Ends the run, if there is one. The bytes before it are in the shape.
+@inline
+priv fn close_run(t: [u8], mut c: ItemCutter, mut items: Vec<Range>, mut shape: [u8]) {
+    if !c.open { return }
+    c.open = false
+    put_item(mut c, c.from, c.to, mut items, mut shape)
+}
+
+/// Copies the separators from `done` to `end`, where a token starts or the template ends. A line break or a quote among them starts an item,
+/// which may go past `end`. Then it returns false.
+@inline
+@overflow(wrap)
+priv fn cut_strings(t: [u8], mut c: ItemCutter, end: u64, mut items: Vec<Range>, mut shape: [u8]) -> bool {
+    while c.done < end {
+        let at = c.done
+        shape[c.n] = t[at]
+        c.n += 1
+        c.done = at + 1
+        if t[at] == '\n' {
+            put_item(mut c, at + 1, t.len(), mut items, mut shape)
+            return false
+        }
+        if !c.quotes || t[at] != '"' || at < c.unclosed { continue }
+        let close = quote_end(t, at + 1)
+        if close == t.len() {
+            c.unclosed = close
+            continue
+        }
+        put_item(mut c, at + 1, close, mut items, mut shape)
+        // The closing quote must not start a string.
+        shape[c.n] = '"'
+        c.n += 1
+        c.done = close + 1
+    }
+    c.done == end
+}
+
+/// Place of the quote that ends the string from `from` on, or `t.len()`. A backslash guards the byte after it.
+priv fn quote_end(t: [u8], from: u64) -> u64 {
+    let at = from
+    while at < t.len() && t[at] != '"' { at += if t[at] == '\\' { 2 } else { 1 } }
+    std.num.min(at, t.len())
+}
+
+/// Makes one template of the open templates at the places `group`.
+priv fn join_group(mut x: Spanner, list: olly.core.StrList, group: [u32]) {
+    let k = group[0].to_u64()
+    let first = x.first[k].to_u64()
+    let places = x.first[k + 1].to_u64() - first
+    x.places.clear()
+    for j in 0..places { x.places.push(compare_items(x, list, group, j)) }
+    // The text of the new template, from its first member.
+    let out = std.mem.take(mut x.shape)
+    out.clear()
+    let at = list.offs[x.open[k].to_u64()]
+    for j in 0..places {
+        let p = x.places[j]
+        if p.same { continue }
+        let r = x.items[first + j]
+        out.push_bytes(list.data.view_range(at.to_u64(), (r.from + p.head).to_u64()))
+        out.push_byte(if p.span { olly.core.SPAN_MARK } else { olly.core.VAR_MARK })
+        at = r.to - p.tail
+    }
+    out.push_bytes(list.data.view_range(at.to_u64(), list.offs[x.open[k].to_u64() + 1].to_u64()))
+    let made = olly.core.intern(mut x.made, out).to_u32()
+    x.shape = out
+    for k in group { place_holes(mut x, list, k.to_u64(), made) }
+}
+
+/// The bytes of item `j` of the open template at place `k`.
+@inline
+priv fn item_at(x: Spanner, list: olly.core.StrList, k: u32, j: u64) -> [u8] from { list } {
+    let r = x.items[x.first[k.to_u64()].to_u64() + j]
+    list.data.view_range(r.from.to_u64(), r.to.to_u64())
+}
+
+/// What the items at place `j` of a group have in common.
+@overflow(wrap)
+priv fn compare_items(x: Spanner, list: olly.core.StrList, group: [u32], j: u64) -> Place {
+    let a = item_at(x, list, group[0], j)
+    let shortest = a.len()
+    let head = a.len()
+    let tail = a.len()
+    let same = true
+    for k in group[1..] {
+        let b = item_at(x, list, k, j)
+        if same && b.eq(a) { continue }
+        same = false
+        shortest = std.num.min(shortest, b.len())
+        let i: u64 = 0
+        while i < head && i < b.len() && a[i] == b[i] { i += 1 }
+        head = i
+        i = 0
+        while i < tail && i < b.len() && a[a.len() - 1 - i] == b[b.len() - 1 - i] { i += 1 }
+        tail = i
+    }
+    if same { return Place { same, head: 0, tail: 0, span: false } }
+    // The byte next to the variable must be a separator.
+    while head > 0 && in_token(a, head - 1) { head -= 1 }
+    tail = std.num.min(tail, shortest - head)
+    while tail > 0 && in_token(a, a.len() - tail) { tail -= 1 }
+    let span = false
+    for k in group { span = span || !one_token(item_at(x, list, k, j), head, tail) }
+    Place { same, head: head.to_u32(), tail: tail.to_u32(), span }
+}
+
+/// True when `s` without its first `head` and its last `tail` bytes is one token.
+priv fn one_token(s: [u8], head: u64, tail: u64) -> bool {
+    for c in s[head..s.len() - tail] { if !olly.core.TOKEN_BYTE[c.to_u64()] { return false } }
+    head + tail < s.len()
+}
+
+/// Sets the new template of the open template at place `k` and its variables there.
+priv fn place_holes(mut x: Spanner, list: olly.core.StrList, k: u64, made: u32) {
+    let e = x.open[k].to_u64()
+    let first = x.first[k].to_u64()
+    x.made_of[e] = made
+    x.stays[e] = false
+    let from = x.holes.len().to_u32()
+    for j in 0..x.places.len() {
+        let p = x.places[j]
+        let r = x.items[first + j]
+        if p.same {
+            keep_marks(list, r, mut x.holes)
+            continue
+        }
+        keep_marks(list, Range { from: r.from, to: r.from + p.head }, mut x.holes)
+        x.holes.push(Hole { from: r.from + p.head, to: r.to - p.tail, span: p.span })
+        keep_marks(list, Range { from: r.to - p.tail, to: r.to }, mut x.holes)
+    }
+    x.holes_of[e] = Range { from, to: x.holes.len().to_u32() }
+}
+
+/// Every mark of a part that stays is a variable as before.
+priv fn keep_marks(list: olly.core.StrList, r: Range, mut holes: Vec<Hole>) {
+    let t = list.data.view_range(r.from.to_u64(), r.to.to_u64())
+    let at = olly.core.next_mark(t, 0)
+    while at < t.len() {
+        let m = r.from + at.to_u32()
+        holes.push(Hole { from: m, to: m + 1, span: false })
+        at = olly.core.next_mark(t, at + 1)
+    }
+}
+
+/// Fills `x.vars` and `x.spans` with the variables of all texts under the new templates.
+priv fn fill_holes(mut x: Spanner, list: olly.core.StrList, ids: [u64], vars: olly.core.StrList) {
+    let marks: Vec<u64> = Vec.from_fn(list.len()) { e => olly.core.marks_in(list.entry(e)) }
+    let out = std.mem.replace(mut x.vars, olly.core.StrList.new())
+    olly.core.list_clear(mut out)
+    out.data.reserve_u8(vars.data.len())
+    out.offs.reserve(vars.len())
+    let spans: Vec<u32> = []
+    let v: u64 = 0
+    // Variables that wait to be copied at once.
+    let from: u64 = 0
+    for id in ids {
+        if x.stays[id] {
+            v += marks[id]
+            continue
+        }
+        for h in x.holes_of[id].from..x.holes_of[id].to {
+            let hole = x.holes[h.to_u64()]
+            if hole.to - hole.from == 1 && list.data[hole.from.to_u64()] == olly.core.VAR_MARK && !hole.span {
+                // The variable stays as it is.
+                v += 1
+                continue
+            }
+            olly.core.list_append_range(mut out, vars, from, v)
+            if hole.span { spans.push(out.len().to_u32()) }
+            olly.core.fill_template(list.data.view_range(hole.from.to_u64(), hole.to.to_u64()), vars, mut v, mut out.data)
+            out.offs.push(out.data.len().to_u32())
+            from = v
+        }
+    }
+    olly.core.list_append_range(mut out, vars, from, v)
+    if spans.len() > 0 { olly.core.fill_all(mut x.spans, words_for(out.len()), 0u64) }
+    for i in spans { set_bit(mut x.spans, i.to_u64()) }
+    x.vars = out
+}

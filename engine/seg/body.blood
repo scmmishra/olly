@@ -2,9 +2,6 @@ namespace olly.seg
 
 /// All parts of the body column of one row group.
 pub struct BodyCol {
-    /// False when the row group fell back to a string column. Then only `text` is filled.
-    pub is_template: bool = false
-    pub text: StrCol
     pub templates: olly.core.StrList
     /// Template of each row, or `templates.len()` when the row has no body.
     pub ids: Vec<u32> = []
@@ -14,15 +11,13 @@ pub struct BodyCol {
     pub first_var: Vec<u32> = []
 }
 
-pub fn BodyCol.new() -> BodyCol {
-    BodyCol { text: StrCol.new(), templates: olly.core.StrList.new(), vars: olly.core.StrList.new() }
-}
+pub fn BodyCol.new() -> BodyCol { BodyCol { templates: olly.core.StrList.new(), vars: olly.core.StrList.new() } }
 
 /// Fills `first`, the index of each row's first variable, plus one end entry.
 /// Fails when the templates do not use exactly `n_vars` variables.
 pub fn first_vars(templates: olly.core.StrList, ids: [u32], n_vars: u64, mut first: Vec<u32>) fails { SegError } {
     let counts: Vec<u64> = Vec.with_capacity(templates.len() + 1)
-    for e in 0..templates.len() { counts.push(std.bytes.count_byte(templates.entry(e), olly.core.VAR_MARK)) }
+    for e in 0..templates.len() { counts.push(olly.core.marks_in(templates.entry(e))) }
     counts.push(0)
     olly.core.set_len(mut first, ids.len() + 1, 0u32)
     let at: u64 = 0
@@ -38,10 +33,6 @@ pub fn first_vars(templates: olly.core.StrList, ids: [u32], n_vars: u64, mut fir
 
 /// Appends the body of row `i` to `out`. A row without a body appends nothing.
 pub fn BodyCol.append_row(b: BodyCol, i: u64, mut out: Vec<u8>) {
-    if !b.is_template {
-        if b.text.get(i) is .Some(s) { out.push_bytes(s) }
-        return
-    }
     let e = b.ids[i].to_u64()
     if e >= b.templates.len() { return }
     let v = b.first_var[i].to_u64()
@@ -50,10 +41,9 @@ pub fn BodyCol.append_row(b: BodyCol, i: u64, mut out: Vec<u8>) {
 
 /// Rebuilds every body into `out`, one entry per row (empty for a row without a body).
 pub fn BodyCol.append_all(b: BodyCol, mut out: olly.core.StrList) {
-    let rows = if b.is_template { b.ids.len() } else if b.text.is_dict { b.text.ids.len() } else { b.text.list.len() }
     olly.core.list_clear(mut out)
-    out.offs.reserve(rows)
-    for i in 0..rows {
+    out.offs.reserve(b.ids.len())
+    for i in 0..b.ids.len() {
         b.append_row(i, mut out.data)
         out.offs.push(out.data.len().to_u32())
     }

@@ -9,7 +9,6 @@ test "the body is stored as templates and its parts read separately" {
         let s = Segment.open("/b.seg")?
         defer Segment.close(move s)
         let sc = Scratch.new()
-        assert s.body_is_template(0)
         let templates = olly.core.StrList.new()
         s.read_templates(0, mut sc, mut templates)?
         assert templates.len() == 1 && templates.entry(0).eq(b"user \xFF did \xFF, ok")
@@ -31,7 +30,7 @@ test "the body is stored as templates and its parts read separately" {
     }
 }
 
-test "the body falls back to strings with many templates" {
+test "bodies that share no template go to one" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let recs: Vec<olly.core.Record> = Vec.from_fn(400) { i => olly.core.Record { ts: i.to_i64(), body: ".".repeat(i + 1) } }
         let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
@@ -39,9 +38,9 @@ test "the body falls back to strings with many templates" {
         let s = Segment.open("/b.seg")?
         defer Segment.close(move s)
         let sc = Scratch.new()
-        assert !s.body_is_template(0)
         let c = BodyCol.new()
         s.read_body(0, mut sc, mut c)?
+        assert c.templates.len() == 1 && is_whole(c.templates.entry(0)) && c.vars.len() == 400
         let all = olly.core.StrList.new()
         c.append_all(mut all)
         assert all.len() == 400
@@ -70,6 +69,16 @@ priv fn attr_of(r: olly.core.Record, col: Column) -> Option<olly.core.Value> {
     .None
 }
 
+/// The longest body of each row group is the one in its statistic.
+priv fn longest_holds(s: Segment, want: Vec<olly.core.Record>, rg_rows: u64) -> bool {
+    for rg in 0..s.group_count() {
+        let n: u64 = 0
+        for i in rg * rg_rows..std.num.min((rg + 1) * rg_rows, want.len()) { n = std.num.max(n, want[i].body.len()) }
+        if (if s.chunk(rg, C_BODY) is .Some(c) { c.hi } else { 0 }) != n { return false }
+    }
+    true
+}
+
 /// Statistics never exclude a value that is present, and they count values exactly.
 priv fn stats_hold(s: Segment, want: Vec<olly.core.Record>, rg_rows: u64) -> bool {
     for a in 0..s.meta.attrs.len() {
@@ -81,7 +90,7 @@ priv fn stats_hold(s: Segment, want: Vec<olly.core.Record>, rg_rows: u64) -> boo
             counts[rg] += 1
             let .Some(c) = s.chunk(rg, col) else { return false }
             let ok = match v {
-                .Str(x) => c.may_equal(x)
+                .Str(x) => c.may_equal(x) && x.len() <= c.hi
                 .Int(x) => c.min_i64() <= x && x <= c.max_i64()
                 .Float(x) => if x.is_nan() { c.min_f64() < -1.0e300 } else { c.min_f64() <= x && x <= c.max_f64() }
                 .Bool(_) => true
@@ -103,7 +112,7 @@ priv fn stats_hold(s: Segment, want: Vec<olly.core.Record>, rg_rows: u64) -> boo
         if r.seq < s.meta.min_seq || r.seq > s.meta.max_seq { return false }
         if r.service != "" {
             let .Some(c) = s.chunk(i / rg_rows, C_SERVICE) else { return false }
-            if !c.may_equal(r.service) { return false }
+            if !c.may_equal(r.service) || r.service.len() > c.hi { return false }
         }
     }
     true
@@ -116,7 +125,7 @@ test "statistics and the trace index have no false negatives" {
         let _ = write_batches("/s.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 64 })?
         let s = Segment.open("/s.seg")?
         defer Segment.close(move s)
-        assert stats_hold(s, want, 64)
+        assert stats_hold(s, want, 64) && longest_holds(s, want, 64)
         assert index_finds_all(s, want, 64)?
         let hits: u64 = 0
         for i in 0..5000 {

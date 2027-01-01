@@ -774,7 +774,7 @@ The server answers 429 when row data in memory would pass `--max-memory-bytes`. 
 
 A batch whose decoded rows alone are larger than `--max-memory-bytes` gets 413 `too_large`. A retry cannot work. Split such a batch. If `--max-memory-bytes` is smaller than the largest body, a body with a larger `Content-Length` can still get 429 before it is read.
 
-`--max-memory-bytes` limits one thing: the bytes of the batches in the memtables with their indexes, and of the batches that wait for a commit. A merge of small segments counts with about 500 bytes per row, and starts only when that fits. It does not limit the memory of the process. These come on top: request bodies and their decoded form, query memory, caches, live-tail queues (up to 32 MiB per stream in the engine), and the buffers of a flush. `process_resident_memory_bytes` shows what the process really uses.
+`--max-memory-bytes` limits one thing: the bytes of the batches in the memtables with their indexes, of flushed batches that a running query still reads, and of the batches that wait for a commit. A merge of small segments counts with about 500 bytes per row, and starts only when that fits. It does not limit the memory of the process. These come on top: request bodies and their decoded form, query memory, caches, live-tail queues (up to 32 MiB per stream in the engine), and the buffers of a flush. `process_resident_memory_bytes` shows what the process really uses.
 
 ### Open files
 

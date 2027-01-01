@@ -19,6 +19,9 @@ priv struct Core {
     pending: Mutex<Pending>
     /// What readers can see.
     view: Mutex<View>
+    /// Bytes of all batches in memory. Besides those of `view` it counts the ones that were flushed or merged while a snapshot still holds
+    /// them: a query of half a minute may keep several generations.
+    batch_bytes: Shared<Atomic<u64>>
     /// Whoever writes a frozen generation to segments holds one of these for as long as that takes. So at
     /// most two generations are written at once, which bounds the memory that writing takes.
     lane_a: Mutex<()>
@@ -139,10 +142,10 @@ priv const TMP_SUFFIX: str = ".tmp"
 priv fn memgen_new(gen: u64) -> MemGen { MemGen { gen, batches: Vec.new_linear() } }
 
 /// Numbers the rows from `base_seq` on and makes them shareable.
-priv fn batch_new(move b: olly.seg.NewBatch, base_seq: u64) -> Batch {
+priv fn batch_new(move b: olly.seg.NewBatch, base_seq: u64, total: Shared<Atomic<u64>>) -> Batch {
     let bytes = b.bytes()
     let keys = b.rows.keys.len()
-    let f = b.number(base_seq)
+    let f = b.number_counted(base_seq, total)
     let signal = f.meta.signal
     let len = f.meta.rows
     let min_ts = f.meta.min_ts
@@ -204,15 +207,22 @@ priv fn view_release(move v: View) needs { std.sys.Fs } {
     livesegs_release(move segs)
 }
 
-/// Bytes of batches in memory: the active and the frozen generations.
-priv fn view_mem_bytes(v: View) -> u64 {
-    let n = v.active.bytes
-    for g in v.frozen.view_linear() { n += g.bytes }
-    n
+/// Flushes go before queries when the rows that wait for them take more than this part of the memory ceiling. A generation is at most an
+/// eighth of it, so by default that is when a second one waits.
+priv const BEHIND_SHARE: u64 = 4
+
+/// Tells the gate whether the flushes keep up. To be called when a generation was frozen or flushed.
+priv fn check_backlog(core: Core) {
+    let waiting = core.view.with { v =>
+        let n: u64 = 0
+        for g in v.frozen.view_linear() { n += g.bytes }
+        n
+    }
+    core.gate.set_behind(waiting > core.cfg.max_memory_bytes / BEHIND_SHARE)
 }
 
 priv fn close_core(move core: Core) needs { std.sys.Fs } {
-    let Core { files, writer, pending, view, lane_a, lane_b, maint, tails, fresh, queries, counters, .. } = move core
+    let Core { files, writer, pending, view, batch_bytes, lane_a, lane_b, maint, tails, fresh, queries, counters, .. } = move core
     let Writer { wal, spare, .. } = writer.into_inner()
     if move spare is .Some(s) {
         // Without the spare, the next start continues the sequence numbers without a gap.
@@ -225,6 +235,7 @@ priv fn close_core(move core: Core) needs { std.sys.Fs } {
     wal.close()
     provide { SegmentFs(files.share()) } { view_release(view.into_inner()) }
     release_files(move files)
+    batch_bytes.release()
     let Pending { items, .. } = pending.into_inner()
     items.drain_with { move w =>
         let Waiting { turn, .. } = move w

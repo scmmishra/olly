@@ -2,8 +2,15 @@ namespace olly.query
 
 // String filters. `str_holds` is the only definition of a match. The rest of this file decides, from the
 // template of a body, for which rows the answer is already known, for which it is enough to search the
-// variables, and which rows must be rebuilt. It relies on two facts: a variable is a whole token, and static
-// text next to a mark is a separator.
+// variables, and which rows must be rebuilt. The rules follow from what `olly.core` says about templates: the static
+// text on each side of a mark is a separator, a `VAR_MARK` stands for one token, and a `SPAN_MARK` for any bytes.
+//
+//   1. Bytes without a separator lie in one token of a body, and so in the static text or in one variable. So do the
+//      tokens of a needle that holds separators.
+//   2. A needle with separators lies in the static text, or in one span, or it touches both, or two variables. Only
+//      the template says whether the last two are possible. When they are not, a search of the variables decides.
+//   3. When they are, the row is rebuilt. But a token of the needle that the static text does not hold must be in a
+//      variable of the row, so a search of the variables leaves few rows to rebuild.
 
 /// Decides a string filter (`Cmp`, `In`, or a search) for a present string value.
 priv fn str_holds(f: olly.core.Filter, pats: olly.api.Patterns, s: [u8]) -> bool {
@@ -36,14 +43,16 @@ priv struct Piece {
 priv struct Needle {
     /// A search for bytes of one token: a row matches exactly when its static text or one of its variables does.
     one_token: bool = false
-    /// With `one_token`: the variable must be equal to the needle, not only contain it.
+    /// With `one_token`: the needle must be a whole token.
     whole: bool = false
+    /// A row matches when one of its variables holds the needle.
+    inside: bool = false
     /// The bytes searched for.
     text: Vec<u8> = []
     ci: bool = false
     /// Every matching body holds all of these. With `one_token` there is one.
     pieces: Vec<Piece> = []
-    /// The needle holds `VAR_MARK`. That byte never occurs in UTF-8, so no body holds the needle, but the mark
+    /// The needle holds a mark. That byte never occurs in UTF-8, so no body holds the needle, but the mark
     /// of a variable in a template would look like a match.
     in_no_text: bool = false
 }
@@ -66,6 +75,7 @@ priv fn prepare(f: olly.core.Filter) -> Needle {
             n.in_no_text = has_mark(needle)
             n.text = std.bytes.of_str(needle)
             n.one_token = needle.len() > 0 && all_token_bytes(needle)
+            n.inside = true
             n.pieces = pieces_of(needle, false, false)
         }
         .Prefix { needle, ci, .. } => {
@@ -110,12 +120,14 @@ priv fn pieces_of(s: [u8], at_start: bool, at_end: bool) -> Vec<Piece> {
 // What a template says about its rows.
 priv const NO_ROW: u8 = 0
 priv const EVERY_ROW: u8 = 1
-/// A row matches when one of its variables does. Only for needles with `one_token`.
+/// A row matches exactly when one of its variables does, see `Needle.inside`.
 priv const SEARCH: u8 = 2
 /// Rebuild the row and ask `str_holds`.
 priv const REBUILD: u8 = 3
 
-priv fn has_mark(t: [u8]) -> bool { std.bytes.find_byte(t, 0, t.len(), olly.core.VAR_MARK) < t.len() }
+priv fn has_mark(t: [u8]) -> bool { olly.core.next_mark(t, 0) < t.len() }
+
+priv fn has_span(t: [u8]) -> bool { std.bytes.find_byte(t, 0, t.len(), olly.core.SPAN_MARK) < t.len() }
 
 /// Classifies one template.
 priv fn classify(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, t: [u8]) -> u8 {
@@ -138,7 +150,7 @@ priv fn classify(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, t: [u8
         }
         .Contains { needle, ci, .. } => {
             if needle.len() == 0 || olly.core.find_sub(t, needle, ci) < t.len() { return EVERY_ROW }
-            if n.one_token { SEARCH } else if fits_inside(t, needle, ci) { REBUILD } else { NO_ROW }
+            if n.one_token { SEARCH } else if fits_across(t, needle, ci) { REBUILD } else if has_span(t) { SEARCH } else { NO_ROW }
         }
         .Prefix { needle, ci, .. } => follow(t, 0, needle, ci, false)
         .Token { token, .. } => if olly.core.has_token(t, token) { EVERY_ROW } else if n.one_token { SEARCH } else { NO_ROW }
@@ -157,13 +169,15 @@ priv fn same_bytes(t: [u8], s: [u8], ci: bool) -> bool { t.len() == s.len() && o
 
 /// Reads template `t` from `from` on along with the text `s`, which starts there. A token must not start before
 /// `from` and end after it. With `to_end` the body ends with `s`, else the last token of `s` may be the start of
-/// a longer one. `EVERY_ROW` when static text alone gives `s`, `REBUILD` when it depends on variables.
+/// a longer one. `EVERY_ROW` when static text alone gives `s`, `REBUILD` when it depends on variables. A span may hold all that
+/// is left of `s`, so nothing after one is looked at.
 priv fn follow(t: [u8], from: u64, s: [u8], ci: bool, to_end: bool) -> u8 {
     let p = from
     let i: u64 = 0
     let answer = EVERY_ROW
     while i < s.len() {
         if p >= t.len() { return NO_ROW }
+        if t[p] == olly.core.SPAN_MARK { return REBUILD }
         if !olly.core.is_token_byte(s[i]) {
             if t[p] != s[i] { return NO_ROW }
             i += 1
@@ -182,20 +196,36 @@ priv fn follow(t: [u8], from: u64, s: [u8], ci: bool, to_end: bool) -> u8 {
         }
         i = j
     }
-    if to_end && p != t.len() { NO_ROW } else { answer }
+    if !to_end || p == t.len() { return answer }
+    // Only an empty span may follow.
+    if p + 1 == t.len() && t[p] == olly.core.SPAN_MARK { REBUILD } else { NO_ROW }
 }
 
-/// True when some row of template `t` may contain `s`, which holds a separator.
-priv fn fits_inside(t: [u8], s: [u8], ci: bool) -> bool {
+/// Needles longer than this are not compared with the text around the spans.
+priv const MAX_ACROSS: u64 = 1024
+
+/// True when some row of template `t` may hold `s`, which has a separator, in a place that is not inside one span.
+priv fn fits_across(t: [u8], s: [u8], ci: bool) -> bool {
     let cut = run_end(s, 0)
     let at: u64 = 0
     loop {
-        // The first separator of `s` stands somewhere in the static text.
+        // `s` starts in static text or in a variable of one token, or ends a span. Then its first separator is in static text, or
+        // `s` starts in a span and this is the separator after it.
         at = std.bytes.find_byte(t, at, t.len(), s[cut])
-        if at == t.len() { return false }
+        if at == t.len() { break }
         if ends_with_part(t[..at], s[..cut], ci) && follow(t, at, s[cut..], ci, false) != NO_ROW { return true }
         at += 1
     }
+    // `s` starts in a span with one or more separators, and goes on in the static text after it.
+    at = std.bytes.find_byte(t, 0, t.len(), olly.core.SPAN_MARK)
+    while at < t.len() {
+        if s.len() > MAX_ACROSS { return true }
+        for k in cut..s.len() {
+            if !olly.core.is_token_byte(s[k]) && follow(t, at + 1, s[k..], ci, false) != NO_ROW { return true }
+        }
+        at = std.bytes.find_byte(t, at + 1, t.len(), olly.core.SPAN_MARK)
+    }
+    false
 }
 
 /// True when the last token of `before` can end with `part`.
@@ -203,7 +233,7 @@ priv fn ends_with_part(before: [u8], part: [u8], ci: bool) -> bool {
     let k = part.len()
     if k == 0 { return true }
     if before.len() == 0 { return false }
-    if before[before.len() - 1] == olly.core.VAR_MARK { return true }
+    if olly.core.is_mark(before[before.len() - 1]) { return true }
     k <= before.len() && olly.core.has_prefix(before[before.len() - k..], part, ci)
 }
 
@@ -302,12 +332,13 @@ priv fn find_next(f: Finder, d: [u8], at: u64) -> u64 {
     if hit >= starts { d.len() } else { hit }
 }
 
-/// Marks the entries of `list` that match a needle with `one_token`.
-priv fn find_vars(n: Needle, list: olly.core.StrList, mut out: Vec<u64>) {
+/// Marks the entries of `list` that hold what `find` looks for. With `whole` it must be a token there. An entry starts and
+/// ends where a token may.
+priv fn find_vars(find: Finder, whole: bool, list: olly.core.StrList, mut out: Vec<u64>) {
     clear_bits(mut out, list.len())
     let d = list.data.view_of()
     let offs = list.offs.view_of()
-    let find = finder(n.text, n.ci)
+    let len = find.text.len()
     let at: u64 = 0
     let v: u64 = 0
     loop {
@@ -316,13 +347,18 @@ priv fn find_vars(n: Needle, list: olly.core.StrList, mut out: Vec<u64>) {
         v = seek(offs, v, hit)
         let end = offs[v + 1].to_u64()
         // Entries lie back to back, so a hit may run into the next one.
-        if hit + n.text.len() > end || (n.whole && !(hit == offs[v].to_u64() && hit + n.text.len() == end)) {
+        if hit + len > end || (whole && !is_token_at(d[offs[v].to_u64()..end], hit - offs[v].to_u64(), len)) {
             at = hit + 1
             continue
         }
         set_one(mut out, v)
         at = end
     }
+}
+
+/// True when the token bytes `s[at..at + len]` are no part of a longer token.
+priv fn is_token_at(s: [u8], at: u64, len: u64) -> bool {
+    (at == 0 || !olly.core.is_token_byte(s[at - 1])) && (at + len == s.len() || !olly.core.is_token_byte(s[at + len]))
 }
 
 // ---- the indexes ----
@@ -433,7 +469,7 @@ priv fn best_piece(n: Needle, look: Look) -> Option<u64> {
 priv struct Finding {
     /// Rows that match by static text.
     sure: u64 = 0
-    /// Some row of a `SEARCH` template, or of a `REBUILD` one, may match.
+    /// Some row of a `SEARCH` template, or of a `REBUILD` one, may match. A variable that holds the needle holds all its pieces.
     search: bool = false
     rebuild: bool = false
 }
@@ -456,7 +492,7 @@ priv fn find_in(j: Judge, look: Look, rg: u64, uses: [olly.seg.TemplateUse]) -> 
     for u in uses {
         match j.cls[u.template.to_u64()] {
             EVERY_ROW => out.sure += u.rows.to_u64()
-            SEARCH => out.search = live & 1 == 1
+            SEARCH => out.search = live == all
             REBUILD => out.rebuild = out.rebuild || (j.held[u.template.to_u64()] | live) == all
             _ => ()
         }

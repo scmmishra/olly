@@ -44,7 +44,6 @@ priv struct Scan {
     n_ids: u64 = 0
     trace: olly.seg.TraceCol
     have_trace: bool = false
-    /// Used for template-encoded bodies only.
     body: olly.seg.BodyCol
     have_templates: bool = false
     have_ids: bool = false
@@ -65,9 +64,7 @@ priv struct Scan {
 }
 
 priv fn new_scan() -> Scan {
-    let body = olly.seg.BodyCol.new()
-    body.is_template = true
-    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body, run_str: olly.seg.StrCol.new(), numbers: olly.seg.NumberCol {}, dict: olly.core.StrList.new() }
+    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body: olly.seg.BodyCol.new(), run_str: olly.seg.StrCol.new(), numbers: olly.seg.NumberCol {}, dict: olly.core.StrList.new() }
 }
 
 /// Forgets the columns of the last row group and keeps the buffers.
@@ -167,24 +164,11 @@ priv fn need_bool(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 
     at
 }
 
-/// Any string column, and the body of a row group that does not use templates.
+/// A string column other than the body.
 priv fn need_str(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
     let at = str_slot(mut s, col)
     if at == s.n_strs {
         seg.read_str(rg, col, mut s.sc, mut s.strs[at].data) catch {
-            std.sys.IoError { path, kind } => fail io_error(path, kind)
-            olly.seg.SegError { msg } => fail damaged(msg)
-        }
-        s.n_strs = at + 1
-    }
-    at
-}
-
-/// `need_str` for a body of which all rows are wanted. It expands a large one on several threads.
-priv fn need_text(mut s: Scan, seg: olly.seg.Segment, rg: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
-    let at = str_slot(mut s, olly.seg.C_BODY)
-    if at == s.n_strs {
-        seg.read_text(rg, mut s.sc, mut s.strs[at].data) catch {
             std.sys.IoError { path, kind } => fail io_error(path, kind)
             olly.seg.SegError { msg } => fail damaged(msg)
         }
@@ -245,7 +229,7 @@ priv fn read_numbers(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> b
     }
 }
 
-// ---- template-encoded bodies, read part by part ----
+// ---- bodies, read part by part ----
 
 priv fn need_templates(mut s: Scan, seg: olly.seg.Segment, rg: u64) needs { std.sys.Fs } fails { olly.core.QueryError } {
     if s.have_templates { return }
@@ -337,7 +321,6 @@ priv fn parts_of(seg: olly.seg.Segment, rg: u64, q: olly.core.Query, f: olly.cor
     }
     let p = core_part(f)
     if seg.chunk(rg, p.col).is_none() { return out }
-    if p.kind == K_BODY && !seg.body_is_template(rg) { p.kind = olly.core.T_STR }
     out.push(p)
     out
 }

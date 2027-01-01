@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+/* The colors and the two typefaces come from olly.shivam.dev. */
+@theme inline {
+  --font-sans: "Anybody Variable", system-ui, sans-serif;
+  --font-mono: "Martian Mono Variable", ui-monospace, monospace;
+
+  /* The smallest size, for chart ticks and key hints. The steps above it are
+     Tailwind's own: xs for data and labels, sm for controls and sentences. */
+  --text-tick: 0.6875rem;
+  --text-tick--line-height: 1rem;
+
+  /* These follow the sky of the area they are in. */
+  --color-sky: var(--sky);
+  --color-fg: var(--fg);
+  --color-soft: var(--soft);
+  --color-field: var(--field);
+  /* Red. It marks a failure: an error, a failed span, a firing alert. */
+  --color-dead: var(--dead);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* A sky is the background of a whole area, with the tones that read on it.
+   Bone is for reading data. Night is for the frame of the app and for
+   looking at one record. Red is for something that is failing now. */
+[data-sky="bone"] {
+  --sky: #ece4d3;
+  --fg: #140507;
+  --soft: #6a5f50;
+  --field: #ddd3bf;
+  --dead: #e8352b;
+}
+[data-sky="night"] {
+  --sky: #0d0c0e;
+  --fg: #ece4d3;
+  --soft: #a39c90;
+  --field: #1b191c;
+  --dead: #ff5a4c;
+}
+[data-sky="red"] {
+  --sky: #e8352b;
+  --fg: #140507;
+  --soft: #5a0f0c;
+  --field: #d42a21;
+  --dead: #140507;
+}
+@layer base {
+  [data-sky] {
+    background: var(--sky);
+    color: var(--fg);
+    scrollbar-color: color-mix(in oklab, var(--fg) 25%, transparent) transparent;
+  }
+}
+
+/* Anybody has a width axis. Narrow and heavy names a thing or states a
+   number. The normal width is for sentences. */
+@utility giant {
+  font-weight: 850;
+  font-stretch: 68%;
+  letter-spacing: -0.015em;
+  line-height: 0.9;
+}
+@utility loud {
+  font-weight: 750;
+  font-stretch: 80%;
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+}
+@utility label {
+  font-weight: 650;
+  font-stretch: 85%;
+}
+/* Anything the machine wrote: lines, ids, names of fields, measured values. */
+@utility mono {
+  font-family: var(--font-mono);
+  font-stretch: 75%;
+  font-weight: 400;
+}
+/* A control that gives way a little when it is pressed. */
+@utility press {
+  transition:
+    transform 160ms var(--ease-out),
+    background-color 120ms ease,
+    color 120ms ease;
+  &:active {
+    transform: scale(0.97);
+  }
+}
+
+html {
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 450;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+body {
+  margin: 0;
+}
+::selection {
+  background: var(--fg);
+  color: var(--sky);
+}
+* {
+  scrollbar-width: thin;
+}
+:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+button {
+  cursor: pointer;
+}
+
+/* A row of text that runs to the left without end. The row holds its text
+   twice, so the second copy takes the place of the first. */
+@keyframes runs {
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition-duration: 0.01ms !important;
+    animation: none !important;
+  }
+}

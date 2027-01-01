@@ -31,3 +31,7 @@ On 100M logs and 100M spans, Olly was faster than a tuned ClickHouse on all 18 b
 - [Engine guide](engine/README.md)
 - [API](engine/docs/API.md)
 - [olly.shivam.dev](https://olly.shivam.dev)
+
+## License
+
+Copyright 2026 Shivam Mishra. Licensed under the [Apache License 2.0](LICENSE).

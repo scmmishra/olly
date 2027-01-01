@@ -1,0 +1,69 @@
+namespace olly.seg
+
+/// How many threads may encode row groups in the background. The store has one gate for all flushes and merges.
+///
+/// While no query runs, every writer uses all cores. While one runs, and for a moment after it because queries often follow each
+/// other, half of the cores are enough for all writers together: a worker looks at the gate between two row groups and leaves when
+/// there are more. The last worker of a file stays, since nobody else would finish it. So a query that arrives during a flush waits
+/// for one row group at most. Ingest needs about one core for its flushes at half of its peak, so the files still keep up.
+pub struct Gate {
+    priv queries: Atomic<u64>
+    /// `std.perf.now_ns` of the end of the last query.
+    priv last_query: Atomic<u64>
+    /// Workers of all writers.
+    priv workers: Atomic<u64>
+}
+
+pub fn Gate.new() -> Gate { Gate { queries: Atomic.new(0u64), last_query: Atomic.new(0u64), workers: Atomic.new(0u64) } }
+
+/// A query started.
+pub fn Gate.query_begin(g: Gate) { let _ = g.queries.fetch_add(1, .SeqCst) }
+
+pub fn Gate.query_end(g: Gate) {
+    g.last_query.store(std.perf.now_ns(), .SeqCst)
+    let _ = g.queries.fetch_sub(1, .SeqCst)
+}
+
+/// Workers over all writers while the gate is narrow.
+priv fn narrow_workers(cores: u64) -> u64 { std.num.max(cores / 2, 1) }
+
+/// How long the gate stays narrow after a query.
+priv const NARROW_NS: u64 = 100_000_000
+
+priv fn is_narrow(g: Gate) -> bool {
+    let last = g.last_query.load(.SeqCst)
+    g.queries.load(.SeqCst) > 0 || (last > 0 && std.perf.now_ns() < last + NARROW_NS)
+}
+
+/// How many workers a writer may start.
+priv fn workers_to_start(g: Gate, cores: u64) -> u64 {
+    if !is_narrow(g) { return cores }
+    let most = narrow_workers(cores)
+    std.num.max(most - std.num.min(most, g.workers.load(.SeqCst)), 1)
+}
+
+/// Counts a worker that starts. Without workers of a file, `mine` is 0.
+priv fn worker_begin(g: Gate, mine: Atomic<u64>) {
+    let _ = g.workers.fetch_add(1, .SeqCst)
+    let _ = mine.fetch_add(1, .SeqCst)
+}
+
+priv fn worker_end(g: Gate, mine: Atomic<u64>) {
+    let _ = g.workers.fetch_sub(1, .SeqCst)
+    let _ = mine.fetch_sub(1, .SeqCst)
+}
+
+/// True when this worker of a file, which has `mine` workers, was one too many and has left. It is no longer counted then.
+priv fn worker_leaves(g: Gate, mine: Atomic<u64>, cores: u64) -> bool {
+    if g.workers.load(.SeqCst) <= narrow_workers(cores) || !is_narrow(g) { return false }
+    if mine.fetch_sub(1, .SeqCst) == 1 {
+        let _ = mine.fetch_add(1, .SeqCst)
+        return false
+    }
+    // Two workers may see the same count. The one that finds it low enough by now stays.
+    if g.workers.fetch_sub(1, .SeqCst) <= narrow_workers(cores) {
+        worker_begin(g, mine)
+        return false
+    }
+    true
+}

@@ -117,17 +117,16 @@ test "statistics and the trace index have no false negatives" {
         let s = Segment.open("/s.seg")?
         defer Segment.close(move s)
         assert stats_hold(s, want, 64)
-        let ix = s.load_trace_index()?
-        assert index_finds_all(s, ix, want, 64)
+        assert index_finds_all(s, want, 64)?
         let hits: u64 = 0
         for i in 0..5000 {
             let id = le8(std.hash.mix64(i + 5_000_000))
             id.push_u64_le(std.hash.mix64(i + 9_000_000))
-            for rg in 0..s.group_count() { if ix.may_contain(rg, id) { hits += 1 } }
+            hits += listed(s.find_trace(id)?).len()
         }
-        // 5000 absent ids in 13 row groups: about 0.1% may answer true.
-        assert hits < 650
-        assert !ix.may_contain(0, b"short") && !ix.may_contain(99, want[0].trace_id)
+        // 5000 absent ids, and about 200 keys among 2^29.
+        assert hits < 3
+        assert listed(s.find_trace(b"short")?) == []
         let few = s.chunk(1, C_SERVICE)
         assert few is .Some(c) && c.lo != std.u64.MAX && c.lo != 0
         assert s.attr_col("host", olly.core.T_STR) is .Some(_)
@@ -150,7 +149,7 @@ test "constant and missing columns take no bytes" {
             assert c is .Some(x) && x.enc == Enc.Const && x.stored_len == 0
         }
         for col in [C_TRACE, C_SPAN, C_PARENT, C_NAME, C_BODY] { assert s.chunk(0, col) is .None }
-        assert s.load_trace_index()?.may_contain(0, b"0123456789abcdef") == false
+        assert listed(s.find_trace(b"0123456789abcdef")?) == []
         let sc = Scratch.new()
         let ints = IntCol {}
         assert try { s.read_int(0, C_SERVICE, mut sc, mut ints)?; false } catch { SegError { .. } => true, std.sys.IoError { .. } => false }
@@ -212,7 +211,7 @@ test "random records round-trip" (seed: u64, mut t: std.Tape) {
             let s = Segment.open("/t.seg")?
             defer Segment.close(move s)
             assert stats_hold(s, want, rg_rows)
-            assert index_finds_all(s, s.load_trace_index()?, want, rg_rows)
+            assert index_finds_all(s, want, rg_rows)?
         }
     }
 }
@@ -232,7 +231,7 @@ test "a filter over many values denies none that is there and most others" {
             let passed: u64 = 0
             for batch in [false, true] {
                 for (col, name) in [(C_SERVICE, "s"), (C_ATTRS, "pod-")] {
-                    let c = if batch { f.seg.chunk(0, col) } else { s.chunk(0, col) }
+                    let c = if batch { f.chunk(0, col) } else { s.chunk(0, col) }
                     let .Some(c) = c else { continue }
                     for i in 0..distinct { if !c.may_equal("$name$i") { wrong += 1 } }
                     for i in 0..1000 { if c.may_equal("$name${10_000 + i}") { passed += 1 } }

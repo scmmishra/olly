@@ -1,11 +1,12 @@
 namespace olly.seg
 
-// Segment file format, version 4. All integers are little-endian.
+// Segment file format, version 5. All integers are little-endian.
 //
 //   chunk*            one per (row group, column) that has at least one value, back to back. Columns of
 //                     a row group with equal chunks share one
-//   trace index       bloom filters, see bloom.blood (absent when no row has a trace id)
-//   text index        templates and filters, see textindex.blood (absent when no body is stored as templates)
+//   trace index       buckets of a key index, see keyindex.blood (absent when no row has a trace id)
+//   body index        buckets of a key index over the words of the bodies, see textindex.blood (absent without bodies)
+//   template index    see textindex.blood (absent when no body is stored as templates)
 //   footer
 //   trailer           TRAILER_LEN bytes at the end of the file:
 //     +0  footer offset: u64     +8  footer stored length: u32     +12 footer raw length: u32
@@ -27,11 +28,11 @@ namespace olly.seg
 // their variables in slots.blood.
 //
 // Footer: signal u8, gen u64, rows u64, min_ts i64, max_ts i64, min_seq u64, max_seq u64,
-//   trace index (offset u64, length u64, xxh64 u64), text index (offset, length, raw length, xxh64: u64 each),
+//   trace index and body index (offset u64, n u32, then n ends of buckets u32: each), template index (offset, length, raw length, xxh64: u64 each),
 //   n u32, then n attribute columns (type u8, key), sorted by (key bytes, type),
-//   n u32, then n row groups (rows u32, min_ts i64, max_ts i64, n u32, then n chunks, n u32, then n run
-//   lengths u32), n u32, then n files that this one replaces (gen u64, part u32, id u64), see store/compact.blood.
-// Chunk entry: column u32, encoding u8, present u32, offset u64, stored length u32,
+//   n u32, then n row groups (rows u32, min_ts i64, max_ts i64, longest_hex u32, word_vars u8, n u32, then n chunks, n u32, then n run
+//   lengths u32), the count table (counts.blood), n u32, then n files that this one replaces (gen u64, part u32, id u64), see store/compact.blood.
+// Chunk entry: column u32, encoding u8, source u32 (Derived and DerivedBytes only), present u32, offset u64, stored length u32,
 //   raw length u32, xxh64 u64, lo u64, hi u64, value, absent runs, filter. Keys, values, absent runs and
 //   filters are length u32 + bytes. The value is a constant, or the raw bytes of a small chunk, which then has no
 //   bytes of its own in the file.
@@ -39,7 +40,7 @@ namespace olly.seg
 /// Rows per row group. The last row group of a segment may be shorter.
 pub const RG_ROWS: u64 = 16384
 
-priv const VERSION: u32 = 4
+priv const VERSION: u32 = 5
 priv const MAGIC: u32 = 0x4745_534F
 priv const TRAILER_LEN: u64 = 40
 
@@ -64,9 +65,7 @@ pub const C_BODY_IDS: u32 = 11
 pub const C_BODY_VARS: u32 = 12
 /// Order of the rows, see the top of this file.
 pub const C_ORDER: u32 = 13
-/// Rows per run and minute, see times.blood.
-pub const C_MINUTES: u32 = 14
-pub const C_ATTRS: u32 = 15
+pub const C_ATTRS: u32 = 14
 
 /// How the bytes of a chunk are laid out (see cols.blood).
 @derive(Copy, Eq, Show)
@@ -95,7 +94,6 @@ pub enum Enc {
     Ipv4
     Order
     Time
-    Minutes
     /// A column of a batch in memory, see batch.blood. No file has it.
     Batch
 }
@@ -125,7 +123,6 @@ priv fn enc_code(e: Enc) -> u8 {
         .Ipv4 => 20
         .Order => 21
         .Time => 22
-        .Minutes => 23
         .Batch => 255
     }
 }
@@ -155,7 +152,6 @@ priv fn enc_from(code: u8) -> Option<Enc> {
         20 => .Some(Enc.Ipv4)
         21 => .Some(Enc.Order)
         22 => .Some(Enc.Time)
-        23 => .Some(Enc.Minutes)
         _ => .None
     }
 }
@@ -179,6 +175,8 @@ pub struct Chunk {
     /// String columns with too many values for the fingerprint, up to FILTER_VALUES: a Bloom filter over them, else
     /// empty. See `value_filter`.
     pub filter: Vec<u8> = []
+    /// Derived and DerivedBytes: the column that this one follows from, or C_ORDER for the runs.
+    pub source: u32 = NO_SOURCE
     /// Bytes this chunk takes in the file. 0 when the footer holds all of it.
     pub stored_len: u32
     pub raw_len: u32
@@ -194,6 +192,10 @@ pub fn Chunk.max_f64(c: Chunk) -> f64 { std.f64.from_bits(c.hi) }
 /// False when no row of run `r` has a value.
 @inline
 pub fn Chunk.in_run(c: Chunk, r: u64) -> bool { r / 8 >= c.absent.len() || (c.absent[r / 8] >> (r % 8).to_u8()) & 1 == 0 }
+
+priv const NO_SOURCE: u32 = 0xFFFF_FFFF
+
+priv fn has_source(e: Enc) -> bool { e == Enc.Derived || e == Enc.DerivedBytes }
 
 /// Where the chunk starts in the file. Columns with equal chunks share one.
 pub fn Chunk.offset(c: Chunk) -> u64 { c.off }
@@ -249,6 +251,10 @@ pub struct RowGroup {
     pub chunks: Vec<Chunk>
     /// Rows of each run, in row order.
     pub runs: Vec<u32>
+    /// Length of the longest variable of a body that is plain hex, see textindex.blood. 0 without one.
+    pub longest_hex: u32 = 0
+    /// Some variable of a body is not plain hex, or the bodies are stored as plain strings.
+    pub word_vars: bool = false
     /// The rows lie in rank order, and those of a run do not lie side by side. Only in a batch.
     pub mixed: bool = false
 }
@@ -276,12 +282,14 @@ pub struct Meta {
     /// Attribute columns sorted by (key bytes, type). Column id = `C_ATTRS + index`.
     pub attrs: Vec<Column>
     pub groups: Vec<RowGroup>
-    /// Size of the trace index in the file. 0 when no row has a trace id.
-    pub trace_index_len: u64
-    priv trace_index_off: u64
-    priv trace_index_sum: u64
-    /// Where the text index is. Its length is 0 when no row group has one.
-    pub text_index: Blob
+    /// The trace ids of the rows.
+    pub trace: KeyIndex
+    /// The words of the bodies.
+    pub body: KeyIndex
+    /// Where the template index is. Its length is 0 when no row group has templates.
+    pub templates: Blob
+    /// Rows by run key and minute. Without keys when that would take too much room.
+    pub counts: CountTable
     /// The files whose rows this one holds, when it was made by a compaction. They are gone, or about to go.
     pub replaces: Vec<FileId> = []
 }
@@ -341,10 +349,9 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
     out.push_u64_le(m.max_ts.to_u64())
     out.push_u64_le(m.min_seq)
     out.push_u64_le(m.max_seq)
-    out.push_u64_le(m.trace_index_off)
-    out.push_u64_le(m.trace_index_len)
-    out.push_u64_le(m.trace_index_sum)
-    for x in [m.text_index.off, m.text_index.len, m.text_index.raw_len, m.text_index.sum] { out.push_u64_le(x) }
+    put_index_place(mut out, m.trace)
+    put_index_place(mut out, m.body)
+    for x in [m.templates.off, m.templates.len, m.templates.raw_len, m.templates.sum] { out.push_u64_le(x) }
     out.push_u32_le(m.attrs.len().to_u32())
     for a in m.attrs {
         out.push_byte(a.ty)
@@ -355,11 +362,14 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
         out.push_u32_le(g.rows.to_u32())
         out.push_u64_le(g.min_ts.to_u64())
         out.push_u64_le(g.max_ts.to_u64())
+        out.push_u32_le(g.longest_hex)
+        out.push_byte(if g.word_vars { 1 } else { 0 })
         out.push_u32_le(g.chunks.len().to_u32())
         for i in 0..g.chunks.len() { put_chunk(mut out, g.cols[i], g.chunks[i]) }
         out.push_u32_le(g.runs.len().to_u32())
         for n in g.runs { out.push_u32_le(n) }
     }
+    put_counts(mut out, m.counts)
     out.push_u32_le(m.replaces.len().to_u32())
     for f in m.replaces {
         out.push_u64_le(f.gen)
@@ -372,6 +382,7 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
 priv fn put_chunk(mut out: Vec<u8>, col: u32, c: Chunk) {
     out.push_u32_le(col)
     out.push_byte(enc_code(c.enc))
+    if has_source(c.enc) { out.push_u32_le(c.source) }
     out.push_u32_le(c.present)
     out.push_u64_le(c.off)
     out.push_u32_le(c.stored_len)
@@ -404,16 +415,15 @@ priv fn decode_footer(d: [u8], data_end: u64) -> Meta fails { SegError } {
         max_ts: take_u64(d, mut at)?.to_i64()
         min_seq: take_u64(d, mut at)?
         max_seq: take_u64(d, mut at)?
-        trace_index_off: take_u64(d, mut at)?
-        trace_index_len: take_u64(d, mut at)?
-        trace_index_sum: take_u64(d, mut at)?
-        text_index: Blob { off: take_u64(d, mut at)?, len: take_u64(d, mut at)?, raw_len: take_u64(d, mut at)?, sum: take_u64(d, mut at)? }
+        trace: take_index_place(d, mut at, data_end)?
+        body: take_index_place(d, mut at, data_end)?
+        templates: Blob { off: take_u64(d, mut at)?, len: take_u64(d, mut at)?, raw_len: take_u64(d, mut at)?, sum: take_u64(d, mut at)? }
         attrs: []
         groups: []
+        counts: CountTable.new()
     }
-    check_span(m.trace_index_off, m.trace_index_len, data_end)?
-    check_span(m.text_index.off, m.text_index.len, data_end)?
-    if m.text_index.raw_len > MAX_CHUNK_BYTES { fail bad("impossible text index length") }
+    check_span(m.templates.off, m.templates.len, data_end)?
+    if m.templates.raw_len > MAX_CHUNK_BYTES { fail bad("impossible template index length") }
     let n_attrs = take_u32(d, mut at)?
     for i in 0..n_attrs {
         let ty = take_u8(d, mut at)?
@@ -431,6 +441,7 @@ priv fn decode_footer(d: [u8], data_end: u64) -> Meta fails { SegError } {
         m.groups.push(move g)
     }
     if rows != m.rows { fail bad("row count does not match the row groups") }
+    m.counts = take_counts(d, mut at, rows)?
     for _ in 0..take_u32(d, mut at)? { m.replaces.push(FileId { gen: take_u64(d, mut at)?, part: take_u32(d, mut at)?.to_u32(), id: take_u64(d, mut at)? }) }
     done(d, at)?
     m
@@ -445,6 +456,8 @@ priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: u64) -> RowGr
         rows: take_u32(d, mut at)?
         min_ts: take_u64(d, mut at)?.to_i64()
         max_ts: take_u64(d, mut at)?.to_i64()
+        longest_hex: take_u32(d, mut at)?.to_u32()
+        word_vars: take_u8(d, mut at)? != 0
         cols: []
         chunks: []
         runs: []
@@ -457,6 +470,8 @@ priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: u64) -> RowGr
         if i > 0 && col <= g.cols[i - 1] { fail bad("chunks are out of order") }
         g.cols.push(col)
         g.chunks.push(decode_chunk(d, mut at, g.rows, data_end)?)
+        let source = g.chunks[i].source
+        if source != NO_SOURCE && source.to_u64() >= C_ATTRS.to_u64() + n_attrs { fail bad("unknown source column") }
     }
     let sum: u64 = 0
     let runs = take_u32(d, mut at)?
@@ -473,6 +488,7 @@ priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: u64) -> RowGr
 
 priv fn decode_chunk(d: [u8], mut at: u64, rows: u64, data_end: u64) -> Chunk fails { SegError } {
     let .Some(enc) = enc_from(take_u8(d, mut at)?) else { fail bad("unknown chunk encoding") }
+    let source = if has_source(enc) { take_u32(d, mut at)?.to_u32() } else { NO_SOURCE }
     let present = take_u32(d, mut at)?.to_u32()
     let off = take_u64(d, mut at)?
     let stored_len = take_u32(d, mut at)?.to_u32()
@@ -488,5 +504,5 @@ priv fn decode_chunk(d: [u8], mut at: u64, rows: u64, data_end: u64) -> Chunk fa
     if enc == Enc.Const && present.to_u64() != rows { fail bad("constant chunk with missing rows") }
     if raw_len.to_u64() > MAX_CHUNK_BYTES { fail bad("impossible chunk size") }
     check_span(off, stored_len.to_u64(), data_end)?
-    Chunk { enc, present, lo, hi, value, absent, filter, stored_len, raw_len, off, sum }
+    Chunk { enc, present, lo, hi, value, absent, filter, source, stored_len, raw_len, off, sum }
 }

@@ -22,9 +22,9 @@ pub fn Segment.read_run_str(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut 
             b.kinds.len() > 0
         }
     }
-    if c.enc != Enc.Derived || !by_run(c) { return false }
+    if c.enc != Enc.Derived || c.source != C_ORDER { return false }
     let map: Vec<u32> = []
-    let _ = decode_derived(load(s, c, mut sc)?, rows, mut out.list, mut map)?
+    decode_derived(load(s, c, mut sc)?, rows, mut out.list, mut map)?
     if map.len() != runs + 1 { fail damaged(s, rg, col, "does not match the runs") }
     out.ids.clear()
     out.ids.append_copy(map)
@@ -50,34 +50,32 @@ pub fn Segment.read_run_u8(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut o
         p.rows.with { b => for k in b.kinds { out.push_byte(k.num1) } }
         return out.len() > 0
     }
-    if c.enc != Enc.DerivedBytes || !by_run(c) { return false }
+    if c.enc != Enc.DerivedBytes || c.source != C_ORDER { return false }
     let d = load(s, c, mut sc)?
     // A value per run, and one for rows without a run, which nobody uses.
-    if d.len() != 4 + runs + 1 { fail damaged(s, rg, col, "does not match the runs") }
+    if d.len() != runs + 1 { fail damaged(s, rg, col, "does not match the runs") }
     out.clear()
-    out.push_bytes(d[4..4 + runs])
+    out.push_bytes(d[..runs])
     true
 }
 
-/// True for a derived chunk that follows from the runs. Those are in the footer unless they are large.
-priv fn by_run(c: Chunk) -> bool { c.value.len() >= 4 && std.bytes.load_u32_le(c.value, 0) == C_ORDER }
-
 /// The run of every rank. Empty when there is only one run.
-pub fn Segment.read_rank_runs(s: Segment, rg: u64, mut sc: Scratch, mut out: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+pub fn Segment.read_rank_runs(s: Segment, rg: u64, mut sc: Scratch, mut out: Vec<u16>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
     let runs = s.meta.groups[rg].runs.len()
     out.clear()
     if runs == 1 { return }
     if s.batch is .Some(p) {
-        p.rows.with { b => out.push_bytes(b.kind_of) }
+        p.rows.with { b => out.append_copy(b.kind_of) }
         return
     }
     let .Some(c) = s.chunk(rg, C_ORDER) else { fail damaged(s, rg, C_ORDER, "chunk is missing") }
     if c.enc != Enc.Order { fail damaged(s, rg, C_ORDER, "wrong encoding") }
-    out.push_bytes(load(s, c, mut sc)?)
-    let hi: u8 = 0
+    open_chunk(s, c, mut sc)?
+    lazy_order(mut sc.z, rows, runs, 0, rows, mut out)?
+    let hi: u16 = 0
     for r in out { hi = if r > hi { r } else { hi } }
-    if out.len() != rows || hi.to_u64() >= runs { fail damaged(s, rg, C_ORDER, "does not match the runs") }
+    if sc.z.raw_len != rows * order_width(runs) || hi.to_u64() >= runs { fail damaged(s, rg, C_ORDER, "does not match the runs") }
 }
 
 /// For every time in `at`, which ascend: the first rank whose `ts` is not below it, or the number of rows.
@@ -144,7 +142,7 @@ pub struct RankWalk {
     /// 1 for every run that counts. Empty before the first `take`.
     priv hot: Vec<u8>
     /// Run of the ranks `part_at..part_at + part.len()`.
-    priv part: Vec<u8>
+    priv part: Vec<u16>
     priv part_at: u64
 }
 
@@ -168,13 +166,14 @@ priv fn load_ranks(s: Segment, rg: u64, rank: u64, mut w: RankWalk, mut sc: Scra
     let len = std.num.min(FRAME_ROWS, rows - w.part_at)
     w.part.clear()
     if w.next.len() == 1 {
-        w.part.resize_u8(len, 0)
+        for _ in 0..len { w.part.push(0) }
         return
     }
     let .Some(c) = s.chunk(rg, C_ORDER) else { fail damaged(s, rg, C_ORDER, "chunk is missing") }
     if c.enc != Enc.Order { fail damaged(s, rg, C_ORDER, "wrong encoding") }
     open_chunk(s, c, mut sc)?
-    w.part.push_bytes(lazy_get(mut sc.z, w.part_at, len)?)
+    lazy_order(mut sc.z, rows, w.next.len(), w.part_at, len, mut w.part)?
+    for r in w.part { if r.to_u64() >= w.next.len() { fail damaged(s, rg, C_ORDER, "does not match the runs") } }
 }
 
 /// Goes on until it has found `most` ranks that count, or passed all of them. A rank counts when the bit of its
@@ -217,9 +216,9 @@ pub fn RankWalk.take(mut w: RankWalk, s: Segment, rg: u64, runs: [u64], rows: [u
 
 /// Marks the runs that can have a rank that counts.
 priv fn find_hot(s: Segment, rg: u64, runs: [u64], rows: [u64], mut w: RankWalk) {
-    w.hot = Vec.filled(256, 0u8)
+    w.hot = Vec.filled(w.next.len(), 0u8)
     let at: u64 = 0
-    for r in 0..std.num.min(w.next.len(), 256) {
+    for r in 0..w.next.len() {
         let n = s.meta.groups[rg].runs[r].to_u64()
         let some = rows.len() == 0
         let k = at

@@ -30,6 +30,8 @@ priv struct Core {
     fresh: Mutex<Vec<Batch>>
     /// Some caller is merging small batches.
     merging: Atomic<bool>
+    /// Leaves cores to queries while flushes and merges run.
+    gate: olly.seg.Gate
     /// Number of open subscriptions, readable without a lock.
     tail_count: Atomic<u64>
     queries: Mutex<Queries>
@@ -64,7 +66,7 @@ priv struct Writer {
 /// An immutable batch of rows in memory. The other fields repeat what `seg` says.
 priv struct Batch {
     signal: olly.core.Signal
-    seg: Shared<olly.seg.SegFile>
+    seg: Shared<olly.seg.Segment>
     base_seq: u64
     len: u64
     bytes: u64
@@ -98,10 +100,12 @@ priv struct LiveSeg {
     gen: u64
     part: u32
     rows: u64
+    /// Row groups.
+    groups: u64
     bytes: u64
     min_ts: i64
     max_ts: i64
-    seg: Shared<olly.seg.SegFile>
+    seg: Shared<olly.seg.Segment>
 }
 
 /// Every stored row is in exactly one of `active`, `frozen` and `segs`.
@@ -139,10 +143,10 @@ priv fn batch_new(move b: olly.seg.NewBatch, base_seq: u64) -> Batch {
     let bytes = b.bytes()
     let keys = b.rows.keys.len()
     let f = b.number(base_seq)
-    let signal = f.seg.meta.signal
-    let len = f.seg.meta.rows
-    let min_ts = f.seg.meta.min_ts
-    let max_ts = f.seg.meta.max_ts
+    let signal = f.meta.signal
+    let len = f.meta.rows
+    let min_ts = f.meta.min_ts
+    let max_ts = f.meta.max_ts
     Batch { signal, base_seq, len, bytes, keys, min_ts, max_ts, seg: Shared.new(move f) }
 }
 
@@ -152,7 +156,7 @@ priv fn batch_share(b: Batch) -> Batch {
 
 /// A handle to the rows alone.
 priv fn batch_rows(b: Batch) -> Shared<olly.core.RowBuf> {
-    let r = b.seg.with { f => f.seg.batch_rows() }
+    let r = b.seg.with { f => f.batch_rows() }
     match move r {
         .Some(rows) => rows
         // Every batch has rows.
@@ -180,7 +184,7 @@ priv fn memgen_release(move g: MemGen) needs { std.sys.Fs } {
     batches_release(move batches)
 }
 
-priv fn seg_release(move s: Shared<olly.seg.SegFile>) needs { std.sys.Fs } {
+priv fn seg_release(move s: Shared<olly.seg.Segment>) needs { std.sys.Fs } {
     s.release_with { move x => x.close() }
 }
 
@@ -241,7 +245,7 @@ priv fn close_core(move core: Core) needs { std.sys.Fs } {
 pub struct Snapshot {
     pub files: Shared<OpenFiles>
     /// Batches in memory, ascending by `base_seq`, then segment files in no particular order.
-    pub segs: Vec<Shared<olly.seg.SegFile>>
+    pub segs: Vec<Shared<olly.seg.Segment>>
 }
 
 /// Gives the handles back. The last holder of a deleted segment closes its file.
@@ -253,7 +257,7 @@ pub fn Snapshot.release(move s: Snapshot) needs { std.sys.Fs } {
 
 priv fn take_snapshot(core: Core, signal: olly.core.Signal) -> Snapshot {
     core.view.with { v =>
-        let segs: Vec<Shared<olly.seg.SegFile>> = Vec.new_linear()
+        let segs: Vec<Shared<olly.seg.Segment>> = Vec.new_linear()
         for g in v.frozen.view_linear() { share_batches(g, signal, mut segs) }
         share_batches(v.active, signal, mut segs)
         for s in v.segs.view_linear() {
@@ -263,7 +267,7 @@ priv fn take_snapshot(core: Core, signal: olly.core.Signal) -> Snapshot {
     }
 }
 
-priv fn share_batches(g: MemGen, signal: olly.core.Signal, mut out: Vec<Shared<olly.seg.SegFile>>) {
+priv fn share_batches(g: MemGen, signal: olly.core.Signal, mut out: Vec<Shared<olly.seg.Segment>>) {
     for b in g.batches.view_linear() {
         if b.signal == signal { out.push_linear(b.seg.share()) }
     }
@@ -297,10 +301,12 @@ priv fn begin_query(core: Core, id: u64) {
             q.by_id.insert(id, QueryState { users: s.users + 1, cancelled: s.cancelled })
         }
     }
+    core.gate.query_begin()
     core.counters.with { mut c => c.queries += 1 }
 }
 
 priv fn end_query(core: Core, id: u64, ok: bool) {
+    core.gate.query_end()
     core.queries.with { mut q =>
         q.active -= std.num.min(q.active, 1)
         if q.by_id.lookup(id) is .Some(s) {

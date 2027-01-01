@@ -75,11 +75,11 @@ priv fn read_all(s: Snapshot) -> Vec<Seen> needs { std.sys.Fs } fails { std.sys.
     let out: Vec<Seen> = []
     let bad: u64 = 0
     for g in s.segs.view_linear() {
-        for rg in 0..g.with({ x => x.seg.group_count() }) {
+        for rg in 0..g.with({ x => x.group_count() }) {
             let recs: Result<Vec<olly.core.Record>, str> = g.with { x =>
                 let all: Vec<u32> = []
-                for i in 0..x.seg.meta.groups[rg].rows { all.push(i.to_u32()) }
-                try { .Ok(x.seg.materialize(rg, all, mut olly.seg.Scratch.new())?) } catch {
+                for i in 0..x.meta.groups[rg].rows { all.push(i.to_u32()) }
+                try { .Ok(x.materialize(rg, all, mut olly.seg.Scratch.new())?) } catch {
                     olly.seg.SegError { msg } => .Err(msg)
                     std.sys.IoError { path, .. } => .Err(path)
                 }

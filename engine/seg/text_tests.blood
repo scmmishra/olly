@@ -1,8 +1,8 @@
 namespace olly.seg
 
-// Merging templates (merge.blood) and the text index (textindex.blood).
+// Merging templates (merge.blood), the body index and the template index (textindex.blood).
 
-/// Templates and the text index of a one-segment file with these bodies, in row groups of `rg_rows`.
+/// An open segment file with these bodies, in row groups of `rg_rows`.
 priv fn write_bodies(bodies: Vec<str>, rg_rows: u64) -> Segment needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     let recs: Vec<olly.core.Record> = Vec.from_fn(bodies.len()) { i => olly.core.Record { ts: i.to_i64(), body: bodies[i].clone() } }
     let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 0)]
@@ -70,42 +70,84 @@ priv fn draw_body(mut t: std.Tape) -> str {
     }
 }
 
-test "the text index never denies a variable that is there" (seed: u64, mut t: std.Tape) {
+/// Bodies of random shapes, half of the time so many that they are stored as plain strings.
+priv fn draw_bodies(mut t: std.Tape) -> Vec<str> {
+    if t.bool() { return Vec.from_fn(1 + t.pick(400)) { _ => draw_body(mut t) } }
+    Vec.from_fn(700) { i => many_shapes(i % 300, t.pick(1000)) }
+}
+
+/// A body with a shape of its own for every `i`.
+priv fn many_shapes(i: u64, x: u64) -> str {
+    let s = "no $x"
+    for k in 0..i % 300 + 40 { s.push(if (std.hash.mix64(i) >> (k % 64)) & 1 == 0 { "-" } else { "/a" }) }
+    s
+}
+
+/// Whether both bitmaps have row group `rg`.
+priv fn both(h: TextHits, rg: u64) -> bool { bit(h.any, rg) && bit(h.vars, rg) }
+
+test "the body index never denies a token or a part of one" (seed: u64, mut t: std.Tape) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let bodies: Vec<str> = Vec.from_fn(1 + t.pick(400)) { _ => draw_body(mut t) }
-        let s = write_bodies(bodies, 1 + t.pick(200))?
+        let bodies = draw_bodies(mut t)
+        let s = write_bodies(bodies, if bodies.len() == 700 { 700 } else { 1 + t.pick(200) })?
         defer Segment.close(move s)
-        let index = s.load_text_index()?
+        let index = s.load_templates()?
         let sc = Scratch.new()
         let b = BodyCol.new()
         for rg in 0..s.group_count() {
-            if !s.body_is_template(rg) {
-                assert index.uses_of(rg) is .None
-                continue
-            }
             s.read_body(rg, mut sc, mut b)?
-            let .Some(uses) = index.uses_of(rg) else { fail bad("not indexed") }
-            assert uses.len() == b.templates.len()
-            for e in 0..uses.len() {
-                let rows: u32 = 0
-                for id in b.ids { if id.to_u64() == e { rows += 1 } }
-                assert uses[e].rows == rows && index.templates.entry(uses[e].template.to_u64()).eq(b.templates.entry(e))
+            if !b.is_template {
+                assert index.uses_of(rg) is .None
+            } else {
+                let .Some(uses) = index.uses_of(rg) else { fail bad("not indexed") }
+                assert uses.len() == b.templates.len()
+                for e in 0..uses.len() {
+                    let rows: u32 = 0
+                    for id in b.ids { if id.to_u64() == e { rows += 1 } }
+                    assert uses[e].rows == rows && index.templates.entry(uses[e].template.to_u64()).eq(b.templates.entry(e))
+                }
+                for i in 0..b.ids.len() { if i % 7 == 0 { for v in row_vars(b, i) { assert both(s.find_token(v)?, rg) && both(s.find_part(v)?, rg) } } }
             }
-            for i in 0..b.ids.len() {
-                for v in row_vars(b, i) {
-                    assert index.may_equal(rg, v)
-                    // The filter ignores case.
-                    let upper = [if c >= 'a' && c <= 'z' { c - 32 } else { c } for c in v]
-                    assert index.may_equal(rg, upper) && index.may_contain(rg, upper)
-                    let from = t.pick(v.len())
-                    assert index.may_contain(rg, v[from..from + 1 + t.pick(v.len() - from)])
+            let text: Vec<u8> = []
+            for i in 0..s.meta.groups[rg].rows {
+                if t.pick(s.meta.groups[rg].rows / 20 + 1) > 0 { continue }
+                text.clear()
+                b.append_row(i, mut text)
+                for (from, to) in tokens_in(text) {
+                    // The case does not matter.
+                    let v = [if c >= 'a' && c <= 'z' && t.bool() { c - 32 } else { c } for c in text[from..to]]
+                    let whole = s.find_token(v)?
+                    let at = t.pick(v.len())
+                    let part = s.find_part(v[at..at + 1 + t.pick(v.len() - at)])?
+                    assert bit(whole.any, rg) && bit(part.any, rg)
+                    // A plain body has variables only.
+                    assert b.is_template || (both(whole, rg) && both(part, rg))
                 }
             }
         }
     }
 }
 
-test "the text index rules out what is not there" {
+priv fn tokens_in(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        while at < text.len() && olly.core.is_token_byte(text[at]) { at += 1 }
+        if at > from { out.push((from, at)) }
+        at += 1
+    }
+    out
+}
+
+/// What the index says about a token and about a part, for row group `rg`: `.` for nothing, `s` for static text only, `v` for a variable.
+priv fn says(s: Segment, rg: u64, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let out = ""
+    for h in [s.find_token(text)?, s.find_part(text)?] { out.push(if !bit(h.any, rg) { "." } else if bit(h.vars, rg) { "v" } else { "s" }) }
+    out
+}
+
+test "the body index rules out what is not there" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         // Row group 0: ids of 16 digits. 1: short numbers. 2: words. 3: no variables. 4: no bodies.
         let bodies: Vec<str> = Vec.from_fn(500) { i =>
@@ -113,30 +155,63 @@ test "the text index rules out what is not there" {
                 0 => "id ${std.enc.hex_str(le8(std.hash.mix64(i)))}"
                 1 => "n ${i * 7}"
                 2 => "ate ${FRUIT[i % 8]}"
-                3 => "nothing"
+                3 => "nothing, be_at 5"
                 _ => ""
             }
         }
         let s = write_bodies(bodies, 100)?
         defer Segment.close(move s)
-        let x = s.load_text_index()?
         let id = std.enc.hex_str(le8(std.hash.mix64(7)))
-        assert x.may_equal(0, id) && x.may_contain(0, id)
+        assert says(s, 0, id)? == "vv"
         // A part of an id is not a whole token, but may be inside one.
-        assert !x.may_equal(0, id[1..]) && x.may_contain(0, id[1..])
+        let rest = id[1..].clone()
+        assert says(s, 0, rest)? == ".v"
         // As long as the longest id it has to be one, and longer than that it is in none.
-        assert !x.may_contain(0, "0123456789abcdef") && !x.may_contain(0, "0123456789abcdef0")
-        assert x.may_contain(0, "0123456789abcde")
+        assert says(s, 0, "0123456789abcdef")? == ".." && says(s, 0, "0123456789abcdef0")? == ".."
+        assert says(s, 0, "0123456789abcde")? == ".v"
         // Letters past f are in no id and in no number.
-        assert !x.may_contain(0, "xy") && !x.may_contain(1, "user") && !x.may_contain(1, "12345")
-        // Short numbers are not in the filter.
-        assert x.may_equal(1, "9999") && !x.may_equal(1, "99999") && !x.may_equal(3, "9")
-        assert x.may_contain(2, "ppl") && x.may_contain(2, "APPLE") && !x.may_contain(2, "tion")
-        // Fewer than three letters say nothing.
-        assert x.may_contain(2, "zz")
-        for part in ["a", "abc", "nothing"] { assert !x.may_contain(3, part) && !x.may_equal(3, part) }
+        assert says(s, 0, "xyz")? == ".." && says(s, 1, "user")? == ".." && says(s, 1, "12345")? == ".."
+        // Short numbers are not in the index.
+        assert says(s, 1, "9999")? == "vv" && says(s, 1, "99999")? == ".." && says(s, 0, "9999")? == "vv"
+        assert says(s, 2, "ppl")? == ".v" && says(s, 2, "APPLE")? == "vv" && says(s, 2, "tion")? == ".."
+        // Static text has every token, and no variable holds it.
+        // The word of every row is static, and its letters are also in "date".
+        assert says(s, 2, "ate")? == "sv" && says(s, 3, "NOTHING")? == "ss" && says(s, 3, "othi")? == ".s" && says(s, 3, "be_at")? == "ss"
+        assert says(s, 3, "be")? == ".s" && says(s, 3, "5")? == "ss" && says(s, 3, "6")? == ".s"
+        // Three bytes as a token and as a part of one have keys of their own.
+        assert says(s, 3, "be_")? == ".s" && says(s, 3, "abc")? == ".."
+        for text in [id, "nothing", "ate", "9"] { assert says(s, 4, text)?.starts_with(".") }
+        let x = s.load_templates()?
         assert x.uses_of(4) is .None && x.uses_of(9) is .None
         assert x.uses_of(3) is .Some(u) && u.len() == 1 && u[0].rows == 100
+    }
+}
+
+test "a batch answers like a file with one row group" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let bodies: Vec<str> = Vec.from_fn(1 + t.pick(200)) { _ => draw_body(mut t) }
+        let recs: Vec<olly.core.Record> = [olly.core.Record { ts: 1, body: b.clone() } for b in bodies]
+        let f = NewBatch.of(olly.core.Signal.Logs, buf_of(recs, 0)).number(0)
+        defer f.close()
+        for b in bodies {
+            for (from, to) in tokens_in(b) {
+                let v = std.bytes.of_str(b)[from..to].to_vec()
+                let at = t.pick(v.len())
+                assert bit(f.find_token(v)?.any, 0) && bit(f.find_part(v[at..at + 1 + t.pick(v.len() - at)])?.any, 0)
+            }
+        }
+        assert !bit(f.find_token("zebra_zebra")?.any, 0) && !bit(f.find_part("qqqqq")?.any, 0)
+    }
+}
+
+test "the last word of a token holds its bytes" {
+    let text = "abcdefghijklmnopqrstuvwxyz"
+    for len in 1..26 {
+        let at = len / 8 * 8
+        if at == len { continue }
+        let want: u64 = 0
+        for k in at..len { want |= text.byte(k).to_u64() << ((k - at) * 8) }
+        assert last_word(text[..len], at) == want
     }
 }
 
@@ -148,21 +223,39 @@ test "lowercase words of eight bytes" (seed: u64, mut t: std.Tape) {
     }
 }
 
-test "a damaged text index never traps" (seed: u64, mut t: std.Tape) {
+test "a damaged template index never traps" (seed: u64, mut t: std.Tape) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let s = write_bodies(Vec.from_fn(300) { i => "user${std.hash.mix64(i) % 90} ate ${FRUIT[i % 8]}" }, 100)?
         defer Segment.close(move s)
         let rows: Vec<u64> = [100, 100, 100]
-        let raw = encode_text_index(s.load_text_index()?, mut [])
-        assert decode_text_index(raw, rows)?.uses_of(2) is .Some(_)
+        let raw = encode_templates(s.load_templates()?, mut [])
+        assert decode_templates(raw, rows)?.uses_of(2) is .Some(_)
         for _ in 0..60 {
             let d = raw.clone()
             mutate(mut d, mut t)
-            let index = decode_text_index(d, rows) catch { SegError { .. } => continue }
-            for rg in 0..3 {
-                let _ = index.may_equal(rg, "user7")
-                let _ = index.may_contain(rg, "ser")
-            }
+            let index = decode_templates(d, rows) catch { SegError { .. } => continue }
+            for rg in 0..3 { if index.uses_of(rg) is .Some(uses) { for u in uses { let _ = index.templates.entry(u.template.to_u64()) } } }
         }
+    }
+}
+
+test "hostile bodies are indexed" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // One body with 100,000 different tokens among rows that each have a shape of their own.
+        let bodies: Vec<str> = Vec.from_fn(2000) { i => many_shapes(i, i) }
+        bodies[700] = std.text.join(Vec.from_fn(100_000) { i => "w${std.hash.mix64(i)}" }, " ")
+        let s = write_bodies(bodies, RG_ROWS)?
+        defer Segment.close(move s)
+        for i in 0..50 { assert both(s.find_token("w${std.hash.mix64(i * 2000)}")?, 0) }
+        // Its column is so large that several threads expand it.
+        let wide = StrCol.new()
+        let plain = StrCol.new()
+        s.read_text(0, mut Scratch.new(), mut wide)?
+        s.read_str(0, C_BODY, mut Scratch.new(), mut plain)?
+        assert !s.body_is_template(0) && s.chunk(0, C_BODY) is .Some(c) && c.raw_len.to_u64() > WIDE_BYTES
+        assert wide.list.data == plain.list.data && wide.list.offs == plain.list.offs && wide.present == plain.present
+        let one = write_bodies(["one 1"], RG_ROWS)?
+        defer Segment.close(move one)
+        assert says(one, 0, "one")? == "ss" || says(one, 0, "one")? == "vv"
     }
 }

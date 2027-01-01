@@ -116,3 +116,239 @@ test "differential: plain counts by one field" (seed: u64) {
         }
     }
 }
+
+/// Rows with `pairs` different (service, severity), at most 24 severities per service, in time order. A minute has about 2000 rows.
+priv fn paired(n: u64, pairs: u64) -> Vec<olly.core.Record> {
+    Vec.from_fn(n) { i =>
+        let k = if i < pairs { i } else { std.hash.mix64(i) % pairs }
+        let r = olly.core.Record { ts: i.to_i64() * 30_000_000 + 7, seq: i + 1, dur: (i % 97).to_i64(), num1: (k % 24 + 1).to_u8(), service: "svc-${k / 24}", name: "L${k % 24 / 4}" }
+        r.attrs.push(olly.core.Attr { key: "team", val: olly.core.Value.Str("team-${k / 24 % 9}") })
+        r
+    }
+}
+
+priv fn run_queries(recs: [olly.core.Record]) -> Vec<olly.core.Query> {
+    let count = olly.core.Agg { func: .Count }
+    let sum = olly.core.Agg { func: .Sum, field: .Some(.Dur) }
+    let out: Vec<olly.core.Query> = []
+    let end = recs[recs.len() - 1].ts + 1
+    for (from, to) in [(0i64, end), (recs[recs.len() / 3].ts, recs[recs.len() / 2].ts)] {
+        for f in [olly.core.Filter.True, cmp(.Num1, .Ge, .Int(17)), cmp(.Service, .Eq, .Str("svc-1")), .Not(Box.new(cmp(.Name, .Eq, .Str("L2"))))] {
+            let q = olly.core.Query { start: from, end: to, filter: f.clone() }
+            out.push(q.clone())
+            q.order_desc = false
+            out.push(q.clone())
+            q.keys = ["team"]
+            for by in [olly.core.GroupKey.Field(.Service), .Field(.Num1), .Field(.Attr(0)), .Bucket(60_000_000_000), .Bucket(7_000_000_000)] {
+                q.group_by = [by.clone(), .Field(.Name)]
+                q.aggs = [count.clone()]
+                out.push(q.clone())
+                q.aggs.push(sum.clone())
+                out.push(q.clone())
+            }
+        }
+    }
+    out
+}
+
+test "differential: row groups with many runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let n = olly.seg.RG_ROWS
+        for pairs in [300u64, 1000, 2048, 2049] {
+            let recs = paired(n, pairs)
+            let w = World { segs: Vec.new_linear() }
+            defer close_world(move w)
+            w.segs.push_linear(write_seg(dir, "xy${10_000 + pairs}.seg", olly.core.Signal.Logs, [batch_of(recs)], n)?)
+            // With one more than the cap there is a run per service.
+            assert w.segs[0].with { s => s.meta.groups[0].runs.len() } == (if pairs > 2048 { (pairs + 23) / 24 } else { pairs })
+            let b = World { segs: Vec.new_linear() }
+            defer close_world(move b)
+            b.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs)))
+            let bad: u64 = 0
+            for q in run_queries(recs) {
+                if !agrees(q, recs, w, std.i64.MIN) { bad += 1 }
+                if !agrees(q, recs, b, std.i64.MIN) { bad += 1 }
+            }
+            assert bad == 0
+        }
+    }
+}
+
+test "70,000 kinds of rows in one row group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = paired(80_000, 70_000)
+        let w = one_segment(dir, recs, 80_000)?
+        defer close_world(move w)
+        assert w.segs[0].with { s => s.group_count() == 1 && s.meta.groups[0].runs.len() == 70_000 / 24 + 1 }
+        w.segs.push_linear(batch_seg(olly.core.Signal.Traces, batch_of(recs)))
+        let q = olly.core.Query { filter: cmp(.Num1, .Ge, .Int(17)), group_by: [.Field(.Service)], aggs: [olly.core.Agg { func: .Count }] }
+        assert agrees(q, recs, w, std.i64.MIN)
+        assert agrees(olly.core.Query { filter: cmp(.Num1, .Ge, .Int(17)) }, recs, w, std.i64.MIN)
+    }
+}
+
+/// A filter on service, name and severity.
+priv fn run_filter(mut r: std.rand.Rng) -> olly.core.Filter {
+    match r.below(9) {
+        0 => cmp(.Num1, [olly.core.Op.Ge, .Lt, .Ne][r.below(3)], .Int(r.below(24).to_i64()))
+        1 => cmp(.Service, .Eq, .Str("svc-${r.below(4)}"))
+        2 => .In { field: .Name, values: [.Str("L1"), .Str("L3"), .Int(4)] }
+        3 => .Contains { field: .Service, needle: "C-1", ci: false }
+        4 => .Regex { field: .Name, re: 0 }
+        5 => .Exists(if r.below(2) == 0 { olly.core.Field.Service } else { .Name })
+        6 => .Not(Box.new(run_filter(mut r)))
+        7 => .Or([run_filter(mut r), run_filter(mut r)])
+        _ => .True
+    }
+}
+
+test "differential: counts from tables" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let recs = paired(3000, 1 + r.below(200))
+        // Some rows miss a field. Time passes faster, so that a segment spans many minutes.
+        let step = [1i64, 7, 40][r.below(3)]
+        for i in 0..recs.len() {
+            recs[i].ts *= step
+            if i % 11 == 0 { recs[i].service = "" }
+            if i % 13 == 0 { recs[i].name = "" }
+        }
+        let w = World { segs: Vec.new_linear() }
+        defer close_world(move w)
+        w.segs.push_linear(write_seg(dir, "a.seg", olly.core.Signal.Logs, [batch_of(recs[..900])], 300)?)
+        w.segs.push_linear(write_seg(dir, "bcd.seg", olly.core.Signal.Logs, [batch_of(recs[900..1500])], 64)?)
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[1500..2500])))
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[2500..])))
+        let minute = olly.seg.MINUTE
+        let bad: u64 = 0
+        for _ in 0..60 {
+            let a = recs[r.below(3000)].ts
+            let b = recs[r.below(3000)].ts
+            let (lo, hi) = (std.num.min(a, b), std.num.max(a, b) + 1)
+            match r.below(6) {
+                0 => {
+                    lo = lo / minute * minute
+                    hi = hi / minute * minute
+                }
+                1 => hi = lo / minute * minute + minute - 1
+                2 => lo = lo / minute * minute + 1
+                3 => hi = lo + 1
+                4 => {
+                    lo = std.i64.MIN
+                    hi = std.i64.MAX
+                }
+                _ => ()
+            }
+            let q = olly.core.Query { start: lo, end: hi, filter: run_filter(mut r), patterns: ["^L[02]"], aggs: [olly.core.Agg { func: .Count }] }
+            for f in [olly.core.Field.Service, .Name, .Num1] { if r.below(2) == 0 { q.group_by.push(.Field(f)) } }
+            let width = [0i64, minute, minute * 3, 3_600_000_000_000, 90_000_000_000][r.below(5)]
+            if width > 0 { if r.below(2) == 0 { q.group_by.push(.Bucket(width)) } else { q.group_by.insert(0, .Bucket(width))? } }
+            if !agrees(q, recs, w, if r.below(4) == 0 { recs[r.below(3000)].ts } else { std.i64.MIN }) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}
+
+test "counts by run key read no row group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = paired(12_000, 10)
+        let w = one_segment(dir, recs, 1000)?
+        defer close_world(move w)
+        let pats = olly.api.Patterns.compile([])?
+        let q = olly.core.Query { filter: cmp(.Num1, .Ge, .Int(5)), group_by: [.Field(.Service), .Bucket(olly.seg.MINUTE)], aggs: [olly.core.Agg { func: .Count }] }
+        assert agrees(q, recs, w, std.i64.MIN)
+        assert run_groups_stats(q, pats, w.segs, Ctl {})?.1.scanned == 0
+        // Six minutes of 2000 rows. A range that cuts two of them reads only the row groups of those two.
+        q.start = olly.seg.MINUTE + 1
+        q.end = olly.seg.MINUTE * 5 - 1
+        assert agrees(q, recs, w, std.i64.MIN)
+        let st = run_groups_stats(q, pats, w.segs, Ctl {})?.1
+        assert st.scanned > 0 && st.scanned <= 4
+    }
+}
+
+/// Random records in several files that share the time range, joined into one, and a batch.
+priv fn joined_world(dir: std.r#test.TempDir, recs: [olly.core.Record], signal: olly.core.Signal, mut r: std.rand.Rng) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
+    let w = World { segs: Vec.new_linear() }
+    errdefer close_world(move w)
+    let files = 1 + r.below(5)
+    // Rows are dealt out one by one in short runs, so the files overlap in time.
+    let parts: Vec<Vec<olly.core.RowBuf>> = Vec.from_fn(files + 1) { _ => [] }
+    let at: u64 = 0
+    while at < recs.len() {
+        let n = std.num.min(1 + r.below(80), recs.len() - at)
+        parts[r.below(files + 1)].push(batch_of(recs[at..at + n]))
+        at += n
+    }
+    let n: u64 = 0
+    for i in 0..files {
+        if parts[i].len() == 0 { continue }
+        w.segs.push_linear(write_seg(dir, "j$i.seg", signal, parts[i], 1 + r.below(300))?)
+        n += 1
+    }
+    for b in parts[files] { w.segs.push_linear(batch_seg(signal, b.clone())) }
+    if n > 0 { join_files(dir, mut w, n, signal)? }
+    w
+}
+
+test "differential: joined segments" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let signal = signal_of(seed)
+        let recs = olly.oracle.gen_records(seed, r.range_u64(1, 1500), signal)
+        let w = joined_world(dir, recs, signal, mut r)?
+        defer close_world(move w)
+        let bad: u64 = 0
+        for i in 0..60 {
+            let q = olly.oracle.gen_query(std.rand.splitmix_word(seed, i), recs, signal)
+            if !agrees(q, recs, w, std.i64.MIN) { bad += 1 }
+        }
+        // Every trace id, and a page after the other through all rows.
+        for i in 0..20 {
+            let id = recs[r.below(recs.len())].trace_id.clone()
+            if id.len() > 0 && !agrees(olly.core.Query { signal, start: std.i64.MIN, filter: .IdEq { field: .TraceId, id } }, recs, w, std.i64.MIN) { bad += 1 }
+            let x = recs[r.below(recs.len())]
+            if !agrees(olly.core.Query { signal, start: std.i64.MIN, limit: 50, order_desc: i % 2 == 0, cursor: .Some(olly.core.Cursor { ts: x.ts, seq: x.seq }) }, recs, w, std.i64.MIN) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}
+
+test "differential: body searches and counts on joined segments" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let recs = paired(1500, 1 + r.below(40))
+        for i in 0..recs.len() {
+            // Some row groups store their bodies as plain strings.
+            let shape = if i < 700 { "${random_text(mut r, 5)}#${".".repeat(i)}" } else { ["a1 #-ab", "B #", "# é ab"][r.below(3)].clone() }
+            recs[i].body = from_shape(mut r, shape)
+            recs[i].ts *= 9
+        }
+        let w = World { segs: Vec.new_linear() }
+        defer close_world(move w)
+        for i in 0..3 { w.segs.push_linear(write_seg(dir, "p${i + 10}.seg", olly.core.Signal.Logs, [batch_of(recs[i * 500..i * 500 + 500])], 400)?) }
+        join_files(dir, mut w, 3, olly.core.Signal.Logs)?
+        let bad: u64 = 0
+        for i in 0..40 {
+            let q = olly.core.Query { limit: 2000, filter: random_search(mut r, recs) }
+            if !agrees(q, recs, w, std.i64.MIN) { bad += 1 }
+            let a = recs[r.below(1500)].ts
+            let c = olly.core.Query { start: a, end: a + r.below(600).to_i64() * 1_000_000_000, filter: run_filter(mut r), patterns: ["^L[02]"], group_by: [.Bucket(olly.seg.MINUTE), .Field(.Name)], aggs: [olly.core.Agg { func: .Count }] }
+            if i % 2 == 0 { c.filter = random_search(mut r, recs) }
+            if !agrees(c, recs, w, std.i64.MIN) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}

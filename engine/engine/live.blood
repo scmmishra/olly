@@ -15,10 +15,15 @@ pub layer Engine.Live(query_memory_bytes: u64): Engine needs { olly.store.Store,
         }
     }
     fn query_groups(q: olly.core.Query) -> olly.core.GroupsResult fails { olly.core.QueryError } {
-        if q.aggs.len() == 0 { fail olly.core.QueryError.BadQuery("a group query needs at least one aggregate") }
-        let pats = compile_patterns(q)?
+        let pats = group_patterns(q)?
         provide { StoreStop } {
             with_snapshot(q, query_memory_bytes) { s, ctl => groups_of(q, pats, s, ctl) }?
+        }
+    }
+    fn query_groups_json(q: olly.core.Query, mut out: std.bytes.Bytes) fails { olly.core.QueryError } {
+        let pats = group_patterns(q)?
+        provide { StoreStop } {
+            with_snapshot(q, query_memory_bytes) { s, ctl => groups_json_of(q, pats, s, ctl, mut out) }?
         }
     }
     fn cancel(query_id: u64) { olly.store.Store.cancel(query_id) }
@@ -39,12 +44,21 @@ priv fn compile_patterns(q: olly.core.Query) -> olly.api.Patterns fails { olly.c
     olly.api.Patterns.compile(q.patterns) catch { olly.api.BadQuery { msg } => fail olly.core.QueryError.BadQuery(msg) }
 }
 
+priv fn group_patterns(q: olly.core.Query) -> olly.api.Patterns fails { olly.core.QueryError } {
+    if q.aggs.len() == 0 { fail olly.core.QueryError.BadQuery("a group query needs at least one aggregate") }
+    compile_patterns(q)?
+}
+
 priv fn rows_of(q: olly.core.Query, pats: olly.api.Patterns, s: olly.store.Snapshot, ctl: olly.query.Ctl) -> Result<olly.core.RowsResult, olly.core.QueryError> needs { std.sys.Fs, std.tasks.Tasks, olly.query.Stop } {
     provide { olly.store.SegmentFs(s.files.share()) } { try olly.query.run_rows(q, pats, s.segs.view_linear(), ctl) }
 }
 
 priv fn groups_of(q: olly.core.Query, pats: olly.api.Patterns, s: olly.store.Snapshot, ctl: olly.query.Ctl) -> Result<olly.core.GroupsResult, olly.core.QueryError> needs { std.sys.Fs, std.tasks.Tasks, olly.query.Stop } {
     provide { olly.store.SegmentFs(s.files.share()) } { try olly.query.run_groups(q, pats, s.segs.view_linear(), ctl) }
+}
+
+priv fn groups_json_of(q: olly.core.Query, pats: olly.api.Patterns, s: olly.store.Snapshot, ctl: olly.query.Ctl, mut out: std.bytes.Bytes) -> Result<(), olly.core.QueryError> needs { std.sys.Fs, std.tasks.Tasks, olly.query.Stop } {
+    provide { olly.store.SegmentFs(s.files.share()) } { try olly.query.run_groups_json(q, pats, s.segs.view_linear(), ctl, mut out) }
 }
 
 /// Runs `run` on everything stored for `q.signal`, as a registered query. The snapshot is released

@@ -199,3 +199,20 @@ test "the tokenizer cuts what a walk over the bytes cuts" (seed: u64) {
     }
     assert vars.data == want.data && vars.offs == want.offs
 }
+
+test "tokens are the runs of token bytes" (seed: u64, mut t: std.Tape) {
+    for len in [0u64, 1, 15, 16, 17, 63, 64, 65, 128, 200] {
+        let d: Vec<u8> = Vec.from_fn(len) { _ => [0x61u8, 0x5A, 0x30, 0x5F, 0xC3, 0xFF, 0x20, 0x2D][t.pick(8)] }
+        let want: Vec<(u64, u64)> = []
+        let at: u64 = 0
+        while at < len {
+            let from = at
+            while at < len && is_token_byte(d[at]) { at += 1 }
+            if at > from { want.push((from, at)) }
+            at += 1
+        }
+        let got: Vec<(u64, u64)> = []
+        each_token(d) { from, to => got.push((from, to)) }
+        assert got == want
+    }
+}

@@ -41,7 +41,7 @@ priv struct Needle {
     /// The bytes searched for.
     text: Vec<u8> = []
     ci: bool = false
-    /// Every matching body holds all of these, unless the filter is a search for one token.
+    /// Every matching body holds all of these. With `one_token` there is one.
     pieces: Vec<Piece> = []
     /// The needle holds `VAR_MARK`. That byte never occurs in UTF-8, so no body holds the needle, but the mark
     /// of a variable in a template would look like a match.
@@ -66,7 +66,7 @@ priv fn prepare(f: olly.core.Filter) -> Needle {
             n.in_no_text = has_mark(needle)
             n.text = std.bytes.of_str(needle)
             n.one_token = needle.len() > 0 && all_token_bytes(needle)
-            if !n.one_token { n.pieces = pieces_of(needle, false, false) }
+            n.pieces = pieces_of(needle, false, false)
         }
         .Prefix { needle, ci, .. } => {
             n.ci = ci
@@ -80,6 +80,7 @@ priv fn prepare(f: olly.core.Filter) -> Needle {
             n.text = std.bytes.of_str(token)
             n.one_token = token.len() > 0 && all_token_bytes(token)
             n.whole = true
+            if n.one_token { n.pieces = pieces_of(token, true, true) }
         }
         _ => ()
     }
@@ -208,26 +209,47 @@ priv fn ends_with_part(before: [u8], part: [u8], ci: bool) -> bool {
 
 /// Classifies every template, and `NO_ROW` for the id that stands for a missing body.
 priv fn classify_all(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.core.StrList) -> Vec<u8> {
-    let cls: Vec<u8> = Vec.filled(templates.len() + 1, NO_ROW)
-    if !n.one_token || n.in_no_text {
-        for e in 0..templates.len() { cls[e] = classify(f, n, pats, templates.entry(e)) }
-        return cls
-    }
-    for e in 0..templates.len() { if has_mark(templates.entry(e)) { cls[e] = SEARCH } }
-    classify_with(f, n, pats, templates, finder(n.text, n.ci), mut cls)
+    let cls = classify_range(f, n, pats, templates, 0, templates.len())
+    cls.push(NO_ROW)
     cls
 }
 
-/// Classifies the templates in which `find` finds something. It searches all of them back to back.
-priv fn classify_with(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.core.StrList, find: Finder, mut cls: Vec<u8>) {
-    let d = templates.data.view_of()
-    let at: u64 = 0
-    let e: u64 = 0
+/// Templates that one thread classifies. Fewer are not worth another one.
+priv const TASK_TEMPLATES: u64 = 2048
+
+/// `classify_all` on several threads, for the templates of a segment.
+priv fn classify_many(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.core.StrList) -> Vec<u8> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = Vec.from_fn(templates.len() / TASK_TEMPLATES + 1) { i => i * TASK_TEMPLATES }
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from => classify_range(f, n, pats, templates, from, std.num.min(from + TASK_TEMPLATES, templates.len())) }
+    let cls: Vec<u8> = Vec.with_capacity(templates.len() + 1)
+    for p in parts { cls.push_bytes(p) }
+    cls.push(NO_ROW)
+    cls
+}
+
+/// The class of the templates `from..to`.
+priv fn classify_range(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.core.StrList, from: u64, to: u64) -> Vec<u8> {
+    let cls: Vec<u8> = Vec.filled(to - from, NO_ROW)
+    if !n.one_token || n.in_no_text {
+        for e in from..to { cls[e - from] = classify(f, n, pats, templates.entry(e)) }
+        return cls
+    }
+    for e in from..to { if has_mark(templates.entry(e)) { cls[e - from] = SEARCH } }
+    classify_with(f, n, pats, templates, from, to, finder(n.text, n.ci), mut cls)
+    cls
+}
+
+/// Classifies those of the templates `from..to` in which `find` finds something. It searches all of them back to back. `cls[0]` is the
+/// class of template `from`.
+priv fn classify_with(f: olly.core.Filter, n: Needle, pats: olly.api.Patterns, templates: olly.core.StrList, from: u64, to: u64, find: Finder, mut cls: Vec<u8>) {
+    let d = templates.data[..templates.offs[to].to_u64()]
+    let at = templates.offs[from].to_u64()
+    let e = from
     loop {
-        let hit = find.next(d, at)
+        let hit = find_next(find, d, at)
         if hit == d.len() { return }
         e = seek(templates.offs, e, hit)
-        cls[e] = classify(f, n, pats, templates.entry(e))
+        cls[e - from] = classify(f, n, pats, templates.entry(e))
         at = templates.offs[e + 1].to_u64()
     }
 }
@@ -254,6 +276,17 @@ priv struct Finder {
     pair: regex.FastIcasePair
 }
 
+/// Finds a text that every string for which `f` holds has in it. `.None` when there is none.
+priv fn text_of(f: olly.core.Filter) -> Option<Finder> {
+    let (text, ci) = match f {
+        .Cmp { op, value, .. } => if op is .Eq && value is .Str(v) { (v.clone(), false) } else { ("", false) }
+        .Contains { needle, ci, .. } | .Prefix { needle, ci, .. } => (needle.clone(), ci)
+        .Token { token, .. } => (token.clone(), true)
+        _ => ("", false)
+    }
+    if text.len() == 0 { .None } else { .Some(finder(text, ci)) }
+}
+
 priv fn finder(text: [u8], ci: bool) -> Finder { {
     let t = [if ci { olly.core.ascii_lower(c) } else { c } for c in text]
     let pair = regex.fast_icase_pair_new(t)
@@ -261,7 +294,7 @@ priv fn finder(text: [u8], ci: bool) -> Finder { {
 } }
 
 /// Position of the first match in `d` at or after `at`, or `d.len()`.
-priv fn Finder.next(f: Finder, d: [u8], at: u64) -> u64 {
+priv fn find_next(f: Finder, d: [u8], at: u64) -> u64 {
     if d.len() < at + f.text.len() { return d.len() }
     if !f.ci { return std.bytes.find(d, at, d.len(), f.text) }
     let starts = d.len() - f.text.len() + 1
@@ -278,7 +311,7 @@ priv fn find_vars(n: Needle, list: olly.core.StrList, mut out: Vec<u64>) {
     let at: u64 = 0
     let v: u64 = 0
     loop {
-        let hit = find.next(d, at)
+        let hit = find_next(find, d, at)
         if hit == d.len() { return }
         v = seek(offs, v, hit)
         let end = offs[v + 1].to_u64()
@@ -292,24 +325,83 @@ priv fn find_vars(n: Needle, list: olly.core.StrList, mut out: Vec<u64>) {
     }
 }
 
-// ---- the text index ----
+// ---- the indexes ----
+
+/// What the indexes of a segment say about one leaf of a filter: a trace id, or a search of a body.
+priv struct Look {
+    /// Row groups, as a bitmap, that may hold a match.
+    any: Vec<u64>
+    search: bool = false
+    /// For a search: for every piece of its needle the row groups in which a variable may hold it.
+    vars: Vec<Vec<u64>> = []
+}
+
+/// Every piece may be in a variable.
+priv const ALL_LIVE: u32 = 0xFFFF_FFFF
+
+/// Asks the body index about all pieces that a match must hold. The whole tokens go first, because one of them mostly leaves few
+/// row groups or none.
+priv fn look_for(f: olly.core.Filter, seg: olly.seg.Segment) -> Look needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    let n = prepare(f)
+    let all: Vec<u64> = []
+    set_all(mut all, seg.group_count())
+    let out = Look { any: all.clone(), search: true, vars: Vec.from_fn(n.pieces.len()) { _ => all.clone() } }
+    for whole in [true, false] {
+        for i in 0..n.pieces.len() {
+            if n.pieces[i].whole != whole || !any_bit(out.any) { continue }
+            let hits = if whole { seg.find_token(n.pieces[i].text)? } else { seg.find_part(n.pieces[i].text)? }
+            and_bits(mut out.any, hits.any)
+            out.vars[i] = hits.vars.clone()
+        }
+    }
+    out
+}
+
+/// Bit `i` of the result: a variable of row group `rg` may hold piece `i`.
+priv fn live_in(look: Look, rg: u64) -> u32 {
+    let live: u32 = 0
+    for i in 0..look.vars.len() { if olly.seg.bit(look.vars[i], rg) { live |= 1u32 << i.to_u32() } }
+    live
+}
+
+/// Bit `i` of the result: the static text of template `t` holds piece `i`.
+priv fn held_by(n: Needle, t: [u8]) -> u32 {
+    let held: u32 = 0
+    for i in 0..n.pieces.len() {
+        let p = n.pieces[i].text.view_of()
+        if (if n.pieces[i].whole { olly.core.has_token(t, p) } else { olly.core.find_sub(t, p, true) < t.len() }) { held |= 1u32 << i.to_u32() }
+    }
+    held
+}
+
+priv fn all_pieces(n: Needle) -> u32 { ((1u64 << n.pieces.len()) - 1).to_u32() }
+
+/// Sets the class of the templates to `NO_ROW` that cannot match when variables hold only the pieces in `live`.
+priv fn rule_out(n: Needle, templates: olly.core.StrList, live: u32, mut cls: Vec<u8>) {
+    let all = all_pieces(n)
+    if live & all == all { return }
+    for e in 0..templates.len() {
+        if cls[e] == SEARCH || (cls[e] == REBUILD && (held_by(n, templates.entry(e)) | live) & all != all) { cls[e] = NO_ROW }
+    }
+}
 
 /// A search of bodies, judged for all templates of one segment.
 priv struct Judge {
-    n: Needle
-    cls: Vec<u8>
-    /// For `REBUILD` templates: bit `i` says that the static text holds piece `i`.
-    held: Vec<u32>
+    n: Needle = Needle {}
+    cls: Vec<u8> = []
+    /// For `REBUILD` templates, see `held_by`.
+    held: Vec<u32> = []
 }
 
-priv fn judge(f: olly.core.Filter, pats: olly.api.Patterns, index: olly.seg.TextIndex) -> Judge {
+priv fn judge(f: olly.core.Filter, pats: olly.api.Patterns, index: olly.seg.TemplateIndex, look: Look) -> Judge needs { std.tasks.Tasks } {
     let n = prepare(f)
     let templates = index.templates
     let cls: Vec<u8> = []
-    if best_piece(n, index) is .Some(best) {
+    if best_piece(n, look) is .Some(best) {
         cls = Vec.filled(templates.len() + 1, NO_ROW)
-        classify_with(f, n, pats, templates, finder(n.pieces[best.0].text, true), mut cls)
-        for rg in best.1 {
+        classify_with(f, n, pats, templates, 0, templates.len(), finder(n.pieces[best].text, true), mut cls)
+        for rg in 0..look.vars[best].len() * 64 {
+            if !olly.seg.bit(look.vars[best], rg) { continue }
             let .Some(uses) = index.uses_of(rg) else { continue }
             for u in uses {
                 let e = u.template.to_u64()
@@ -317,43 +409,30 @@ priv fn judge(f: olly.core.Filter, pats: olly.api.Patterns, index: olly.seg.Text
             }
         }
     } else {
-        cls = classify_all(f, n, pats, templates)
+        cls = classify_many(f, n, pats, templates)
     }
     let held: Vec<u32> = Vec.filled(cls.len(), 0u32)
-    for e in 0..templates.len() {
-        if cls[e] != REBUILD { continue }
-        let t = templates.entry(e)
-        for i in 0..n.pieces.len() {
-            let p = n.pieces[i].text.view_of()
-            let there = if n.pieces[i].whole { olly.core.has_token(t, p) } else { olly.core.find_sub(t, p, true) < t.len() }
-            if there { held[e] |= 1u32 << i.to_u32() }
-        }
-    }
+    for e in 0..templates.len() { if cls[e] == REBUILD { held[e] = held_by(n, templates.entry(e)) } }
     Judge { n, cls, held }
 }
 
-/// The piece of the needle that a variable may hold in the fewest row groups, and those row groups. In the others
-/// only templates that have it in their static text can match, and those are found much faster than all are classified.
-priv fn best_piece(n: Needle, index: olly.seg.TextIndex) -> Option<(u64, Vec<u64>)> {
-    if n.in_no_text { return .None }
-    let best: Option<(u64, Vec<u64>)> = .None
+/// The piece of the needle that a variable may hold in the fewest row groups. In the others only templates that have it in their static
+/// text can match, and those are found much faster than all are classified.
+priv fn best_piece(n: Needle, look: Look) -> Option<u64> {
+    if n.in_no_text || n.one_token { return .None }
+    let best: Option<u64> = .None
     for i in 0..n.pieces.len() {
-        let live = [rg for rg in 0..index.group_count() if index.uses_of(rg).is_some() && piece_live(index, rg, n.pieces[i])]
-        let better = if best is .Some(b) { live.len() < b.1.len() } else { true }
-        if better { best = .Some((i, live)) }
+        let better = if best is .Some(b) { count_bits(look.vars[i]) < count_bits(look.vars[b]) } else { true }
+        if better { best = .Some(i) }
     }
     best
 }
 
-priv fn piece_live(index: olly.seg.TextIndex, rg: u64, p: Piece) -> bool { if p.whole { index.may_equal(rg, p.text) } else { index.may_contain(rg, p.text) } }
-
-/// What the text index says about a search in one row group.
+/// What the templates say about a search in one row group.
 @derive(Copy)
 priv struct Finding {
     /// Rows that match by static text.
     sure: u64 = 0
-    /// Rows of the group that have a body.
-    bodies: u64 = 0
     /// Some row of a `SEARCH` template, or of a `REBUILD` one, may match.
     search: bool = false
     rebuild: bool = false
@@ -370,24 +449,17 @@ priv fn classes_of(j: Judge, uses: [olly.seg.TemplateUse], found: Finding) -> Ve
     out
 }
 
-priv fn find_in(j: Judge, index: olly.seg.TextIndex, rg: u64, uses: [olly.seg.TemplateUse]) -> Finding {
+priv fn find_in(j: Judge, look: Look, rg: u64, uses: [olly.seg.TemplateUse]) -> Finding {
     let out = Finding {}
-    // Pieces that some variable may hold.
-    let live: u32 = 0
-    for i in 0..j.n.pieces.len() {
-        if piece_live(index, rg, j.n.pieces[i]) { live |= 1u32 << i.to_u32() }
-    }
-    let all = ((1u64 << j.n.pieces.len()) - 1).to_u32()
-    let open = false
+    let live = live_in(look, rg)
+    let all = all_pieces(j.n)
     for u in uses {
-        out.bodies += u.rows.to_u64()
         match j.cls[u.template.to_u64()] {
             EVERY_ROW => out.sure += u.rows.to_u64()
-            SEARCH => open = true
+            SEARCH => out.search = live & 1 == 1
             REBUILD => out.rebuild = out.rebuild || (j.held[u.template.to_u64()] | live) == all
             _ => ()
         }
     }
-    out.search = open && (if j.n.whole { index.may_equal(rg, j.n.text) } else { index.may_contain(rg, j.n.text) })
     out
 }

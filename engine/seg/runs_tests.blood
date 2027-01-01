@@ -22,7 +22,8 @@ test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.T
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let n = 1 + t.pick([30u64, 6000][t.pick(2)])
         let bufs: Vec<olly.core.RowBuf> = [buf_of(run_recs(n, mut t), 3)]
-        let shuffle = t.pick(3) * t.pick(300)
+        // Few runs, or more than a byte can count.
+        let shuffle = t.pick(3) * t.pick([300u64, 1200][t.pick(2)])
         let _ = write_batches("/r.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { shuffle })?
         let want = expected(bufs, std.i64.MIN, std.i64.MAX)
         let s = Segment.open("/r.seg")?
@@ -67,9 +68,10 @@ test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.T
             s.read_u8(0, col, mut sc, mut all)?
             if s.read_run_u8(0, col, mut sc, mut bytes)? { for i in 0..n { assert all[i] == bytes[run_of[i]] } }
         }
-        s.read_rank_runs(0, mut sc, mut bytes)?
-        for i in 0..bytes.len() { assert bytes[i].to_u64() == run_of[row_of[i].to_u64()] }
-        assert bytes.len() == (if s.meta.groups[0].runs.len() == 1 { 0 } else { n })
+        let order: Vec<u16> = []
+        s.read_rank_runs(0, mut sc, mut order)?
+        for i in 0..order.len() { assert order[i].to_u64() == run_of[row_of[i].to_u64()] }
+        assert order.len() == (if s.meta.groups[0].runs.len() == 1 { 0 } else { n })
         // Bounds of times.
         let at: Vec<i64> = [std.i64.MIN, std.i64.MAX]
         for _ in 0..8 { at.push(want[t.pick(n)].ts + t.int_span(-1, 1)) }
@@ -86,7 +88,7 @@ test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.T
             let from = t.pick(n + 1)
             let to = from + t.pick(n - from + 1)
             let good: Vec<u64> = Vec.from_fn(words_for(n)) { _ => t.uint_span(0, std.u64.MAX) }
-            let some: Vec<u64> = Vec.from_fn(4) { _ => t.uint_span(0, std.u64.MAX) }
+            let some: Vec<u64> = Vec.from_fn(40) { _ => t.uint_span(0, std.u64.MAX) }
             let by_run = t.bool()
             let w = s.walk_ranks(0, desc, from, to)?
             let ranks: Vec<u32> = []

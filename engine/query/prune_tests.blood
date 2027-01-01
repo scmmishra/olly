@@ -16,6 +16,8 @@ priv fn stepped() -> Vec<olly.core.Record> {
     }
 }
 
+priv fn by_trace(k: u64) -> olly.core.Filter { olly.core.Filter.IdEq { field: .TraceId, id: trace_no(k) } }
+
 priv fn trace_no(k: u64) -> Vec<u8> {
     let id: Vec<u8> = []
     id.push_u64_le(std.hash.mix64(k + 1))
@@ -127,15 +129,17 @@ test "the trace index prunes row groups and never a match" {
         let recs = stepped()
         let w = one_segment(dir, recs, 20)?
         defer close_world(move w)
-        let total: u64 = 0
         for k in 0..10 {
             // Trace k has rows in the two row groups 2k and 2k + 1.
             let n = planned(.IdEq { field: .TraceId, id: trace_no(k) }, recs, w)
-            assert n >= 2 && n <= 20
-            total += n
+            assert n == 2
         }
-        assert total <= 24
-        assert planned(.IdEq { field: .TraceId, id: trace_no(77) }, recs, w) <= 1
+        assert planned(.IdEq { field: .TraceId, id: trace_no(77) }, recs, w) == 0
+        // Two ids, each with its own row groups, also under `Not` and next to another field.
+        assert planned(.Or([by_trace(1), by_trace(4)]), recs, w) == 4
+        assert planned(.And([by_trace(1), by_trace(4)]), recs, w) == 0
+        assert planned(.Or([by_trace(1), cmp(.Num1, .Eq, .Int(0))]), recs, w) == 3
+        assert planned(.And([.Not(Box.new(by_trace(1))), by_trace(4)]), recs, w) == 2
         // `Not` must keep row groups that hold other rows.
         assert planned(.Not(Box.new(.IdEq { field: .TraceId, id: trace_no(3) })), recs, w) == 20
         assert planned(.IdEq { field: .SpanId, id: b"12345678" }, recs, w) == 0
@@ -235,39 +239,34 @@ test "batches and segments share one walk" {
     }
 }
 
-test "the trace index is cached within its room and lookups agree" {
+test "trace lookups agree with many segments and many callers" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let (w, recs) = many_segments(dir, 12, 10)?
         defer close_world(move w)
-        let size = w.segs[0].with { f => f.seg.meta.trace_index_len }
-        assert size > 0 && w.segs[0].with({ f => f.trace_cached() }) == 0
-        // Too little room: the index is used and not kept.
-        for room in [size.to_i64() - 1, -5, size.to_i64()] {
-            let left: std.sync.Atomic<i64> = std.sync.Atomic.new(room)
-            let (hit, miss) = w.segs[0].with { f =>
-                let r = (false, true)
-                let _ = f.with_trace(left) { index => r = (index.may_contain(0, trace_no(0)), index.may_contain(0, trace_no(500))) } catch { _ => () }
-                r
-            }
-            assert hit && !miss
-            assert w.segs[0].with({ f => f.trace_cached() }) == (if room == size.to_i64() { size } else { 0 })
-        }
-        for _ in 0..2 {
-            for k in 0..12 { assert agrees(olly.core.Query { filter: .IdEq { field: .TraceId, id: trace_no(k) } }, recs, w, std.i64.MIN) }
-        }
-        for s in w.segs.view_linear() { assert s.with({ f => f.trace_cached() }) == size }
-        // Many lookups at once load the same indexes.
-        let (fresh, _) = many_segments(dir, 12, 10)?
-        defer close_world(move fresh)
         let ids: Vec<u64> = Vec.from_fn(48) { i => i % 12 }
-        let ok = std.tasks.par_map_dynamic(ids, 1) { k => agrees(olly.core.Query { filter: .IdEq { field: .TraceId, id: trace_no(k) } }, recs, fresh, std.i64.MIN) }
+        let ok = std.tasks.par_map_dynamic(ids, 1) { k => agrees(olly.core.Query { filter: .IdEq { field: .TraceId, id: trace_no(k) } }, recs, w, std.i64.MIN) }
         assert !ok.contains(false)
     }
 }
 
-test "the text index is cached within its room, prunes row groups and answers counts" {
+/// The units of a count of `f`, and how many rows the templates say match in them. `.None` when they cannot say it for all.
+priv fn known_rows(f: olly.core.Filter, w: World) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError, olly.api.BadQuery } {
+    let q = olly.core.Query { filter: f.clone(), aggs: [olly.core.Agg { func: .Count }] }
+    let pats = olly.api.Patterns.compile([])?
+    let p = planner(q, f, pats, w.segs, Span { lo: std.i64.MIN, hi: std.i64.MAX })
+    let units: Vec<Unit> = []
+    open_segments(p, segments_in_range(p), mut units)?
+    let n: u64 = 0
+    for u in units {
+        if u.known == UNKNOWN { return .None }
+        n += u.known.to_u64()
+    }
+    .Some(n)
+}
+
+test "the body index prunes row groups and the templates answer counts" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -279,21 +278,11 @@ test "the text index is cached within its room, prunes row groups and answers co
         }
         let w = one_segment(dir, recs, 100)?
         defer close_world(move w)
-        assert w.segs[0].with({ f => f.text_cached() }) == 0
-        for room in [10i64, 1_000_000] {
-            let left: std.sync.Atomic<i64> = std.sync.Atomic.new(room)
-            let n = w.segs[0].with { f =>
-                let n: u64 = 0
-                f.with_text(left) { index => n = index.group_count() } catch { _ => n = 99 }
-                n
-            }
-            assert n == 20 && (w.segs[0].with({ f => f.text_cached() }) > 0) == (room > 10)
-        }
         let id = std.enc.hex_str(le8(std.hash.mix64(777)))
-        // A filter may let a row group through by mistake, but seldom.
-        assert planned(body_contains(id, false), recs, w) <= 3
-        assert planned(body_token(id), recs, w) <= 3
-        assert planned(body_contains("request $id done", true), recs, w) <= 3
+        let here = body_token(id)
+        assert planned(body_contains(id, false), recs, w) == 1
+        assert planned(here.clone(), recs, w) == 1
+        assert planned(body_contains("request $id done", true), recs, w) == 1
         assert planned(body_contains("quota ex", false), recs, w) == 1
         assert planned(body_contains("zebra", false), recs, w) == 0
         assert planned(body_token("worker_9"), recs, w) == 0
@@ -301,13 +290,27 @@ test "the text index is cached within its room, prunes row groups and answers co
         // Part of an id may be in any row group.
         let part = id[3..7].clone()
         assert planned(body_contains(part, false), recs, w) == 20
-        // Counts that static text decides need no read: the file is empty by now.
-        overwrite(dir.join("one.seg")?, [])?
-        let pats = olly.api.Patterns.compile([])?
-        for (needle, want) in [("is well", 500.0f64), ("quota", 1.0), ("request", 1499.0), ("zebra", 0.0)] {
-            let q = olly.core.Query { filter: body_contains(needle, false), aggs: [olly.core.Agg { func: .Count }] }
-            assert run_groups(q, pats, w.segs, Ctl {})?.groups[0].vals[0] == .Some(want)
+        // A search that finds nothing keeps the row groups under `Not`, and next to another field.
+        assert planned(.Not(Box.new(here.clone())), recs, w) == 20
+        assert planned(.Or([here.clone(), cmp(.Ts, .Lt, .Int(100))]), recs, w) == 2
+        assert planned(.And([here.clone(), .Not(Box.new(body_token("zebra")))]), recs, w) == 1
+        assert planned(.And([here, body_token("quota")]), recs, w) == 0
+        // The template index is kept when it fits.
+        assert w.segs[0].with { s => s.templates_kept() } == 0
+        for room in [10i64, 1_000_000] {
+            let left: std.sync.Atomic<i64> = std.sync.Atomic.new(room)
+            let n = w.segs[0].with { s =>
+                let n: u64 = 0
+                s.with_templates(left) { index => n = index.templates.len() } catch { _ => () }
+                n
+            }
+            assert n > 0 && (w.segs[0].with { s => s.templates_kept() } > 0) == (room > 10)
         }
+        // Static text decides these counts.
+        assert known_rows(body_contains("is well", false), w)? == .Some(500)
+        assert known_rows(body_contains("request", false), w)? == .Some(1499)
+        assert known_rows(body_contains("zebra", false), w)? == .Some(0)
+        assert known_rows(body_contains("done by worker_1", false), w)? is .None
     }
 }
 

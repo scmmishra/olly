@@ -113,6 +113,10 @@ pub layer Fake: olly.engine.Engine needs { Probe } {
         Probe.start_query(q)?
         olly.core.GroupsResult { groups: [olly.core.Group { key: [], vals: [.Some(3.0)] }] }
     }
+    fn query_groups_json(q: olly.core.Query, mut out: std.bytes.Bytes) fails { olly.core.QueryError } {
+        Probe.start_query(q)?
+        out.push_str("{\"groups\":[{\"key\":[],\"values\":[3]}]}")
+    }
     fn cancel(query_id: u64) { Probe.cancel(query_id) }
     fn tail_open(q: olly.core.Query) -> u64 fails { olly.core.QueryError } {
         Probe.start_query(q)?

@@ -57,12 +57,12 @@ priv fn offer(mut t: Top, h: Hit) {
 
 /// Runs a row query. `pats` holds the compiled `q.patterns`. `q.aggs` and `q.group_by` are ignored.
 /// Segments of another signal are skipped.
-pub fn run_rows(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> olly.core.RowsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+pub fn run_rows(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>], ctl: Ctl) -> olly.core.RowsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     run_rows_stats(q, pats, segs, ctl)?.0
 }
 
 /// `run_rows`, plus what it read.
-pub fn run_rows_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> (olly.core.RowsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+pub fn run_rows_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>], ctl: Ctl) -> (olly.core.RowsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     check_filter(q, q.filter)?
     if q.limit > MAX_LIMIT { fail bad_query("the limit of a row query must be at most $MAX_LIMIT") }
     let g = guard_of(q, ctl)
@@ -74,7 +74,7 @@ pub fn run_rows_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sy
     }
     let f = arrange(q.filter)
     let p = planner(q, f, pats, segs, t)
-    let job = RowJob { q, f, pats, segs, t, g }
+    let job = RowJob { q, f, pats, segs, g }
     let walk = std.sync.Mutex.new(start_walk(p))
     let found = try scan_walk(job, p, walk)
     let w = std.sync.Mutex.into_inner(move walk)
@@ -91,8 +91,7 @@ priv struct RowJob {
     q: view olly.core.Query
     f: view olly.core.Filter
     pats: view olly.api.Patterns
-    segs: [std.sync.Shared<olly.seg.SegFile>]
-    t: Span
+    segs: [std.sync.Shared<olly.seg.Segment>]
     g: view Guard
 }
 
@@ -137,7 +136,7 @@ priv fn scan_rounds(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>, best: std
 }
 
 /// Takes units until `most` are done or no unit left can hold a better row.
-priv fn row_worker(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>, best: std.sync.Mutex<Top>, scanned: std.sync.Atomic<u64>, most: u64) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+priv fn row_worker(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>, best: std.sync.Mutex<Top>, scanned: std.sync.Atomic<u64>, most: u64) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     let w = RowScan { s: new_scan(), top: Top { cap: j.q.limit, heap: std.BinaryHeap.new() } }
     let held: u64 = 0
     defer track(j.g, held, 0)
@@ -169,21 +168,23 @@ priv fn row_worker(j: RowJob, p: Planner, walk: std.sync.Mutex<Walk>, best: std.
     }
 }
 
-priv fn row_unit(j: RowJob, i: u64, u: Unit, worst: Hit, mut w: RowScan, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+priv fn row_unit(j: RowJob, i: u64, u: Unit, worst: Hit, mut w: RowScan, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     check_limits(j.g)?
     w.top.heap.clear()
     w.list.clear()
     let _ = scanned.fetch_add(1, .Relaxed)
-    (j.segs[u.src.to_u64()].with { f => try group_hits(j, i, u, f.seg, worst, mut w) })?
+    (j.segs[u.src.to_u64()].with { f => try group_hits(j, i, u, f, worst, mut w) })?
 }
 
 /// Rows are usually in ascending order. Starting at the better end keeps the heap quiet.
 @inline
 priv fn better_first(q: olly.core.Query, k: u64, n: u64) -> u64 { if q.order_desc { n - 1 - k } else { k } }
 
-priv fn group_hits(j: RowJob, i: u64, u: Unit, seg: olly.seg.Segment, worst: Hit, mut w: RowScan) needs { std.sys.Fs } fails { olly.core.QueryError } {
+priv fn group_hits(j: RowJob, i: u64, u: Unit, seg: olly.seg.Segment, worst: Hit, mut w: RowScan) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     let rg = u.at.to_u64()
     next_group(mut w.s)
+    w.s.cls = u.cls.clone()
+    w.s.live = u.live
     // The runs that pass, or when that does not follow from the runs, the rows.
     let runs: Vec<u64> = []
     w.sel.clear()
@@ -195,7 +196,7 @@ priv fn group_hits(j: RowJob, i: u64, u: Unit, seg: olly.seg.Segment, worst: Hit
     } else if !any_bit(runs) {
         return
     }
-    let (from, to) = ranks_in(seg, rg, j.t, u, mut w.s)?
+    let (from, to) = ranks_in(seg, rg, u, mut w.s)?
     // Rows come in result order, best first. The first `limit` rows after the cursor are enough.
     walk_group(j, i, seg, rg, seg.walk_ranks(rg, j.q.order_desc, from, to)?, runs, worst, mut w) catch {
         std.sys.IoError { path, kind } => fail io_error(path, kind)
@@ -283,13 +284,13 @@ priv fn fetch_rows(j: RowJob, units: [Unit], hits: Vec<Hit>) -> Vec<olly.core.Re
     }
     // Usually the footers alone show that the page fits.
     let most = bytes_held(j.g)
-    for p in picks { most += j.segs[p.unit.src.to_u64()].with { f => most_bytes(f.seg, p) } }
+    for p in picks { most += j.segs[p.unit.src.to_u64()].with { f => most_bytes(f, p) } }
     let measure = most > j.g.max_bytes
     // With fewer picks than threads, several tasks share the columns of one.
     let each = if measure { 1 } else { std.num.min(std.tasks.Tasks.width() / std.num.max(picks.len(), 1), MAX_PARTS) }
     let jobs: Vec<Fetch> = []
     for i in 0..picks.len() {
-        for cols in j.segs[picks[i].unit.src.to_u64()].with({ f => f.seg.split_columns(picks[i].unit.at.to_u64(), each) }) { jobs.push(Fetch { pick: i, cols }) }
+        for cols in j.segs[picks[i].unit.src.to_u64()].with({ f => f.split_columns(picks[i].unit.at.to_u64(), each) }) { jobs.push(Fetch { pick: i, cols }) }
     }
     // Each worker keeps its buffers for the next job.
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -349,11 +350,11 @@ priv fn read_pick(j: RowJob, p: Pick, cols: (u32, u32), measure: bool, mut sc: o
     let src = p.unit.src.to_u64()
     let held: u64 = 0
     if measure {
-        held = (j.segs[src].with { f => try pick_bytes(j.q, f.seg, p) })?
+        held = (j.segs[src].with { f => try pick_bytes(j.q, f, p) })?
         track(j.g, 0, held)
         check_memory(j.g)?
     }
-    let recs = (j.segs[src].with { f => try group_records(f.seg, p, cols, mut sc) })?
+    let recs = (j.segs[src].with { f => try group_records(f, p, cols, mut sc) })?
     let bytes: u64 = 0
     for r in recs { bytes += record_bytes(r) }
     track(j.g, held, bytes)

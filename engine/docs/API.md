@@ -817,6 +817,7 @@ pub shareable service Engine {
     fn ingest(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> IngestAck fails { IngestError }
     fn query_rows(q: olly.core.Query) -> olly.core.RowsResult fails { olly.core.QueryError }
     fn query_groups(q: olly.core.Query) -> olly.core.GroupsResult fails { olly.core.QueryError }
+    fn query_groups_json(q: olly.core.Query, mut out: std.bytes.Bytes) fails { olly.core.QueryError }
     fn cancel(query_id: u64)
     fn tail_open(q: olly.core.Query) -> u64 fails { olly.core.QueryError }
     fn tail_take(id: u64, max: u64) -> TailBatch
@@ -832,6 +833,7 @@ pub shareable service Engine {
 | `ingest` | Returns after the batch is durable and visible. `IngestAck` holds `rows` and `first_seq`. Row `i` got `first_seq + i`. It does not check the lateness window. |
 | `query_rows` | Runs a query without `aggs`. With `aggs` it fails with `BadQuery`. |
 | `query_groups` | Runs a query with `aggs`. Without `aggs` it fails with `BadQuery`. |
+| `query_groups_json` | The same, but appends the answer of `POST /query` to `out`. It is faster for many groups. |
 | `cancel` | Stops the running queries with this `Query.id`. An id of 0 cannot be cancelled. |
 | `tail_open` | Opens a subscription and returns its id. It uses only `signal` and `filter`. |
 | `tail_take` | Returns up to `max` waiting rows. It never blocks. `TailBatch` holds `rows`, `dropped` and `closed`. |
@@ -850,7 +852,7 @@ If `Query.timeout_ms` is 0, the library query has no deadline. The default of 60
 | `max_memory_bytes` | `u64` | 1 GiB | Ceiling for row data in memory |
 | `memtable_bytes` | `u64` | 128 MiB | The memtable is flushed at this size |
 | `memtable_rows` | `u64` | 1,000,000 | The memtable is flushed at this row count |
-| `compact_rows` | `u64` | 524,288 | Small neighbouring segments are merged while the result has at most this many rows. With a TTL the result also spans at most one hour. 0 turns it off |
+| `compact_rows` | `u64` | 4,194,304 | Neighbouring segments are merged while the result has at most this many rows. Results of up to an eighth of it are written anew, larger ones are joined without a read of their rows. With a TTL the result also spans at most one hour. 0 turns it off |
 | `max_disk_bytes` | `u64` | 0 | Disk ceiling. 0 means none. |
 | `evict_oldest` | `bool` | `true` | `false` rejects writes at the disk ceiling |
 | `ttl_ns` | `i64` | 0 | Retention in nanoseconds. 0 keeps rows forever. |

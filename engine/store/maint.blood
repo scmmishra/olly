@@ -240,7 +240,7 @@ priv fn write_signal(core: Core, g: MemGen, signal: olly.core.Signal, mut jobs: 
         }
     }
     let all = rows.view_linear()
-    let results = std.tasks.par_map_dynamic(mine, 1) { j => try olly.seg.write_segment(j.path, j.signal, g.gen, all, j.lo, j.hi) }
+    let results = std.tasks.par_map_dynamic(mine, 1) { j => try olly.seg.write_segment(j.path, j.signal, g.gen, all, j.lo, j.hi, core.gate) }
     rows.drain_with { move b => b.release() }
     let written: u64 = 0
     for r in results {

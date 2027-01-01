@@ -13,7 +13,7 @@ priv const MAX_TIMEOUT_MS: u64 = 86_400_000
 pub const MAX_ANSWER: u64 = 268_435_456
 
 /// `POST /query`
-priv fn query(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock, std.tasks.Tasks } {
+priv fn query(req: http.Request) -> http.Response needs { olly.engine.Engine, State, std.sys.Clock } {
     let q = olly.api.parse_query(req.body_bytes()) catch {
         olly.api.BadQuery { msg } => return error_response(400, "bad_query", msg)
     }
@@ -57,12 +57,12 @@ priv fn effective_timeout(wanted: u64) -> u64 {
 }
 
 /// Runs `q` and writes its JSON result to `out`. Answers the error, if there was one.
-priv fn run_query(q: olly.core.Query, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine, std.tasks.Tasks } {
+priv fn run_query(q: olly.core.Query, mut out: std.bytes.Bytes) -> Option<olly.core.QueryError> needs { olly.engine.Engine } {
     try {
         if q.aggs.len() == 0 {
             olly.api.rows_to_json(q.signal, olly.engine.Engine.query_rows(q)?, mut out)
         } else {
-            olly.api.groups_to_json(olly.engine.Engine.query_groups(q)?, mut out)
+            olly.engine.Engine.query_groups_json(q, mut out)?
         }
         .None
     } catch { e => .Some(e) }

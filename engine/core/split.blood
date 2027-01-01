@@ -26,6 +26,13 @@ pub struct ByteMap {
 
 pub fn ByteMap.new() -> ByteMap { ByteMap {} }
 
+/// One bit per byte: `is_token_byte`.
+@inline(always)
+priv fn token_mask(v: simd<u8, 16>) -> u64 {
+    let letter = std.simd.u8x16.in_range(v | std.simd.u8x16.splat(32), 'a', 'z')
+    (std.simd.u8x16.in_range(v, '0', '9') | letter | (v == std.simd.u8x16.splat('_')) | std.simd.u8x16.in_range(v, 128, 255)).bitmask().to_u64()
+}
+
 /// Marks the token bytes and the ASCII digits of `d`.
 @overflow(wrap)
 priv fn map_bytes(mut m: ByteMap, d: [u8]) {
@@ -40,10 +47,8 @@ priv fn map_bytes(mut m: ByteMap, d: [u8]) {
             let from = at + k * 16
             if from >= n { break }
             let v = if from + 16 <= n { std.simd.u8x16.load(d, from) } else { std.simd.u8x16.load_tail(d, from, ' ') }
-            let number = std.simd.u8x16.in_range(v, '0', '9')
-            let letter = std.simd.u8x16.in_range(v | std.simd.u8x16.splat(32), 'a', 'z')
-            digit |= number.bitmask().to_u64() << (k * 16)
-            token |= (number | letter | (v == std.simd.u8x16.splat('_')) | std.simd.u8x16.in_range(v, 128, 255)).bitmask().to_u64() << (k * 16)
+            digit |= std.simd.u8x16.in_range(v, '0', '9').bitmask().to_u64() << (k * 16)
+            token |= token_mask(v) << (k * 16)
         }
         m.token.push(token)
         m.digit.push(digit)
@@ -93,6 +98,35 @@ priv fn token_start(w: [u64], at: u64) -> u64 {
         if k == 0 { return 0 }
         k -= 1
         if w[k] != std.u64.MAX { return (k << 6) + 64 - (~w[k]).leading_zeros() }
+    }
+}
+
+/// Calls `each` with the place of every token of `d`: where it starts and where it ends.
+@inline
+pub fn each_token(d: [u8], each: (u64, u64) -> ()) {
+    let n = d.len()
+    let start: u64 = 0
+    // 1 inside a token.
+    let inside: u64 = 0
+    let at: u64 = 0
+    // One step past the last byte, which ends a token there.
+    while at <= n {
+        let token: u64 = 0
+        for k in 0u64..4 {
+            let from = at + k * 16
+            if from >= n { break }
+            let v = if from + 16 <= n { std.simd.u8x16.load(d, from) } else { std.simd.u8x16.load_tail(d, from, ' ') }
+            token |= token_mask(v) << (k * 16)
+        }
+        // A bit where a token starts or has just ended.
+        let edges = token ^ ((token << 1) | inside)
+        while edges != 0 {
+            let x = at + edges.trailing_zeros()
+            edges &= edges - 1
+            if inside == 0 { start = x } else { each(start, x) }
+            inside ^= 1
+        }
+        at += 64
     }
 }
 

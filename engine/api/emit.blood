@@ -34,18 +34,26 @@ pub fn groups_to_json(move res: olly.core.GroupsResult, mut out: std.bytes.Bytes
             put_groups(res.groups[from..std.num.min(from + JSON_GROUPS, n)], mut piece)
             piece
         }
-        let size: u64 = 0
-        for p in pieces { size += p.len() + 1 }
-        out.reserve(size)
-        for i in 0..pieces.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_bytes(pieces[i])
-        }
+        join_pieces(pieces, mut out)
         std.tasks.par_for_chunks_mut(mut res.groups, JSON_GROUPS) { _, some =>
             for g in mut some { g = olly.core.Group { key: [], vals: [] } }
         }
     }
     out.push_str("]}")
+}
+
+/// Appends pieces of a JSON array with a comma between them. Empty ones are left out.
+pub fn join_pieces(pieces: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    let size: u64 = 0
+    for p in pieces { size += p.len() + 1 }
+    out.reserve(size)
+    let first = true
+    for p in pieces {
+        if p.len() == 0 { continue }
+        if !first { out.push_byte(',') }
+        out.push_bytes(p)
+        first = false
+    }
 }
 
 priv fn put_groups(groups: [olly.core.Group], mut out: std.bytes.Bytes) {
@@ -146,7 +154,8 @@ priv fn put_group(g: olly.core.Group, mut out: std.bytes.Bytes) {
     out.push_str("]}")
 }
 
-priv fn put_result_value(v: olly.core.Value, mut out: std.bytes.Bytes) {
+/// Writes a value of a row or of a group key.
+pub fn put_result_value(v: olly.core.Value, mut out: std.bytes.Bytes) {
     match v {
         .Str(s) => std.json.push_str(mut out, s)
         .Int(i) => out.push_i64(i)
@@ -159,7 +168,7 @@ priv fn put_result_value(v: olly.core.Value, mut out: std.bytes.Bytes) {
 priv const PLAIN_WHOLE: i64 = 1_000_000_000_000_000
 
 /// Aggregates are always f64, so a whole number needs no `.0`: `12`, not `12.0`.
-priv fn put_aggregate(v: f64, mut out: std.bytes.Bytes) {
+pub fn put_aggregate(v: f64, mut out: std.bytes.Bytes) {
     if !v.is_finite() {
         out.push_str("null")
         return

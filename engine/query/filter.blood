@@ -64,17 +64,18 @@ priv const ALL: u8 = 2
 
 /// What the indexes of a segment say about a filter. Without them only the footer decides.
 priv struct Evidence {
-    trace: Option<view olly.seg.TraceIndex>
-    text: Option<view olly.seg.TextIndex>
-    /// One per search of a body in the filter, in the order in which `verdict` meets them.
+    /// One per trace id and per search of a body in the filter, in the order in which `verdict` meets them.
+    looks: Option<view Vec<Look>> = .None
+    /// The template index, and a judge for each of `looks`.
+    templates: Option<view olly.seg.TemplateIndex> = .None
     judges: Option<view Vec<Judge>> = .None
-    /// Searches of bodies met so far in this row group.
+    /// How many of `looks` were met so far in this row group.
     met: u64 = 0
-    /// The last one, when the text index covers the row group.
+    /// What the templates say about the last search, when they cover the row group.
     last: Option<Finding> = .None
 }
 
-priv fn no_evidence() -> Evidence { Evidence { trace: .None, text: .None } }
+priv fn no_evidence() -> Evidence { Evidence {} }
 
 /// True for a filter that the templates of a body can decide.
 priv fn searches_body(f: olly.core.Filter) -> bool {
@@ -85,14 +86,15 @@ priv fn searches_body(f: olly.core.Filter) -> bool {
     }
 }
 
-/// Appends a judge for every search of a body in `f`, in the order of `verdict`.
-priv fn judge_all(f: olly.core.Filter, pats: olly.api.Patterns, index: olly.seg.TextIndex, mut out: Vec<Judge>) {
+/// Appends a judge for each of `looks`, which are those of `f`. That of a trace id has nothing to say.
+priv fn judge_all(f: olly.core.Filter, pats: olly.api.Patterns, index: olly.seg.TemplateIndex, looks: [Look], mut out: Vec<Judge>) needs { std.tasks.Tasks } {
     match f {
         .And(parts) | .Or(parts) => {
-            for p in parts { judge_all(p, pats, index, mut out) }
+            for p in parts { judge_all(p, pats, index, looks, mut out) }
         }
-        .Not(inner) => judge_all(inner.view(), pats, index, mut out)
-        _ => if searches_body(f) { out.push(judge(f, pats, index)) }
+        .Not(inner) => judge_all(inner.view(), pats, index, looks, mut out)
+        .IdEq { field, .. } => if field is .TraceId { out.push(Judge {}) }
+        _ => if searches_body(f) { out.push(judge(f, pats, index, looks[out.len()])) }
     }
 }
 
@@ -111,21 +113,19 @@ priv fn verdict(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns
             v
         }
         .Not(inner) => ALL - verdict(inner.view(), q, pats, seg, rg, mut ev)
-        .IdEq { field, id } => {
-            if parts_of(seg, rg, q, field).len() == 0 { return NONE }
-            if field is .TraceId && ev.trace is .Some(t) {
-                if !t.may_contain(rg, id) { return NONE }
-            }
-            SOME
+        .IdEq { field, .. } => {
+            if field is .TraceId && !may_match(mut ev, rg) { return NONE }
+            if parts_of(seg, rg, q, field).len() == 0 { NONE } else { SOME }
         }
         .Cmp { field, .. } | .In { field, .. } | .Exists(field) | .Contains { field, .. } | .Prefix { field, .. } | .Token { field, .. } | .Regex { field, .. } => {
+            let search = searches_body(f)
+            if search && !may_match(mut ev, rg) { return NONE }
             let v = leaf_verdict(f, field, q, pats, seg, rg)
-            if ev.text is .Some(index) && searches_body(f) {
-                let k = ev.met
-                ev.met += 1
+            if search && ev.templates is .Some(index) && ev.judges is .Some(judges) && ev.looks is .Some(looks) {
+                let k = ev.met - 1
                 ev.last = .None
-                if index.uses_of(rg) is .Some(uses) && ev.judges is .Some(judges) {
-                    let found = find_in(judges[k], index, rg, uses)
+                if index.uses_of(rg) is .Some(uses) {
+                    let found = find_in(judges[k], looks[k], rg, uses)
                     ev.last = .Some(found)
                     if !found.search && !found.rebuild && v == SOME {
                         if found.sure == 0 { return NONE }
@@ -136,6 +136,13 @@ priv fn verdict(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns
             v
         }
     }
+}
+
+/// What the next of `ev.looks` says about row group `rg`. True without indexes.
+priv fn may_match(mut ev: Evidence, rg: u64) -> bool {
+    let .Some(looks) = ev.looks else { return true }
+    ev.met += 1
+    olly.seg.bit(looks[ev.met - 1].any, rg)
 }
 
 /// A row has a value in at most one column of the field, so the group is certain only when all columns agree.
@@ -232,7 +239,7 @@ priv fn range_verdict(op: olly.core.Op, lo: Ordering, hi: Ordering) -> u8 {
 // ---- evaluation ----
 
 /// Clears the bits of `sel` for the rows that fail `f`. Rows already cleared may be skipped.
-priv fn narrow(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+priv fn narrow(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     if !any_bit(sel) { return }
     match f {
         .True => ()
@@ -265,7 +272,7 @@ priv fn leaf_field(f: olly.core.Filter) -> olly.core.Field {
     }
 }
 
-priv fn narrow_leaf(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+priv fn narrow_leaf(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     let rows = seg.meta.groups[rg].rows
     let known = verdict(f, q, pats, seg, rg, mut no_evidence())
     if known == ALL { return }
@@ -282,7 +289,7 @@ priv fn narrow_leaf(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patt
 }
 
 /// Sets `out` to the rows whose value in column `p` passes the leaf `f`. Rows outside `sel` may be wrong.
-priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, p: Part, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Segment, rg: u64, p: Part, sel: [u64], mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     let rows = seg.meta.groups[rg].rows
     let .Some(c) = seg.chunk(rg, p.col) else {
         clear_bits(mut out, rows)
@@ -324,7 +331,7 @@ priv fn part_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Se
             bool_hits(f, s.bools[at].data, rows, mut out)
         }
         olly.core.T_STR => {
-            let at = need_str(mut s, seg, rg, p.col)?
+            let at = if p.col == olly.seg.C_BODY { need_text(mut s, seg, rg)? } else { need_str(mut s, seg, rg, p.col)? }
             str_hits(f, pats, s.strs[at].data, rows, sel, mut out)
         }
         K_BODY => body_hits(f, pats, seg, rg, sel, mut s, mut out)?
@@ -458,6 +465,18 @@ priv fn str_hits(f: olly.core.Filter, pats: olly.api.Patterns, c: olly.seg.StrCo
         return
     }
     clear_bits(mut out, rows)
+    if text_of(f) is .Some(find) && count_bits(sel) * 8 > rows {
+        // The strings lie back to back, and most of them do not hold the text at all.
+        let d = c.list.data.view_of()
+        let at = find_next(find, d, 0)
+        let i: u64 = 0
+        while at < d.len() {
+            i = seek(c.list.offs, i, at)
+            if olly.seg.bit(c.present, i) && str_holds(f, pats, c.list.entry(i)) { set_one(mut out, i) }
+            at = find_next(find, d, c.list.offs[i + 1].to_u64())
+        }
+        return
+    }
     for w in 0..out.len() {
         let left = sel[w] & c.present[w]
         while left != 0 {
@@ -501,6 +520,7 @@ priv fn body_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Se
     if cls.len() == 0 {
         need_templates(mut s, seg, rg)?
         cls = classify_all(f, n, pats, s.body.templates)
+        rule_out(n, s.body.templates, s.live, mut cls)
     }
     if !cls.any({ c => c != NO_ROW }) { return }
     need_ids_below(mut s, seg, rg, cls.len())?

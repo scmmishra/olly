@@ -1,0 +1,106 @@
+namespace olly.seg
+
+/// Rows over `minutes` minutes with up to `kinds` run keys, in time order.
+priv fn count_recs(n: u64, minutes: u64, kinds: u64, mut t: std.Tape) -> Vec<olly.core.Record> {
+    let start = t.int_span(-3, 3) * 40_000_000_000
+    let times: Vec<i64> = Vec.from_fn(n) { _ => start + t.pick(minutes * 60_000).to_i64() * 1_000_000 }
+    times.sort()
+    Vec.from_fn(n) { i =>
+        let k = t.pick(kinds)
+        olly.core.Record { ts: times[i], num1: [0u8, 1, 255][k % 3], service: if k % 5 == 0 { "" } else { "s${k / 9}" }, name: if k % 7 == 0 { "" } else { "nä${k % 4}" } }
+    }
+}
+
+/// Whether the table has exactly the counts of these rows.
+priv fn counts_hold(c: CountTable, recs: [olly.core.Record]) -> bool {
+    let want: Map<(Vec<u8>, i64), u64> = Map.new()
+    let totals: Map<Vec<u8>, u64> = Map.new()
+    for r in recs {
+        let key: Vec<u8> = []
+        put_run_key(r.service, r.name, r.num1, mut key)
+        totals.insert(key.clone(), (totals.lookup(key) ?? 0) + 1)
+        let cell = (key.clone(), minute_of(r.ts))
+        want.insert(cell, (want.lookup((key, minute_of(r.ts))) ?? 0) + 1)
+    }
+    if c.keys.len() != totals.len() || (c.timed && c.rows.len() != want.len()) { return false }
+    for k in 0..c.keys.len() {
+        let key = c.keys.entry(k).to_vec()
+        if totals.lookup(key) != .Some(c.totals[k]) { return false }
+        if !c.timed { continue }
+        for i in c.starts[k].to_u64()..c.starts[k + 1].to_u64() {
+            if want.lookup((key.clone(), c.first + c.minutes[i].to_i64())) != .Some(c.rows[i].to_u64()) { return false }
+        }
+    }
+    true
+}
+
+test "the count table of a file and of a batch has every row" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let recs = count_recs(1 + t.pick(600), 1 + t.pick(30), 1 + t.pick(12), mut t)
+        let _ = write_batches("/n.seg", olly.core.Signal.Logs, 1, [buf_of(recs, 0)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 1 + t.pick(200), shuffle: t.pick(2) * 5 })?
+        let s = Segment.open("/n.seg")?
+        defer Segment.close(move s)
+        assert s.meta.counts.keys.len() > 0 && counts_hold(s.meta.counts, recs)
+        let f = NewBatch.of(olly.core.Signal.Logs, buf_of(recs, 0)).number(0)
+        defer f.close()
+        assert f.meta.counts.keys.len() > 0 && counts_hold(f.meta.counts, recs)
+        // Two segments added together, the later one first.
+        let half = recs.len() / 2
+        let c = counter_new()
+        for part in [recs[half..].to_vec(), recs[..half].to_vec()] {
+            if part.len() == 0 { continue }
+            let b = NewBatch.of(olly.core.Signal.Logs, buf_of(part, 0)).number(0)
+            defer b.close()
+            add_table(mut c, b.meta.counts)
+        }
+        let both = finish_counts(c, 1_000_000)
+        assert both.timed && counts_hold(both, recs)
+        // A segment without a table, or without minutes, takes that away from the sum.
+        c.timed = false
+        assert !finish_counts(c, 1_000_000).timed && counts_hold(finish_counts(c, 1_000_000), recs)
+        add_table(mut c, CountTable.new())
+        assert finish_counts(c, 1_000_000).keys.len() == 0
+    }
+}
+
+test "the count table stays within its share of the segment" {
+    let recs: Vec<olly.core.Record> = Vec.from_fn(4000) { i => olly.core.Record { ts: i.to_i64() * MINUTE, service: "s${i % 10}" } }
+    let c = counter_new()
+    add_part(mut c, count_kinds(buf_of(recs, 0)))
+    // 4000 pairs of two bytes or more.
+    let wide = finish_counts(c, 9000 * TABLE_SHARE)
+    assert wide.timed && counts_hold(wide, recs)
+    let narrow = finish_counts(c, 7000 * TABLE_SHARE)
+    assert !narrow.timed && counts_hold(narrow, recs)
+    for i in 0..recs.len() { recs[i].service = "service-$i" }
+    let many = counter_new()
+    add_part(mut many, count_kinds(buf_of(recs, 0)))
+    assert finish_counts(many, 7000 * TABLE_SHARE).keys.len() == 0
+    // Times at the ends of the range have no whole minute.
+    let ends = counter_new()
+    add_part(mut ends, count_kinds(buf_of([olly.core.Record { ts: std.i64.MIN }, olly.core.Record { ts: std.i64.MAX }], 0)))
+    assert !finish_counts(ends, 0).timed && finish_counts(ends, 0).totals == [2]
+}
+
+test "a damaged count table never traps" (seed: u64, mut t: std.Tape) {
+    let recs = count_recs(300, 20, 12, mut t)
+    let c = counter_new()
+    add_part(mut c, count_kinds(buf_of(recs, 0)))
+    for bytes in [1_000_000u64, 0] {
+        let raw: Vec<u8> = []
+        put_counts(mut raw, finish_counts(c, bytes))
+        assert counts_hold(take_counts(raw, mut 0, 300)?, recs)
+        for _ in 0..80 {
+            let d = raw.clone()
+            mutate(mut d, mut t)
+            let got = take_counts(d, mut 0, 300) catch { SegError { .. } => continue }
+            let n: u64 = 0
+            for k in 0..got.keys.len() {
+                let (service, name, _) = split_run_key(got.keys.entry(k))
+                assert service.len() + name.len() + 3 == got.keys.entry(k).len()
+                n += got.totals[k]
+            }
+            assert got.keys.len() == 0 || n == 300
+        }
+    }
+}

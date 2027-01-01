@@ -1,0 +1,209 @@
+namespace olly.query
+
+// Counts answered from the count tables of the segments (seg/counts.blood), without a look at their row groups. That works for
+// counts that filter on and group by service, name and severity only, over time in whole minutes. The minutes that the time range
+// cuts are scanned like any other query, over that short range alone.
+
+/// A segment whose table answers for the minutes `from..to`, counted from the first minute of the table.
+@derive(Copy)
+priv struct TableUse {
+    src: u64
+    from: u32
+    to: u32
+    /// The table answers for all rows.
+    whole: bool
+}
+
+/// How a count gets its rows: from tables, and from the row groups of segments in a part of the time range.
+priv struct CountPlan {
+    tables: Vec<TableUse> = []
+    scans: Vec<(u64, Span)> = []
+    /// Cells of the tables in use.
+    cells: u64 = 0
+}
+
+/// True when run keys and whole minutes decide the query.
+priv fn on_tables(q: olly.core.Query, plan: AggPlan) -> bool {
+    let buckets: u64 = 0
+    for k in q.group_by {
+        match k {
+            .Field(f) => if !is_run_field(f) { return false }
+            .Bucket(w) => {
+                if w % olly.seg.MINUTE != 0 { return false }
+                buckets += 1
+            }
+        }
+    }
+    buckets <= 1 && !plan.wants.any({ x => x.kind != S_ROWS }) && on_run_fields(q.filter)
+}
+
+priv fn is_run_field(f: olly.core.Field) -> bool { f is .Service | .Name | .Num1 }
+
+priv fn on_run_fields(f: olly.core.Filter) -> bool {
+    match f {
+        .True => true
+        .And(parts) | .Or(parts) => {
+            for p in parts { if !on_run_fields(p) { return false } }
+            true
+        }
+        .Not(inner) => on_run_fields(inner.view())
+        .IdEq { .. } => false
+        _ => is_run_field(leaf_field(f))
+    }
+}
+
+/// Says for each of the segments `srcs` what its table answers and what has to be scanned.
+priv fn plan_counts(p: Planner, srcs: [u64]) -> CountPlan {
+    let out = CountPlan {}
+    let by_time = p.q.group_by.any({ k => k is .Bucket(_) })
+    for src in srcs { p.segs[src].with { s => plan_segment(p.t, s.meta, src, by_time, mut out) } }
+    out
+}
+
+priv fn plan_segment(t: Span, m: olly.seg.Meta, src: u64, by_time: bool, mut out: CountPlan) {
+    let c = m.counts
+    let whole = covers(t, m.min_ts, m.max_ts)
+    if c.keys.len() == 0 || (!c.timed && (by_time || !whole)) {
+        out.scans.push((src, t))
+        return
+    }
+    if whole {
+        out.tables.push(TableUse { src, from: 0, to: std.u32.MAX, whole })
+        out.cells += if by_time { c.minutes.len() } else { c.keys.len() }
+        return
+    }
+    // First minute of the table that lies in the range, and the first one after it that does not.
+    let from: i64 = if t.lo <= m.min_ts { 0 } else { olly.seg.minute_of(t.lo - 1) + 1 - c.first }
+    let to: i64 = if t.hi >= m.max_ts { std.u32.MAX.to_i64() } else { olly.seg.minute_of(t.hi + 1) - c.first }
+    if from >= to {
+        out.scans.push((src, t))
+        return
+    }
+    out.tables.push(TableUse { src, from: from.to_u32(), to: to.to_u32(), whole })
+    out.cells += c.minutes.len()
+    if from > 0 { out.scans.push((src, Span { lo: t.lo, hi: (c.first + from) * olly.seg.MINUTE - 1 })) }
+    if t.hi < m.max_ts { out.scans.push((src, Span { lo: (c.first + to) * olly.seg.MINUTE, hi: t.hi })) }
+}
+
+/// The row groups of the scans of a plan. The filter needs no index.
+priv fn scan_units(p: Planner, scans: [(u64, Span)]) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    for (src, t) in scans {
+        if t.lo <= t.hi { p.segs[src].with { s => add_groups(p, s, t, mut no_evidence(), src, mut out) } }
+    }
+    out
+}
+
+/// What a worker knows about the run keys that it met in tables. Segments mostly have the same ones.
+priv struct KnownKeys {
+    texts: KeyTable
+    /// For every key: NO_MATCH, NO_GROUP, or the row of the grid or the group that its rows go to.
+    targets: Vec<u64> = []
+}
+
+/// The filter rejects the key.
+priv const NO_MATCH: u64 = std.u64.MAX
+/// The key has no group yet, or a group per bucket.
+priv const NO_GROUP: u64 = std.u64.MAX - 1
+
+priv fn forget_keys(mut k: KnownKeys) {
+    k.texts.reset()
+    k.targets.clear()
+}
+
+/// Adds what the table of a segment says to `t`.
+priv fn add_table(j: GroupJob, x: TableUse, c: olly.seg.CountTable, mut w: GroupScan, mut t: Partial) fails { olly.core.QueryError } {
+    let bucket: Option<i64> = .None
+    for k in j.q.group_by { if k is .Bucket(width) { bucket = .Some(width) } }
+    for k in 0..c.keys.len() {
+        let at = target_of(j, c.keys.entry(k), mut w, mut t)
+        if w.known.targets[at] == NO_MATCH { continue }
+        if bucket is .None {
+            let n = if x.whole { c.totals[k] } else { rows_between(c, k, x.from, x.to) }
+            if n == 0 { continue }
+            if w.known.targets[at] == NO_GROUP {
+                table_key(j, c.keys.entry(k), .None, mut w.key)
+                w.known.targets[at] = add_group_key(j.g, mut t, w.key)?
+                fit_states(j.plan, mut t)
+            }
+            for s in mut t.states { s.counts[w.known.targets[at]] += n }
+            continue
+        }
+        let .Some(width) = bucket else { continue }
+        let (from, to) = minutes_between(c, k, x.from, x.to)
+        for i in from..to {
+            let start = bucket_of((c.first + c.minutes[i].to_i64()) * olly.seg.MINUTE, width)
+            let n = c.rows[i].to_u64()
+            if j.grid is .Some(p) && w.known.targets[at] != NO_GROUP {
+                t.grid.cells[w.known.targets[at] * p.buckets + column_of(p, start)] += n
+                continue
+            }
+            table_key(j, c.keys.entry(k), .Some(start), mut w.key)
+            let g = add_group_key(j.g, mut t, w.key)?
+            fit_states(j.plan, mut t)
+            for s in mut t.states { s.counts[g] += n }
+        }
+    }
+}
+
+/// Index of a run key in `w.known`. A new one is judged by the filter, and gets its row in the grid.
+priv fn target_of(j: GroupJob, key: [u8], mut w: GroupScan, mut t: Partial) -> u64 {
+    let at = w.known.texts.add(key)
+    if at < w.known.targets.len() { return at }
+    let (service, name, num1) = olly.seg.split_run_key(key)
+    let r = olly.core.Record { ts: 0, num1, service: std.text.from_utf8_lossy(service), name: std.text.from_utf8_lossy(name) }
+    let target = NO_MATCH
+    if olly.core.row_matches(j.q.keys, j.f, r, { re, s => j.pats.matches(re, s) }) {
+        target = NO_GROUP
+        if j.grid is .Some(p) {
+            table_key(j, key, .None, mut w.key)
+            target = grid_key(p, mut t.grid, w.key) ?? NO_GROUP
+        }
+    }
+    w.known.targets.push(target)
+    at
+}
+
+/// Fills `out` with the group key of a run key. Without `start` it has no entry for the bucket.
+priv fn table_key(j: GroupJob, key: [u8], start: Option<i64>, mut out: Vec<u8>) {
+    let (service, name, num1) = olly.seg.split_run_key(key)
+    out.clear()
+    for k in j.q.group_by {
+        match k {
+            .Field(f) => {
+                if f is .Num1 {
+                    put_int(mut out, num1.to_i64())
+                } else {
+                    let s = if f is .Service { service } else { name }
+                    if s.len() == 0 { out.push(E_NONE) } else { put_str(mut out, s) }
+                }
+            }
+            .Bucket(_) => if start is .Some(at) { put_int(mut out, at) }
+        }
+    }
+}
+
+/// The cells of key `k` with a minute in `from..to`.
+priv fn minutes_between(c: olly.seg.CountTable, k: u64, from: u32, to: u32) -> (u64, u64) {
+    let a = c.starts[k].to_u64()
+    let b = c.starts[k + 1].to_u64()
+    (a + first_minute(c.minutes[a..b], from), a + first_minute(c.minutes[a..b], to))
+}
+
+/// Index of the first of ascending minutes that is not below `m`.
+priv fn first_minute(minutes: [u32], m: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = minutes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if minutes[mid] < m { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn rows_between(c: olly.seg.CountTable, k: u64, from: u32, to: u32) -> u64 {
+    let (a, b) = minutes_between(c, k, from, to)
+    let n: u64 = 0
+    for i in a..b { n += c.rows[i].to_u64() }
+    n
+}

@@ -1,0 +1,494 @@
+namespace olly.seg
+
+// Key index: which row groups of a segment may hold a key. Trace ids have one, and the words of bodies another.
+//
+// A key is a hash of HASH_BITS bits and a flag in the lowest bit. What the flag means is up to the caller. The
+// width is the same in every segment, so that two indexes merge without a look at the rows. Two keys can share a
+// hash, so an index only proves that a key is absent.
+//
+// The keys are cut into buckets by their top bits, and the number of buckets is a power of two. A lookup reads one
+// bucket, a few KB. The ends of the buckets are in the footer, which is all that stays in memory.
+//
+// Bucket (empty when it has no key):
+//   pairs: u32, sets: u32, sets at: u32, pair shift: u8, set shift: u8
+//   bits of the pairs, from the lowest bit of a byte on: step from the key before, row group
+//   at byte `sets at` the bits of the sets: step from the key before, one bit per row group
+//   xxh64 of all bytes before it: u64
+// A key in few row groups has one pair for each of them, a key in many has a set. Keys ascend, and the first step counts from the first
+// key of the bucket. A step is a Rice code: `step >> shift` zeros, a one, and the low `shift` bits. A row group takes as many bits as
+// the number of row groups needs.
+
+priv const HASH_BITS: u64 = 29
+priv const KEY_BITS: u64 = HASH_BITS + 1
+/// Pairs of a bucket, about. One takes about two bytes.
+priv const BUCKET_PAIRS: u64 = 2048
+priv const MAX_BUCKETS: u64 = 1_048_576
+priv const BUCKET_HEAD: u64 = 14
+priv const BUCKET_SUM: u64 = 8
+
+/// Where the key index of a segment file is. Without a bucket no row group holds a key.
+pub struct KeyIndex {
+    priv off: u64
+    /// End of every bucket, counted from `off`.
+    priv ends: Vec<u32>
+}
+
+priv fn no_index() -> KeyIndex { KeyIndex { off: 0, ends: [] } }
+
+/// Bytes it takes in the file.
+pub fn KeyIndex.len(x: KeyIndex) -> u64 { if x.ends.len() == 0 { 0 } else { x.ends[x.ends.len() - 1].to_u64() } }
+
+/// Row groups, as bitmaps, that may hold a key without its flag and with it.
+pub struct KeyHits {
+    pub plain: Vec<u64> = []
+    pub flagged: Vec<u64> = []
+}
+
+/// The key of a hash whose bits are all good. The flag is not set.
+@inline
+priv fn key_of(h: u64) -> u32 { ((h >> (64 - HASH_BITS)) << 1).to_u32() }
+
+@inline
+@overflow(wrap)
+priv fn trace_key(id: [u8]) -> u32 { key_of(std.hash.mix64(std.hash.mix64(std.bytes.load_u64_le(id, 0)) + std.bytes.load_u64_le(id, 8))) }
+
+/// The keys of these trace ids, 16 bytes each, for `index_lists`.
+priv fn trace_keys(ids: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.from_fn(ids.len() / 16) { i => trace_key(ids[i * 16..i * 16 + 16]) }
+    std.slice.sort_u32(mut out)
+    out.dedup()
+    out
+}
+
+/// Bits that hold the number of a row group.
+priv fn group_bits(groups: u64) -> u64 { if groups <= 1 { 0 } else { 64 - (groups - 1).leading_zeros() } }
+
+priv fn bucket_shift(buckets: u64) -> u64 { KEY_BITS - buckets.trailing_zeros() }
+
+/// Number of buckets for so many pairs.
+priv fn buckets_for(pairs: u64) -> u64 {
+    let n: u64 = 1
+    while n * BUCKET_PAIRS < pairs && n < MAX_BUCKETS { n *= 2 }
+    n
+}
+
+// ---- bits ----
+
+@derive(Copy)
+priv struct BitWriter {
+    acc: u64
+    n: u64
+}
+
+/// Appends the low `bits` bits of `x`, at most 32. The others are 0.
+@inline
+@overflow(wrap)
+priv fn put_bits(mut w: BitWriter, x: u64, bits: u64, mut out: Vec<u8>) {
+    w.acc |= x << w.n
+    w.n += bits
+    if w.n >= 32 {
+        out.push_u32_le(w.acc.to_u32())
+        w.acc >>= 32
+        w.n -= 32
+    }
+}
+
+@inline
+priv fn put_step(mut w: BitWriter, step: u64, shift: u64, mut out: Vec<u8>) {
+    let zeros = step >> shift
+    while zeros >= 31 {
+        put_bits(mut w, 0, 31, mut out)
+        zeros -= 31
+    }
+    put_bits(mut w, 1u64 << zeros, zeros + 1, mut out)
+    put_bits(mut w, step & ((1u64 << shift) - 1), shift, mut out)
+}
+
+/// Ends the bits at a whole byte.
+priv fn end_bits(mut w: BitWriter, mut out: Vec<u8>) {
+    while w.n > 0 {
+        out.push_byte(w.acc.to_u8())
+        w.acc >>= 8
+        w.n -= std.num.min(w.n, 8)
+    }
+    w.acc = 0
+}
+
+/// Reads bits of `d` before bit `end`. At least eight bytes follow `end`.
+@derive(Copy)
+priv struct BitReader {
+    at: u64
+    end: u64
+}
+
+/// The next bits, at least 57 of them. Those after `end` mean nothing.
+@inline
+@overflow(wrap)
+priv fn peek_bits(r: BitReader, d: [u8]) -> u64 { std.bytes.load_u64_le(d, r.at >> 3) >> (r.at & 7) }
+
+@inline
+@overflow(wrap)
+priv fn take_bits(mut r: BitReader, d: [u8], bits: u64) -> u64 fails { SegError } {
+    if r.at + bits > r.end { fail bad("index bucket is too short") }
+    let x = peek_bits(r, d) & ((1u64 << bits) - 1)
+    r.at += bits
+    x
+}
+
+@inline
+@overflow(wrap)
+priv fn take_step(mut r: BitReader, d: [u8], shift: u64) -> u64 fails { SegError } {
+    let zeros: u64 = 0
+    loop {
+        if r.at >= r.end { fail bad("index bucket is too short") }
+        let x = peek_bits(r, d)
+        if x & 0xFFFF_FFFF != 0 {
+            let n = x.trailing_zeros()
+            zeros += n
+            r.at += n + 1
+            break
+        }
+        zeros += 32
+        r.at += 32
+    }
+    (zeros << shift) | take_bits(mut r, d, shift)?
+}
+
+// ---- writing ----
+
+/// The shift that makes `n` ascending keys in a range of `span` short.
+priv fn rice_shift(span: u64, n: u64) -> u64 {
+    let mean = span / std.num.max(n, 1)
+    if mean < 2 { 0 } else { 63 - mean.leading_zeros() }
+}
+
+/// Buffers of `put_bucket`.
+priv struct BucketScratch {
+    pairs: Vec<u64>
+    sets: Vec<u32>
+    /// Row groups of every set, `words_for(groups)` words each.
+    bits: Vec<u64>
+}
+
+priv fn bucket_scratch() -> BucketScratch { BucketScratch { pairs: [], sets: [], bits: [] } }
+
+/// Appends the bucket that starts at key `first` and spans `span` keys. An entry is a key in the high half and a row group in
+/// the low half. They ascend, and none comes twice.
+priv fn put_bucket(entries: [u64], first: u64, span: u64, groups: u64, mut x: BucketScratch, mut out: Vec<u8>) {
+    if entries.len() == 0 { return }
+    let wide = group_bits(groups)
+    let words = words_for(groups)
+    x.pairs.clear()
+    x.sets.clear()
+    x.bits.clear()
+    let from: u64 = 0
+    while from < entries.len() {
+        let key = entries[from] >> 32
+        let to = from + 1
+        while to < entries.len() && entries[to] >> 32 == key { to += 1 }
+        // A pair takes about six bits besides its row group.
+        if (to - from) * (wide + 6) > groups + 16 {
+            x.sets.push(key.to_u32())
+            let at = x.bits.len()
+            for _ in 0..words { x.bits.push(0) }
+            for e in entries[from..to] { x.bits[at + (e & 0xFFFF_FFFF) / 64] |= 1u64 << (e % 64) }
+        } else {
+            for e in entries[from..to] { x.pairs.push(e) }
+        }
+        from = to
+    }
+    let start = out.len()
+    let pair_shift = rice_shift(span, x.pairs.len())
+    let set_shift = rice_shift(span, x.sets.len())
+    out.push_u32_le(x.pairs.len().to_u32())
+    out.push_u32_le(x.sets.len().to_u32())
+    out.push_u32_le(0)
+    out.push_byte(pair_shift.to_u8())
+    out.push_byte(set_shift.to_u8())
+    let w = BitWriter { acc: 0, n: 0 }
+    let last = first
+    for e in x.pairs {
+        put_step(mut w, (e >> 32) - last, pair_shift, mut out)
+        put_bits(mut w, e & 0xFFFF_FFFF, wide, mut out)
+        last = e >> 32
+    }
+    end_bits(mut w, mut out)
+    out.put_u32_le(start + 8, (out.len() - start).to_u32())
+    last = first
+    for s in 0..x.sets.len() {
+        put_step(mut w, x.sets[s].to_u64() - last, set_shift, mut out)
+        last = x.sets[s].to_u64()
+        for g in 0..(groups + 31) / 32 { put_bits(mut w, (x.bits[s * words + g / 2] >> (g % 2 * 32)) & 0xFFFF_FFFF, std.num.min(groups - g * 32, 32), mut out) }
+    }
+    end_bits(mut w, mut out)
+    let sum = std.hash.xxh64(out.view_range(start, out.len()), 0)
+    out.push_u64_le(sum)
+}
+
+/// Buckets of one task.
+priv const TASK_BUCKETS: u64 = 64
+
+/// Makes the index of a segment from the keys of every row group, which ascend without repeats, and appends it to `out`.
+priv fn index_lists(lists: Vec<Vec<u32>>, base: u64, mut out: Vec<u8>) -> KeyIndex needs { std.tasks.Tasks } {
+    let total: u64 = 0
+    for l in lists { total += l.len() }
+    if total == 0 { return no_index() }
+    let buckets = buckets_for(total)
+    let shift = bucket_shift(buckets)
+    let parts = std.tasks.par_map_dynamic(Vec.from_fn((buckets + TASK_BUCKETS - 1) / TASK_BUCKETS) { i => i * TASK_BUCKETS }, 1) { from =>
+        let at: Vec<u64> = [lower_bound(l, from << shift) for l in lists]
+        let bytes: Vec<u8> = []
+        let ends: Vec<u32> = []
+        let entries: Vec<u64> = []
+        let x = bucket_scratch()
+        for b in from..std.num.min(from + TASK_BUCKETS, buckets) {
+            let end = (b + 1) << shift
+            entries.clear()
+            for g in 0..lists.len() {
+                let k = at[g]
+                while k < lists[g].len() && lists[g][k] < end {
+                    entries.push((lists[g][k].to_u64() << 32) | g)
+                    k += 1
+                }
+                at[g] = k
+            }
+            entries.sort_u64()
+            put_bucket(entries, b << shift, 1u64 << shift, lists.len(), mut x, mut bytes)
+            ends.push(bytes.len().to_u32())
+        }
+        (bytes, ends)
+    }
+    let index = KeyIndex { off: base + out.len(), ends: [] }
+    for (bytes, ends) in move parts {
+        let before = index.len().to_u32()
+        for e in ends { index.ends.push(before + e) }
+        out.push_bytes(bytes)
+    }
+    index
+}
+
+/// Index of the first key that is not below `key`.
+priv fn lower_bound(keys: [u32], key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if keys[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// ---- reading ----
+
+/// Calls `each` for the pairs with a key below `stop` and then for the sets: the key, whether it has a set, and its row group, or
+/// with a set the place of its row groups in `d`, in bits. Keys ascend in each of the two.
+@inline(always)
+priv fn read_bucket(d: [u8], first: u64, span: u64, groups: u64, stop: u64, each: (u64, bool, u64) -> ()) fails { SegError } {
+    if d.len() == 0 { return }
+    if d.len() < BUCKET_HEAD + BUCKET_SUM { fail bad("index bucket is too short") }
+    let body = d.len() - BUCKET_SUM
+    if std.hash.xxh64(d[..body], 0) != std.bytes.load_u64_le(d, body) { fail bad("index bucket checksum mismatch") }
+    let pairs = std.bytes.load_u32_le(d, 0).to_u64()
+    let sets = std.bytes.load_u32_le(d, 4).to_u64()
+    let sets_at = std.bytes.load_u32_le(d, 8).to_u64()
+    let pair_shift = d[12].to_u64()
+    let set_shift = d[13].to_u64()
+    if sets_at < BUCKET_HEAD || sets_at > body || pair_shift > KEY_BITS || set_shift > KEY_BITS { fail bad("impossible index bucket") }
+    let wide = group_bits(groups)
+    for is_set in [false, true] {
+        let r = if is_set { BitReader { at: sets_at * 8, end: body * 8 } } else { BitReader { at: BUCKET_HEAD * 8, end: sets_at * 8 } }
+        let shift = if is_set { set_shift } else { pair_shift }
+        let key = first
+        for _ in 0..(if is_set { sets } else { pairs }) {
+            key += take_step(mut r, d, shift)?
+            if key - first >= span { fail bad("index entry out of range") }
+            let g = r.at
+            if !is_set {
+                g = take_bits(mut r, d, wide)?
+                if g >= groups { fail bad("index entry out of range") }
+            } else if groups > r.end - r.at {
+                fail bad("index bucket is too short")
+            } else {
+                r.at += groups
+            }
+            if key >= stop { break }
+            each(key, is_set, g)
+        }
+    }
+}
+
+/// Sets the bits of `out` that are set in the `groups` bits of `d` from bit `at` on. Eight bytes follow them.
+@overflow(wrap)
+priv fn or_groups(d: [u8], at: u64, groups: u64, mut out: Vec<u64>) {
+    let g: u64 = 0
+    while g < groups {
+        let n = std.num.min(groups - g, 32)
+        out[g / 64] |= (peek_bits(BitReader { at: at + g, end: 0 }, d) & ((1u64 << n) - 1)) << (g % 64)
+        g += 32
+    }
+}
+
+/// Sets the bits of what `read_bucket` hands over.
+priv fn add_groups_of(d: [u8], is_set: bool, at: u64, groups: u64, mut out: Vec<u64>) { if is_set { or_groups(d, at, groups, mut out) } else { set_bit(mut out, at) } }
+
+/// Reads bucket `b` into `buf`.
+priv fn read_bucket_bytes(s: Segment, x: KeyIndex, b: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let from = if b == 0 { 0 } else { x.ends[b - 1].to_u64() }
+    buf.clear()
+    read_file(s, x.off + from, x.ends[b].to_u64() - from, mut buf)?
+}
+
+/// Finds the row groups of a file that may hold `key`, which has no flag.
+priv fn find_key(s: Segment, x: KeyIndex, key: u32, mut buf: std.bytes.Bytes) -> KeyHits needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let groups = s.meta.groups.len()
+    if x.ends.len() == 0 { return no_hits(groups) }
+    let shift = bucket_shift(x.ends.len())
+    read_bucket_bytes(s, x, key.to_u64() >> shift, mut buf)?
+    find_in_bucket(buf, shift, groups, key) catch { SegError { msg } => fail SegError { msg: "${s.path}: $msg" } }
+}
+
+priv fn no_hits(groups: u64) -> KeyHits { KeyHits { plain: Vec.filled(words_for(groups), 0u64), flagged: Vec.filled(words_for(groups), 0u64) } }
+
+/// `find_key` in the bytes of the bucket of `key`. Buckets span `1 << shift` keys.
+priv fn find_in_bucket(d: [u8], shift: u64, groups: u64, key: u32) -> KeyHits fails { SegError } {
+    let out = no_hits(groups)
+    let want = key.to_u64()
+    read_bucket(d, want >> shift << shift, 1u64 << shift, groups, want + 2) { k, is_set, at =>
+        if k < want { return }
+        if k == want { add_groups_of(d, is_set, at, groups, mut out.plain) } else { add_groups_of(d, is_set, at, groups, mut out.flagged) }
+    }?
+    out
+}
+
+/// `find_key` in the sorted keys of a batch, which is one row group.
+priv fn find_in_batch(keys: [u32], key: u32) -> KeyHits {
+    let at = lower_bound(keys, key.to_u64())
+    let plain = at < keys.len() && keys[at] == key
+    if plain { at += 1 }
+    KeyHits { plain: [if plain { 1 } else { 0 }], flagged: [if at < keys.len() && keys[at] == key + 1 { 1 } else { 0 }] }
+}
+
+/// The row groups, as a bitmap, that may have a row with trace id `id`. An `id` that is not 16 bytes long is in none.
+pub fn Segment.find_trace(s: Segment, id: [u8]) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    if id.len() != 16 { return Vec.filled(words_for(s.meta.groups.len()), 0u64) }
+    let key = trace_key(id)
+    let hits = if s.batch is .Some(p) { find_in_batch(p.trace, key) } else { find_key(s, s.meta.trace, key, mut std.bytes.Bytes.new())? }
+    hits.plain
+}
+
+// ---- in the footer ----
+
+priv fn put_index_place(mut out: Vec<u8>, x: KeyIndex) {
+    out.push_u64_le(x.off)
+    out.push_u32_le(x.ends.len().to_u32())
+    for e in x.ends { out.push_u32_le(e) }
+}
+
+priv fn take_index_place(d: [u8], mut at: u64, data_end: u64) -> KeyIndex fails { SegError } {
+    let x = KeyIndex { off: take_u64(d, mut at)?, ends: [] }
+    let n = take_u32(d, mut at)?
+    if n > MAX_BUCKETS || (n > 0 && n.popcount() != 1) { fail bad("impossible number of index buckets") }
+    let p = take(d, mut at, n * 4)?
+    let last: u32 = 0
+    for i in 0..n {
+        let e = std.bytes.load_u32_le(p, i * 4)
+        if e < last { fail bad("index buckets are out of order") }
+        x.ends.push(e)
+        last = e
+    }
+    check_span(x.off, last.to_u64(), data_end)?
+    x
+}
+
+// ---- merging ----
+
+/// The entries of one index on their way into a merged one.
+priv struct IndexRun {
+    /// Number of its first row group in the merged segment.
+    shift: u64
+    /// Next bucket to read, and the entries read so far that were not taken.
+    bucket: u64
+    entries: Vec<u64>
+    at: u64
+}
+
+/// Moves the entries of `r` with a key below `end` to `out`.
+priv fn take_below(s: Segment, x: KeyIndex, end: u64, mut r: IndexRun, mut buf: std.bytes.Bytes, mut out: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    loop {
+        while r.at < r.entries.len() && r.entries[r.at] >> 32 < end {
+            out.push(r.entries[r.at])
+            r.at += 1
+        }
+        if r.at < r.entries.len() || r.bucket == x.ends.len() { return }
+        let shift = bucket_shift(x.ends.len())
+        if r.bucket << shift >= end { return }
+        read_bucket_bytes(s, x, r.bucket, mut buf)?
+        let d = buf.view_of()
+        let groups = s.meta.groups.len()
+        let first = r.shift
+        r.entries.clear()
+        r.at = 0
+        let bits: Vec<u64> = []
+        read_bucket(d, r.bucket << shift, 1u64 << shift, groups, std.u64.MAX) { k, is_set, at =>
+            if !is_set {
+                r.entries.push((k << 32) | (first + at))
+                return
+            }
+            olly.core.fill_all(mut bits, words_for(groups), 0u64)
+            or_groups(d, at, groups, mut bits)
+            for g in 0..groups { if bit(bits, g) { r.entries.push((k << 32) | (first + g)) } }
+        } catch { SegError { msg } => fail SegError { msg: "${s.path}: $msg" } }
+        r.entries.sort_u64()
+        r.bucket += 1
+    }
+}
+
+/// Joins the body indexes of `segs`, or the trace indexes, when their row groups follow each other in the merged segment. Appends the
+/// buckets to `out`, which is empty and goes to file offset `base`, and lets `flush` empty it from time to time.
+priv fn merge_indexes(segs: [Shared<Segment>], body: bool, base: u64, mut out: Vec<u8>, flush: (mut Vec<u8>) -> () fails E) -> KeyIndex needs { std.sys.Fs } fails { std.sys.IoError, SegError, E } {
+    let runs: Vec<IndexRun> = []
+    let groups: u64 = 0
+    let bytes: u64 = 0
+    for s in segs {
+        runs.push(IndexRun { shift: groups, bucket: 0, entries: [], at: 0 })
+        s.with { f =>
+            groups += f.meta.groups.len()
+            bytes += if body { f.meta.body.len() } else { f.meta.trace.len() }
+        }
+    }
+    if bytes == 0 { return no_index() }
+    let index = KeyIndex { off: base, ends: [] }
+    let buckets = buckets_for(bytes / 2)
+    let shift = bucket_shift(buckets)
+    let entries: Vec<u64> = []
+    let x = bucket_scratch()
+    let buf = std.bytes.Bytes.new()
+    let size: u64 = 0
+    for b in 0..buckets {
+        entries.clear()
+        for i in 0..segs.len() { take_shared(segs[i], body, (b + 1) << shift, mut runs[i], mut buf, mut entries)? }
+        entries.sort_u64()
+        let from = out.len()
+        put_bucket(entries, b << shift, 1u64 << shift, groups, mut x, mut out)
+        size += out.len() - from
+        index.ends.push(size.to_u32())
+        if out.len() >= MERGE_FLUSH { flush(mut out)? }
+    }
+    index
+}
+
+/// `take_below` from a shared file.
+priv fn take_shared(s: Shared<Segment>, body: bool, end: u64, mut r: IndexRun, mut buf: std.bytes.Bytes, mut out: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let io: Option<std.sys.IoError> = .None
+    let damage: Option<SegError> = .None
+    s.with { f =>
+        take_below(f, if body { f.meta.body } else { f.meta.trace }, end, mut r, mut buf, mut out) catch {
+            std.sys.IoError { path, kind } => io = .Some(std.sys.IoError { path, kind })
+            SegError { msg } => damage = .Some(SegError { msg })
+        }
+    }
+    if io is .Some(e) { fail e.clone() }
+    if damage is .Some(e) { fail e.clone() }
+}
+
+priv const MERGE_FLUSH: u64 = 1_048_576

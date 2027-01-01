@@ -449,7 +449,10 @@ priv fn trim_vec<T: std.Copy>(mut v: Vec<T>) {
 @overflow(wrap)
 priv fn find_kinds(mut b: RowBuf) {
     // Open addressing table of kind + 1.
-    let table: [u16; 1024] = [0; 1024]
+    let most = most_kinds(b.len())
+    let size: u64 = 16
+    while size < std.num.min(most, b.len()) * 2 { size *= 2 }
+    let table: Vec<u32> = Vec.filled(size, 0u32)
     b.kinds.clear()
     b.kind_of.clear()
     b.kind_of.reserve(b.len())
@@ -462,17 +465,17 @@ priv fn find_kinds(mut b: RowBuf) {
         let key = std.hash.mix64((s.to_u64() << 32 | n.to_u64()) * 0x9E37_79B9_7F4A_7C15 + num1.to_u64())
         if key != last || i == 0 {
             last = key
-            let at = key & 1023
+            let at = key & (size - 1)
             loop {
                 let k = table[at].to_u64()
                 if k == 0 {
-                    if b.kinds.len() == MAX_KINDS {
+                    if b.kinds.len() == most {
                         b.kinds.clear()
                         b.kind_of.clear()
                         return
                     }
                     b.kinds.push(Kind { service: s, name: n, num1, rows: 0 })
-                    table[at] = b.kinds.len().to_u16()
+                    table[at] = b.kinds.len().to_u32()
                     kind = b.kinds.len() - 1
                     break
                 }
@@ -481,11 +484,11 @@ priv fn find_kinds(mut b: RowBuf) {
                     kind = k - 1
                     break
                 }
-                at = (at + 1) & 1023
+                at = (at + 1) & (size - 1)
             }
         }
         b.kinds[kind].rows += 1
-        b.kind_of.push(kind.to_u8())
+        b.kind_of.push(kind.to_u16())
     }
 }
 

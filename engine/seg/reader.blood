@@ -12,6 +12,9 @@ pub struct Segment {
     /// A segment has one of these two.
     priv fd: Option<std.os.Fd>
     priv batch: Option<BatchPart>
+    /// The template index, once a query has kept it, and the bytes it takes.
+    priv kept: Mutex<Option<TemplateIndex>>
+    priv kept_bytes: Atomic<u64>
 }
 
 /// Buffers for reading chunks. Keep one per task and reuse it.
@@ -56,13 +59,14 @@ pub fn Segment.open(path: str) -> Segment needs { std.sys.Fs } fails { std.sys.I
             fail SegError { msg: "$path: $msg" }
         }
     }
-    Segment { path: path.clone(), file_bytes, id, meta, fd: .Some(move fd), batch: .None }
+    Segment { path: path.clone(), file_bytes, id, meta, fd: .Some(move fd), batch: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64) }
 }
 
 /// Closes the file. A segment inside a `Shared` ends with
 /// `Shared.release_with(move s) { move x => Segment.close(move x) }`.
 pub fn Segment.close(move s: Segment) needs { std.sys.Fs } {
-    let Segment { fd, batch, .. } = move s
+    let Segment { fd, batch, kept, .. } = move s
+    let _ = kept.into_inner()
     if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
     if move batch is .Some(b) {
         let BatchPart { rows, .. } = move b
@@ -199,29 +203,45 @@ priv fn need_order(s: Segment, rg: u64, mut sc: Scratch) -> bool needs { std.sys
     sc.order_key = .None
     // Taken out of `sc`, which also lends the chunk bytes.
     let row_of = std.mem.take(mut sc.row_of)
-    let ok = rows_by_rank(load(s, c, mut sc)?, s.meta.groups[rg].runs, mut row_of)
+    let runs = s.meta.groups[rg].runs.view_of()
+    let order: Vec<u16> = []
+    open_chunk(s, c, mut sc)?
+    lazy_order(mut sc.z, rows, runs.len(), 0, rows, mut order)?
+    let ok = sc.z.raw_len == rows * order_width(runs.len()) && rows_by_rank(order, runs, mut row_of)
     sc.row_of = row_of
     if !ok { fail damaged(s, rg, C_ORDER, "does not match the runs") }
     sc.order_key = .Some(key)
     true
 }
 
+/// Bytes of the number of a run in C_ORDER.
+priv fn order_width(runs: u64) -> u64 { if runs > 256 { 2 } else { 1 } }
+
+/// Appends the runs of `n` of the `rows` ranks from rank `from` on.
+priv fn lazy_order(mut z: Lazy, rows: u64, runs: u64, from: u64, n: u64, mut out: Vec<u16>) fails { SegError } {
+    let at = out.len()
+    for r in lazy_get(mut z, from, n)? { out.push(r.to_u16()) }
+    if order_width(runs) == 1 { return }
+    let high = lazy_get(mut z, rows + from, n)?
+    for i in 0..n { out[at + i] |= high[i].to_u16() << 8 }
+}
+
 /// Turns the run of every rank into its row. False when the runs do not have these lengths.
 @overflow(wrap)
-priv fn rows_by_rank(order: [u8], runs: [u32], mut out: Vec<u32>) -> bool {
-    let next: [u32; 256] = [0; 256]
-    let end: [u32; 256] = [0; 256]
-    if runs.len() > 256 { return false }
+priv fn rows_by_rank(order: [u16], runs: [u32], mut out: Vec<u32>) -> bool {
+    let next: Vec<u32> = Vec.with_capacity(runs.len())
+    let end: Vec<u32> = Vec.with_capacity(runs.len())
     let total: u32 = 0
-    for r in 0..runs.len() {
-        next[r] = total
-        total += runs[r]
-        end[r] = total
+    for n in runs {
+        next.push(total)
+        total += n
+        end.push(total)
     }
     if order.len() != total.to_u64() { return false }
     olly.core.set_len(mut out, order.len(), 0u32)
     for i in 0..order.len() {
         let r = order[i].to_u64()
+        if r >= next.len() { return false }
         out[i] = next[r]
         next[r] += 1
     }
@@ -267,10 +287,11 @@ pub fn Segment.read_u8(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out: 
         return
     }
     if c.enc == Enc.DerivedBytes {
-        let d = load(s, c, mut sc)?.to_vec()
-        let at: u64 = 0
-        read_source(s, rg, take_u32(d, mut at)?.to_u32(), mut sc)?
-        map_bytes(sc.source, d[at..d.len()], mut out)?
+        read_source(s, rg, c.source, mut sc)?
+        let source = std.mem.replace(mut sc.source, StrCol.new())
+        let r = try map_bytes(source, load(s, c, mut sc)?, mut out)
+        sc.source = source
+        r?
         return
     }
     if c.enc != Enc.Bytes { fail damaged(s, rg, col, "not a byte column") }
@@ -372,6 +393,18 @@ pub fn Segment.read_str(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut out:
     }
 }
 
+/// `read_str` for a body that is stored as plain strings. It expands a large one on several threads.
+pub fn Segment.read_text(s: Segment, rg: u64, mut sc: Scratch, mut out: StrCol) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let rows = rows_of(s, rg)?
+    if s.chunk(rg, C_BODY) is .Some(c) && c.raw_len.to_u64() >= WIDE_BYTES && c.enc is .Plain | .Prefixed {
+        open_chunk(s, c, mut sc)?
+        expand_wide(mut sc.z)?
+        decode_flat(c.enc, lazy_all(mut sc.z)?, rows, c.present.to_u64(), mut out)?
+        return
+    }
+    s.read_str(rg, C_BODY, mut sc, mut out)?
+}
+
 /// Reads the values of a string column and the number of rows with each, without the rows. `counts` gets one more
 /// entry for the rows without a value. False when the column is not stored as a dictionary.
 pub fn Segment.read_dict_counts(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut list: olly.core.StrList, mut counts: Vec<u32>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
@@ -395,8 +428,8 @@ pub fn Segment.read_numbers(s: Segment, rg: u64, col: u32, mut sc: Scratch, mut 
 priv fn read_derived(s: Segment, rg: u64, c: Chunk, mut sc: Scratch, mut out: StrCol) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
     let map: Vec<u32> = []
-    let col = decode_derived(load(s, c, mut sc)?, rows, mut out.list, mut map)?
-    read_source(s, rg, col, mut sc)?
+    decode_derived(load(s, c, mut sc)?, rows, mut out.list, mut map)?
+    read_source(s, rg, c.source, mut sc)?
     map_ids(sc.source, map, c.present.to_u64(), mut out)?
 }
 
@@ -612,22 +645,41 @@ pub fn Segment.read_body(s: Segment, rg: u64, mut sc: Scratch, mut out: BodyCol)
 
 // ---- indexes ----
 
-/// Loads the text index of the segment. Without one it covers no row group.
-pub fn Segment.load_text_index(s: Segment) -> TextIndex needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    let b = s.meta.text_index
-    if b.len == 0 { return text_index_new() }
+pub fn Segment.has_templates(s: Segment) -> bool { s.meta.templates.len > 0 }
+
+/// Loads the template index of the segment. Without one it covers no row group.
+pub fn Segment.load_templates(s: Segment) -> TemplateIndex needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let b = s.meta.templates
+    if b.len == 0 { return template_index_new() }
     let z = lazy_new()
     read_file(s, b.off, b.len, mut z.stored)?
-    if std.hash.xxh64(z.stored, 0) != b.sum { fail SegError { msg: "${s.path}: text index checksum mismatch" } }
+    if std.hash.xxh64(z.stored, 0) != b.sum { fail SegError { msg: "${s.path}: template index checksum mismatch" } }
     lazy_start(mut z, 0, b.len, b.raw_len)?
-    decode_text_index(lazy_all(mut z)?, [g.rows for g in s.meta.groups])?
+    if b.raw_len >= WIDE_BYTES { expand_wide(mut z)? }
+    decode_templates(lazy_all(mut z)?, [g.rows for g in s.meta.groups])?
 }
 
-/// Loads the trace index of the segment. The caller keeps it and asks `TraceIndex.may_contain`.
-pub fn Segment.load_trace_index(s: Segment) -> TraceIndex needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    if s.meta.trace_index_len == 0 { return index_new() }
-    let buf = std.bytes.Bytes.new()
-    read_file(s, s.meta.trace_index_off, s.meta.trace_index_len, mut buf)?
-    if std.hash.xxh64(buf, 0) != s.meta.trace_index_sum { fail SegError { msg: "${s.path}: trace index checksum mismatch" } }
-    decode_index(buf, s.meta.groups.len())?
+/// Bytes of the template index that the segment keeps in memory.
+pub fn Segment.templates_kept(s: Segment) -> u64 { s.kept_bytes.load(.Relaxed) }
+
+/// Runs `body` with the template index. One that is not kept is read without the lock, so a slow disk does not hold up other queries.
+/// Two tasks may both read it, and then the second copy is dropped. The index is kept only when it fits in `room`, which goes down by
+/// its size.
+pub fn Segment.with_templates(s: Segment, room: Atomic<i64>, body: TemplateIndex -> ()) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let kept = s.kept.with { mut slot =>
+        if slot is .Some(index) { body(index) }
+        slot.is_some()
+    }
+    if kept { return }
+    let index = s.load_templates()?
+    body(index)
+    let bytes = template_index_bytes(index)
+    if room.fetch_sub(bytes.to_i64(), .Relaxed) < bytes.to_i64() { return }
+    let loaded: Option<TemplateIndex> = .Some(index)
+    s.kept.with { mut slot =>
+        if slot.is_none() {
+            std.mem.swap(mut slot, mut loaded)
+            s.kept_bytes.store(bytes, .Relaxed)
+        }
+    }
 }

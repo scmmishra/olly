@@ -100,7 +100,7 @@ pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
 //   Ints    [bitmap] ints(np), values biased
 //   Delta   signed: u8, u64 values of rows 0, FRAME_ROWS, 2 * FRAME_ROWS, ..., ints(rows - 1) of the steps
 //           from one value to the next. The steps are zigzag coded when `signed` is 1, else none is negative.
-//   Time, Minutes  see times.blood
+//   Time    see times.blood
 //   Bytes   rows bytes
 //   Float   [bitmap] ints(np) of the f64 bits, with base 0
 //   Decimal [bitmap] scale: u8 (0..=4), n: u32, n * (position: u32, f64 bits: u64), ints(np), biased.
@@ -110,11 +110,12 @@ pub fn StrCol.get(c: StrCol, i: u64) -> Option<[u8]> from { c } {
 //   Fixed8  [bitmap] np * 8 bytes
 //   Trace   n: u32, n * 16 bytes, ints(rows) of entry indexes (n = none)
 //   Dict    n: u32, list(n), ints(n + 1) of the rows per entry, ints(rows) of entry indexes (n = none)
-//   Order   rows bytes: the run of each row in (ts, seq) order
-//   Derived column: u32, n: u32, list(n), m: u32, ints(m). The other column has a Dict chunk with m - 1
+//   Order   the run of each row in (ts, seq) order: rows bytes, and with more than 256 runs another rows bytes with the
+//           high halves
+//   Derived n: u32, list(n), m: u32, ints(m). The source column (see the footer) has a Dict chunk with m - 1
 //           entries in the same row group. A row with entry index i there has entry index ints[i] here.
-//           With C_ORDER as the other column, m - 1 is the number of runs and i is the run of the row.
-//   DerivedBytes  column: u32, then m bytes. Like Derived for a byte column: byte i is the value itself.
+//           With C_ORDER as the source, m - 1 is the number of runs and i is the run of the row.
+//   DerivedBytes  m bytes. Like Derived for a byte column: byte i is the value itself.
 //   Plain   [bitmap] list(np)
 //   Prefixed [bitmap] prefix, list(np). Each value is the prefix followed by its entry.
 //   Numbered [bitmap] prefix, ints(np). Each value is the prefix followed by the integer in decimal.
@@ -396,11 +397,9 @@ priv fn decode_dict(d: [u8], rows: u64, np: u64, mut out: StrCol) fails { SegErr
     out.n_present = np
 }
 
-/// Decodes a Derived chunk up to the part that needs the other column. Returns the id of that column
-/// and fills `map`, which gives the entry of a row from its entry there.
-priv fn decode_derived(d: [u8], rows: u64, mut list: olly.core.StrList, mut map: Vec<u32>) -> u32 fails { SegError } {
+/// Decodes a Derived chunk up to the part that needs the source column. Fills `map`, which gives the entry of a row from its entry there.
+priv fn decode_derived(d: [u8], rows: u64, mut list: olly.core.StrList, mut map: Vec<u32>) fails { SegError } {
     let at: u64 = 0
-    let from = take_u32(d, mut at)?.to_u32()
     let n = take_u32(d, mut at)?
     if n > rows { fail bad("more dictionary entries than rows") }
     get_list(d, mut at, n, mut list)?
@@ -408,17 +407,16 @@ priv fn decode_derived(d: [u8], rows: u64, mut list: olly.core.StrList, mut map:
     if m > rows + 1 { fail bad("more dictionary entries than rows") }
     get_u32s(d, mut at, m, n, mut map)?
     done(d, at)?
-    from
 }
 
-/// Fills `out` from the bytes `map` of a DerivedBytes chunk. `from` is the other column.
+/// Fills `out` from the bytes `map` of a DerivedBytes chunk. `from` is the source column.
 priv fn map_bytes(from: StrCol, map: [u8], mut out: Vec<u8>) fails { SegError } {
     if !from.is_dict || map.len() != from.list.len() + 1 { fail bad("derived column does not match its source") }
     olly.core.set_len(mut out, from.ids.len(), 0u8)
     for i in 0..from.ids.len() { out[i] = map[from.ids[i].to_u64()] }
 }
 
-/// Finishes `decode_derived`: `from` is the other column.
+/// Finishes `decode_derived`: `from` is the source column.
 priv fn map_ids(from: StrCol, map: [u32], np: u64, mut out: StrCol) fails { SegError } {
     if !from.is_dict || map.len() != from.list.len() + 1 { fail bad("derived column does not match its source") }
     olly.core.set_len(mut out.ids, from.ids.len(), 0u32)

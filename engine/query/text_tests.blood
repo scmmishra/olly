@@ -25,8 +25,8 @@ priv fn hits(f: olly.core.Filter, patterns: [str], recs: [olly.core.Record], w: 
 
 priv fn all_templates(w: World) -> bool {
     w.segs[0].with { f =>
-        let ok = f.seg.group_count() > 0
-        for rg in 0..f.seg.group_count() { ok = ok && f.seg.body_is_template(rg) }
+        let ok = f.group_count() > 0
+        for rg in 0..f.group_count() { ok = ok && f.body_is_template(rg) }
         ok
     }
 }
@@ -159,6 +159,30 @@ priv fn whole_token(mut r: std.rand.Rng, s: str) -> str {
     if found.len() == 0 { "" } else { std.text.from_utf8_lossy(found[r.below(found.len())].text) }
 }
 
+/// A search for text that is mostly in some of `recs`.
+priv fn random_search(mut r: std.rand.Rng, recs: [olly.core.Record]) -> olly.core.Filter {
+    let ci = r.below(2) == 0
+    let text = piece_of(mut r, recs[r.below(recs.len())].body)
+    if ci { text = std.text.ascii_lower_str(text) }
+    match r.below(6) {
+        0 | 1 | 2 => body_contains(text, ci)
+        3 => {
+            // Usually the start of a real body.
+            let from = if r.below(3) == 0 { text } else { recs[r.below(recs.len())].body.clone() }
+            let lower = std.text.ascii_lower_str(from)
+            let start = (if ci { lower } else { from })
+            let k = start.floor_char_boundary(std.num.min(start.len(), r.below(9)))
+            let part = start[..k].clone()
+            body_prefix(part, ci)
+        }
+        4 => body_token(if r.below(2) == 0 { std.text.ascii_lower_str(text) } else { whole_token(mut r, recs[r.below(recs.len())].body) })
+        _ => {
+            let ops: [olly.core.Op; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+            body_cmp(ops[r.below(6)], recs[r.below(recs.len())].body)
+        }
+    }
+}
+
 test "differential: body searches on random templates" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
         let dir = std.r#test.TempDir.with_prefix("ollyq")?
@@ -177,28 +201,106 @@ test "differential: body searches on random templates" (seed: u64) {
         assert all_templates(w)
         let wrong: u64 = 0
         for _ in 0..80 {
-            let ci = r.below(2) == 0
-            let text = piece_of(mut r, recs[r.below(90)].body)
-            if ci { text = std.text.ascii_lower_str(text) }
-            let f = match r.below(6) {
-                0 | 1 | 2 => body_contains(text, ci)
-                3 => {
-                    // Usually the start of a real body.
-                    let from = if r.below(3) == 0 { text } else { recs[r.below(90)].body.clone() }
-                    let lower = std.text.ascii_lower_str(from)
-                    let start = (if ci { lower } else { from })
-                    let k = start.floor_char_boundary(std.num.min(start.len(), r.below(9)))
-                    let part = start[..k].clone()
-                    body_prefix(part, ci)
-                }
-                4 => body_token(if r.below(2) == 0 { std.text.ascii_lower_str(text) } else { whole_token(mut r, recs[r.below(90)].body) })
-                _ => {
-                    let ops: [olly.core.Op; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
-                    body_cmp(ops[r.below(6)], recs[r.below(90)].body)
-                }
-            }
+            let f = random_search(mut r, recs)
             if hits(f, [], recs, w) == std.u64.MAX { wrong += 1 }
         }
         assert wrong == 0
+    }
+}
+
+test "differential: body searches on plain bodies, templates and a batch" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        // Row group 0 has a shape per row, which no template fits. Row group 1 has few shapes.
+        let recs: Vec<olly.core.Record> = Vec.from_fn(1300) { i =>
+            let many = i < 600 || i >= 1200
+            let shape = if many { "${random_text(mut r, 5)}#${random_text(mut r, 9)}#${".".repeat(i % 600)}" } else { ["a1 #-ab", "B #", "# é ab"][r.below(3)].clone() }
+            body_rec(i, from_shape(mut r, shape))
+        }
+        let w = one_segment(dir, recs[..1200], 600)?
+        defer close_world(move w)
+        assert w.segs[0].with { f => !f.body_is_template(0) && f.body_is_template(1) }
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[1200..])))
+        let wrong: u64 = 0
+        for i in 0..40 {
+            let f = random_search(mut r, recs)
+            let g = match i % 4 {
+                0 => olly.core.Filter.Not(Box.new(f))
+                1 => olly.core.Filter.Or([f, cmp(.Ts, .Lt, .Int(1000 + r.below(1300).to_i64()))])
+                2 => olly.core.Filter.And([f, olly.core.Filter.Not(Box.new(random_search(mut r, recs)))])
+                _ => f
+            }
+            if hits(g, [], recs, w) == std.u64.MAX { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
+
+/// Ten row groups of bodies, each with another reason for which a pruning rule could be wrong.
+priv fn traps() -> Vec<olly.core.Record> {
+    Vec.from_fn(1000) { i =>
+        let k = i % 100
+        let body = match i / 100 {
+            // A variable and a word next to every separator.
+            0 => {
+                let sep = " !#%&'()*+,-./:;<=>?@[]^`{|}~"
+                "left7${sep[k % 29..k % 29 + 1]}right${sep[k % 29..k % 29 + 1]}x$k"
+            }
+            // Plain hex of every length up to eight, and one letter more.
+            1 => "n ${"deadbeef"[..1 + k % 8]}$k"
+            2 => "n ${"12345678"[..1 + k % 8]}"
+            // A word that is static here, and a variable in the next row group.
+            3 => "state open of ${k}"
+            4 => "state ${["open", "shut", "ajar", "wide", "half", "torn", "iced", "left7"][k % 8]} of all"
+            // Small and capital letters, and letters from 0x80 on, which have no case.
+            5 => "MixedCase Größe ÜBER$k"
+            6 => "über_$k größe"
+            // A token of three bytes, and the same bytes inside a token.
+            7 => "abc $k"
+            8 => "xabcx $k"
+            _ => if k % 2 == 0 { "" } else { "last row" }
+        }
+        body_rec(i, body)
+    }
+}
+
+test "the nearest case to each unsound pruning rule" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs = traps()
+        let w = one_segment(dir, recs, 100)?
+        defer close_world(move w)
+        let texts: [str; 40] = [
+            "left7", "left7!", "left7 r", "t7.right", "ht/x3", "right", "igh", "-x", "x1", "de", "dea", "dead", "deadb", "eadb", "deadbeef", "adbeef9",
+            "1234", "12345", "2345", "12345678", "123456789", "open", "state open", "ate ope", "open of 7", "pen of", "shut of", "iced",
+            "mixedcase", "MixedCase", "edCa", "größe", "Größe", "über", "ÜBER", "ber_1", "abc", "abc 1", "xabcx", "bcx 7",
+        ]
+        for text in texts {
+            let low = std.text.ascii_lower_str(text)
+            let searches = [body_contains(text, false), body_contains(low, true), body_prefix(text, false), body_prefix(low, true), body_token(low), body_cmp(.Eq, text), body_cmp(.Ne, text)]
+            for f in searches {
+                let n = hits(f, [], recs, w)
+                assert n != std.u64.MAX
+                assert hits(.Not(Box.new(f.clone())), [], recs, w) == 1000 - n
+                assert hits(.Or([f.clone(), cmp(.Ts, .Lt, .Int(1250))]), [], recs, w) != std.u64.MAX
+            }
+        }
+    }
+}
+
+test "templates classified on several threads get the same classes" {
+    provide { std.tasks.PoolTasks } {
+        let pats = olly.api.Patterns.compile([])?
+        for count in [0u64, 1, 2047, 2048, 2049, 5000] {
+            let templates = olly.core.StrList.new()
+            for i in 0..count { olly.core.list_push(mut templates, if i % 3 == 0 { "user ${i * 7} left" } else { "a$i or b$i" }) }
+            for f in [body_contains("b20", false), body_token("or"), body_contains("7 left", true), body_contains("zebra", false)] {
+                let n = prepare(f)
+                assert classify_many(f, n, pats, templates) == classify_all(f, n, pats, templates)
+            }
+        }
     }
 }

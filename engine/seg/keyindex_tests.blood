@@ -1,0 +1,131 @@
+namespace olly.seg
+
+/// The row groups, as numbers, with `key` in lists of keys. The second list is for the key with its flag.
+priv fn holders(lists: Vec<Vec<u32>>, key: u32) -> (Vec<u64>, Vec<u64>) { ([g for g in 0..lists.len() if lists[g].contains(key)], [g for g in 0..lists.len() if lists[g].contains(key + 1)]) }
+
+priv fn listed(words: [u64]) -> Vec<u64> { [i for i in 0..words.len() * 64 if bit(words, i)] }
+
+/// The bytes of bucket `b` in a blob that starts with the index.
+priv fn bucket_of_blob(x: KeyIndex, blob: Vec<u8>, b: u64) -> Vec<u8> { blob[if b == 0 { 0 } else { x.ends[b - 1].to_u64() }..x.ends[b].to_u64()].to_vec() }
+
+priv fn finds(x: KeyIndex, blob: Vec<u8>, groups: u64, key: u32) -> (Vec<u64>, Vec<u64>) fails { SegError } {
+    if x.ends.len() == 0 { return ([], []) }
+    let shift = bucket_shift(x.ends.len())
+    let h = find_in_bucket(bucket_of_blob(x, blob, key.to_u64() >> shift), shift, groups, key)?
+    (listed(h.plain), listed(h.flagged))
+}
+
+/// Keys of `groups` row groups: some in most of them, some close together, some at the ends of the range.
+priv fn draw_lists(groups: u64, most: u64, mut t: std.Tape) -> Vec<Vec<u32>> {
+    let common: Vec<u32> = Vec.from_fn(t.pick(20)) { _ => t.pick(1u64 << KEY_BITS).to_u32() }
+    Vec.from_fn(groups) { _ =>
+        let l: Vec<u32> = []
+        for k in common { if t.pick(4) > 0 { l.push(k) } }
+        for _ in 0..t.pick(most + 1) {
+            l.push(match t.pick(4) {
+                0 => t.pick(300)
+                1 => (1u64 << KEY_BITS) - 1 - t.pick(300)
+                _ => t.pick(1u64 << KEY_BITS)
+            }.to_u32())
+        }
+        std.slice.sort_u32(mut l)
+        l.dedup()
+        l
+    }
+}
+
+test "a key index gives back the row groups of every key" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.PoolTasks } {
+        let groups = [1u64, 2, 31, 64, 65, 256, 300][t.pick(7)]
+        let lists = draw_lists(groups, [3u64, 200, 2000 / groups + 40][t.pick(3)], mut t)
+        let blob: Vec<u8> = []
+        let x = index_lists(lists, 0, mut blob)
+        assert x.len() == blob.len()
+        let wrong: u64 = 0
+        for l in lists {
+            for i in 0..l.len() { if i % (l.len() / 20 + 1) == 0 && finds(x, blob, groups, l[i] & ~1)? != holders(lists, l[i] & ~1) { wrong += 1 } }
+        }
+        for _ in 0..40 {
+            let key = (t.pick(1u64 << HASH_BITS) * 2).to_u32()
+            if finds(x, blob, groups, key)? != holders(lists, key) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
+
+test "pairs take about two bytes and sets less" {
+    provide { std.tasks.PoolTasks } {
+        // 26 row groups with 40,000 keys of their own, and 1,000 keys in all.
+        let lists: Vec<Vec<u32>> = Vec.from_fn(26) { g =>
+            let l: Vec<u32> = Vec.from_fn(41_000) { i => key_of(std.hash.mix64(if i < 1000 { i } else { g * 100_000 + i })) }
+            std.slice.sort_u32(mut l)
+            l.dedup()
+            l
+        }
+        let blob: Vec<u8> = []
+        let x = index_lists(lists, 0, mut blob)
+        assert blob.len() < 26 * 40_000 * 9 / 4 && x.ends.len() == 1024
+        for e in 1..x.ends.len() { assert x.ends[e] - x.ends[e - 1] < 6000 }
+    }
+}
+
+test "a damaged bucket is reported and never traps" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.PoolTasks } {
+        let groups = 1 + t.pick(40)
+        let blob: Vec<u8> = []
+        let x = index_lists(draw_lists(groups, 30, mut t), 0, mut blob)
+        if x.ends.len() == 0 { return }
+        assert x.ends.len() == 1
+        for _ in 0..60 {
+            let d = blob.clone()
+            mutate(mut d, mut t)
+            let key = (t.pick(1u64 << HASH_BITS) * 2).to_u32()
+            if d != blob && d.len() > 0 { assert (try find_in_bucket(d, KEY_BITS, groups, key)).is_err() }
+            // With a good checksum the result may be wrong, but nothing else.
+            if d.len() < BUCKET_SUM { continue }
+            let body = d.len() - BUCKET_SUM
+            d.truncate(body)
+            d.push_u64_le(std.hash.xxh64(d, 0))
+            let _ = try find_in_bucket(d, KEY_BITS, groups, key)
+            let _ = try find_in_bucket(d, KEY_BITS, 1 + t.pick(400), std.u32.MAX >> 2)
+        }
+    }
+}
+
+priv fn close_all(move segs: Vec<Shared<Segment>>) needs { std.sys.Fs } { segs.drain_with { move s => s.release_with { move f => f.close() } } }
+
+test "merged indexes equal the index of all row groups" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let segs: Vec<Shared<Segment>> = Vec.new_linear()
+        defer close_all(move segs)
+        let want: Vec<Vec<u32>> = []
+        for k in 0..1 + t.pick(4) {
+            // Some files have no trace id at all.
+            let bare = t.pick(4) == 0
+            let some = 1 + t.pick(60)
+            let recs: Vec<olly.core.Record> = Vec.from_fn(1 + t.pick(200)) { i =>
+                let id: Vec<u8> = []
+                id.push_u64_le(t.pick(some) + 1)
+                id.push_u64_le(7)
+                olly.core.Record { ts: i.to_i64(), trace_id: if bare { [] } else { id } }
+            }
+            let rg_rows = 1 + t.pick(50)
+            let _ = write_batches("/$k.seg", olly.core.Signal.Logs, 1, [buf_of(recs, 0)], 0, 1000, WriteOptions { rg_rows })?
+            for from in 0..(recs.len() + rg_rows - 1) / rg_rows {
+                let ids: Vec<u8> = []
+                for r in recs[from * rg_rows..std.num.min((from + 1) * rg_rows, recs.len())] { ids.push_bytes(r.trace_id) }
+                want.push(trace_keys(ids))
+            }
+            segs.push_linear(Shared.new(Segment.open("/$k.seg")?))
+        }
+        let blob: Vec<u8> = []
+        let merged: Option<KeyIndex> = try (merge_indexes(segs.view_linear(), false, 0, mut blob) { mut _ => () })
+        let .Some(x) = merged else { fail bad("not merged") }
+        let whole: Vec<u8> = []
+        let y = index_lists(want, 0, mut whole)
+        assert x.len() == blob.len()
+        let wrong: u64 = 0
+        for l in want { for key in l { if finds(x, blob, want.len(), key)? != finds(y, whole, want.len(), key)? || finds(x, blob, want.len(), key)?.0.len() == 0 { wrong += 1 } } }
+        assert wrong == 0
+    }
+}

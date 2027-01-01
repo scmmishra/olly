@@ -300,20 +300,67 @@ priv fn lazy_all(mut z: Lazy) -> [u8] from { z } fails { SegError } {
     if z.parts.all({ p => p.ready }) && z.raw.len() == z.raw_len { return z.raw.view_of() }
     z.raw.clear()
     for i in 0..z.parts.len() {
-        let p = z.parts[i]
         z.parts[i].ready = true
-        let src = z.stored.view_range(p.at, p.at + p.len)
-        if p.len == p.raw_len {
-            z.raw.push_bytes(src)
-        } else if p.padded {
-            z.out.clear()
-            expand(mut z.zs, src, p.raw_len + PAD, mut z.frame, mut z.out)?
-            z.raw.push_bytes(z.out.view_range(PAD, PAD + p.raw_len))
-        } else {
-            expand(mut z.zs, src, p.raw_len, mut z.frame, mut z.raw)?
-        }
+        expand_part(z.parts[i], z.stored, mut z.zs, mut z.frame, mut z.out, mut z.raw)?
     }
     z.raw.view_of()
+}
+
+/// Raw size from which on a chunk is expanded on several threads, and how much each of them expands.
+priv const WIDE_BYTES: u64 = 1_048_576
+
+/// Expands all parts, several at a time.
+priv fn expand_wide(mut z: Lazy) needs { std.tasks.Tasks } fails { SegError } {
+    let each = z.raw_len / std.num.max(std.tasks.Tasks.width(), 1) + 1
+    // Where the work of every task starts in `parts`.
+    let starts: Vec<u64> = []
+    let size: u64 = 0
+    for i in 0..z.parts.len() {
+        if i == 0 || size >= each {
+            starts.push(i)
+            size = 0
+        }
+        size += z.parts[i].raw_len
+    }
+    let parts = z.parts.view_of()
+    let stored = z.stored.view_of()
+    let done = std.tasks.par_map_dynamic(starts, 1) { from => try expand_some(parts[from..], stored, each) }
+    z.raw.clear()
+    z.raw.reserve_u8(z.raw_len)
+    for d in move done {
+        let raw = d?
+        z.raw.push_bytes(raw)
+    }
+    for p in mut z.parts { p.ready = true }
+}
+
+/// The raw bytes of the first of `parts`, until they pass `most`.
+priv fn expand_some(parts: [Part], stored: [u8], most: u64) -> Vec<u8> fails { SegError } {
+    let zs = std.compress.zstd.DecompressScratch.new()
+    let frame: Vec<u8> = []
+    let padded: Vec<u8> = []
+    let out: Vec<u8> = []
+    let size: u64 = 0
+    for p in parts {
+        if size >= most { break }
+        size += p.raw_len
+        expand_part(p, stored, mut zs, mut frame, mut padded, mut out)?
+    }
+    out
+}
+
+/// Appends the raw bytes of part `p` of `stored` to `out`. `frame` and `padded` are scratch space.
+priv fn expand_part(p: Part, stored: [u8], mut zs: std.compress.zstd.DecompressScratch, mut frame: Vec<u8>, mut padded: Vec<u8>, mut out: Vec<u8>) fails { SegError } {
+    let src = stored[p.at..p.at + p.len]
+    if p.len == p.raw_len {
+        out.push_bytes(src)
+    } else if p.padded {
+        padded.clear()
+        expand(mut zs, src, p.raw_len + PAD, mut frame, mut padded)?
+        out.push_bytes(padded.view_range(PAD, PAD + p.raw_len))
+    } else {
+        expand(mut zs, src, p.raw_len, mut frame, mut out)?
+    }
 }
 
 /// Appends the `raw_len` bytes of a compressed part to `out`. `frame` is scratch space.

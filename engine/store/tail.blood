@@ -105,7 +105,7 @@ priv fn count_dropped(core: Core, n: u64) {
 /// Returns how many rows were dropped because a queue was full.
 priv fn feed_all(core: Core, mut t: Tails) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let fresh = core.fresh.with { mut f => std.mem.replace(mut f, Vec.new_linear()) }
-    let segs: Vec<Shared<olly.seg.SegFile>> = Vec.new_linear()
+    let segs: Vec<Shared<olly.seg.Segment>> = Vec.new_linear()
     for b in fresh.view_linear() { segs.push_linear(b.seg.share()) }
     let n: u64 = 0
     for s in mut t.subs { n += feed_one(mut s, segs.view_linear(), core.cfg.tail_queue) }
@@ -118,7 +118,7 @@ priv fn feed_all(core: Core, mut t: Tails) -> u64 needs { std.sys.Fs, std.tasks.
 priv const TAIL_STEP: u64 = 1024
 
 /// Queues the matching rows of the batches and returns how many were dropped.
-priv fn feed_one(mut s: Sub, segs: [Shared<olly.seg.SegFile>], max: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn feed_one(mut s: Sub, segs: [Shared<olly.seg.Segment>], max: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let dropped: u64 = 0
     // `names_known` checked the filter, and a batch is in memory, so reading it does not fail.
     let found = olly.query.matching_rows(s.query, s.patterns, segs) ?? []
@@ -130,7 +130,7 @@ priv fn feed_one(mut s: Sub, segs: [Shared<olly.seg.SegFile>], max: u64) -> u64 
                 break
             }
             let end = std.num.min(k + std.num.min(TAIL_STEP, max - s.queue.len()), rows.len())
-            let recs = segs[at].with { f => f.seg.batch_records(rows[k..end]) }
+            let recs = segs[at].with { f => f.batch_records(rows[k..end]) }
             for r in move recs {
                 let size = record_bytes(r)
                 if s.bytes + size > TAIL_QUEUE_BYTES {

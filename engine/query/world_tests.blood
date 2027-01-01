@@ -4,12 +4,12 @@ namespace olly.query
 
 /// Sources of a query. Ends in `close_world`.
 priv struct World {
-    segs: Vec<std.sync.Shared<olly.seg.SegFile>>
+    segs: Vec<std.sync.Shared<olly.seg.Segment>>
 }
 
 priv fn close_world(move w: World) needs { std.sys.Fs } {
     let World { segs } = w
-    for s in move segs { std.sync.Shared.release_with(move s) { move f => olly.seg.SegFile.close(move f) } }
+    for s in move segs { std.sync.Shared.release_with(move s) { move f => olly.seg.Segment.close(move f) } }
 }
 
 /// A batch of records whose `seq` count up from `recs[0].seq`. Resource and scope attributes go to groups, except
@@ -57,25 +57,42 @@ priv fn value_text(v: olly.core.Value) -> str {
 priv fn is_shared(key: str) -> bool { key.starts_with("resource.") || key.starts_with("scope.") }
 
 /// The batch as a segment in memory.
-priv fn batch_seg(signal: olly.core.Signal, move b: olly.core.RowBuf) -> std.sync.Shared<olly.seg.SegFile> {
+priv fn batch_seg(signal: olly.core.Signal, move b: olly.core.RowBuf) -> std.sync.Shared<olly.seg.Segment> {
     let first = b.base_seq
     std.sync.Shared.new(olly.seg.NewBatch.of(signal, move b).number(first))
 }
 
-priv fn write_seg(dir: std.r#test.TempDir, name: str, signal: olly.core.Signal, bufs: [olly.core.RowBuf], rg_rows: u64) -> std.sync.Shared<olly.seg.SegFile> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
+priv fn write_seg(dir: std.r#test.TempDir, name: str, signal: olly.core.Signal, bufs: [olly.core.RowBuf], rg_rows: u64) -> std.sync.Shared<olly.seg.Segment> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let path = dir.join(name)?
     // Readers may not count on any order of the rows, so some files have them shuffled.
     let shuffle = if name.len() % 2 == 0 && bufs.len() > 0 { bufs[0].len() % 200 } else { 0 }
     let _ = olly.seg.write_batches(path, signal, 1, bufs, std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions { rg_rows, shuffle })?
-    std.sync.Shared.new(olly.seg.SegFile.new(olly.seg.Segment.open(path)?))
+    std.sync.Shared.new(olly.seg.Segment.open(path)?)
 }
 
 /// One segment holding all records.
 priv fn one_segment(dir: std.r#test.TempDir, recs: [olly.core.Record], rg_rows: u64) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
     let one = write_seg(dir, "one.seg", olly.core.Signal.Logs, [batch_of(recs)], rg_rows)?
-    let segs: Vec<std.sync.Shared<olly.seg.SegFile>> = Vec.new_linear()
+    let segs: Vec<std.sync.Shared<olly.seg.Segment>> = Vec.new_linear()
     segs.push_linear(one)
     World { segs }
+}
+
+/// Joins the segment files of `w`, which are `n` at its front, and puts the result in their place.
+priv fn join_files(dir: std.r#test.TempDir, mut w: World, n: u64, signal: olly.core.Signal) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, olly.seg.SegError } {
+    let path = dir.join("joined.seg")?
+    let st = olly.seg.join_segments(path, signal, 7, w.segs.view_linear()[..n], olly.seg.Gate.new(), [])?
+    let s = olly.seg.Segment.open(path)?
+    let rows: u64 = 0
+    for x in w.segs.view_linear()[..n] { rows += x.with { f => f.rows() } }
+    assert s.rows() == rows && st.rows == rows && s.file_bytes == st.file_bytes
+    let old = std.mem.replace(mut w.segs, Vec.new_linear())
+    w.segs.push_linear(std.sync.Shared.new(move s))
+    let k: u64 = 0
+    for x in move old {
+        if k < n { std.sync.Shared.release_with(move x) { move f => f.close() } } else { w.segs.push_linear(move x) }
+        k += 1
+    }
 }
 
 /// Cuts the records into runs and gives each run to a random batch or segment, so sources overlap in time. Every
@@ -116,6 +133,16 @@ priv fn accept_estimates(q: olly.core.Query, want: olly.core.GroupsResult, mut g
     }
 }
 
+/// Whether the JSON of a count is the one that its groups give. Other aggregates may differ in the last digit from run to run.
+priv fn same_json(q: olly.core.Query, pats: olly.api.Patterns, w: World, ctl: Ctl, got: olly.core.GroupsResult) -> bool needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+    if q.aggs.any({ a => !(a.func is .Count) }) { return true }
+    let want = std.bytes.Bytes.new()
+    olly.api.groups_to_json(got.clone(), mut want)
+    let out = std.bytes.Bytes.new()
+    run_groups_json(q, pats, w.segs.view_linear(), ctl, mut out)?
+    out.view_of().eq(want)
+}
+
 /// Runs `q` on the engine and the oracle. Prints the query when they differ (`--show-output`, not in release).
 priv fn agrees(q: olly.core.Query, recs: [olly.core.Record], w: World, cutoff_ts: i64) -> bool needs { std.sys.Fs, std.tasks.Tasks, Stop } {
     let ctl = Ctl { cutoff_ts }
@@ -126,6 +153,7 @@ priv fn agrees(q: olly.core.Query, recs: [olly.core.Record], w: World, cutoff_ts
         } else {
             let want = olly.oracle.run_groups(recs, q, cutoff_ts)?
             let got = run_groups(q, pats, w.segs.view_linear(), ctl)?
+            if !same_json(q, pats, w, ctl, got)? { return false }
             accept_estimates(q, want, mut got)
             olly.oracle.same_groups(q, recs.len(), got, want)
         }

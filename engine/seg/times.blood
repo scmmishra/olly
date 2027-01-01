@@ -9,14 +9,8 @@ namespace olly.seg
 //   scale is a power of ten (0, 3, 6 or 9) that divides the nanoseconds after the second of every row. They are
 //   stored divided by it. The first row of a second and every row FRAME_ROWS * i hold all of them, the others
 //   the step from the row before.
-//
-// Minutes chunk: first minute: i64, m: u32, ints(m * runs) of the rows of every run in every minute, minute by
-// minute. It answers counts over time from the footer. A row group that spans many minutes has none.
 
 priv const SECOND: i64 = 1_000_000_000
-priv const MINUTE: i64 = 60_000_000_000
-/// Most counts of a Minutes chunk.
-priv const MAX_MINUTES: u64 = 2048
 
 priv struct TimeHead {
     factor: u64
@@ -198,59 +192,4 @@ priv fn time_bounds(mut z: Lazy, rows: u64, at: [i64], mut out: Vec<u64>) fails 
         }
         out.push(r)
     }
-}
-
-// ---- counts per minute ----
-
-/// Writes the Minutes chunk of ascending times. `run_of` has the run of every rank. False when it would be large.
-priv fn put_minutes(mut out: Vec<u8>, ts: [i64], run_of: [u32], runs: u64) -> bool {
-    let first = floor_div(ts[0], MINUTE)
-    let last = floor_div(ts[ts.len() - 1], MINUTE)
-    if (last - first).to_u64() >= MAX_MINUTES / runs { return false }
-    let n = (last - first).to_u64() + 1
-    let counts: Vec<u64> = Vec.filled(n * runs, 0u64)
-    for i in 0..ts.len() { counts[(floor_div(ts[i], MINUTE) - first).to_u64() * runs + run_of[i].to_u64()] += 1 }
-    out.push_u64_le(first.to_u64())
-    out.push_u32_le(n.to_u32())
-    put_ints(mut out, counts, mut [])
-    true
-}
-
-/// Rows of every run in every minute.
-pub struct Minutes {
-    /// Start of the first minute.
-    pub first: i64 = 0
-    pub count: u64 = 0
-    /// Run `r` in minute `m` at `m * runs + r`.
-    pub rows: Vec<u32> = []
-}
-
-/// Fills `out` from the footer. False when the row group has no counts per minute.
-pub fn Segment.read_minutes(s: Segment, rg: u64, mut sc: Scratch, mut out: Minutes) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    let rows = rows_of(s, rg)?
-    if s.batch is .Some(p) {
-        let .Some(m) = p.minutes else { return false }
-        out.first = m.first
-        out.count = m.count
-        out.rows.clear()
-        out.rows.append_copy(m.rows)
-        return true
-    }
-    let .Some(c) = s.chunk(rg, C_MINUTES) else { return false }
-    if c.enc != Enc.Minutes { fail damaged(s, rg, C_MINUTES, "wrong encoding") }
-    decode_minutes(load(s, c, mut sc)?, rows, s.meta.groups[rg].runs.len(), mut out)?
-    true
-}
-
-@overflow(wrap)
-priv fn decode_minutes(d: [u8], rows: u64, runs: u64, mut out: Minutes) fails { SegError } {
-    let at: u64 = 0
-    out.first = take_u64(d, mut at)?.to_i64() * MINUTE
-    out.count = take_u32(d, mut at)?
-    if out.count == 0 || out.count * runs > MAX_MINUTES { fail bad("impossible number of minutes") }
-    get_u32s(d, mut at, out.count * runs, rows, mut out.rows)?
-    done(d, at)?
-    let sum: u64 = 0
-    for n in out.rows { sum += n.to_u64() }
-    if sum != rows { fail bad("minutes do not match the rows") }
 }

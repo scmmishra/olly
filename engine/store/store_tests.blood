@@ -109,7 +109,7 @@ test "a generation that spans hours gets one segment per hour when files expire,
         assert Store.stats().segments == 8
         let s = Store.snapshot(LOGS)
         let spans: u64 = 0
-        for x in s.segs.view_linear() { if x.with({ g => g.seg.meta.max_ts - g.seg.meta.min_ts < HOUR }) { spans += 1 } }
+        for x in s.segs.view_linear() { if x.with({ g => g.meta.max_ts - g.meta.min_ts < HOUR }) { spans += 1 } }
         s.release()
         assert spans == 7
     }

@@ -13,37 +13,68 @@ pub const MAX_GROUPS: u64 = 1_000_000
 
 /// Runs an aggregation query. `pats` holds the compiled `q.patterns`.
 /// Segments of another signal are skipped.
-pub fn run_groups(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> olly.core.GroupsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+pub fn run_groups(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>], ctl: Ctl) -> olly.core.GroupsResult needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     run_groups_stats(q, pats, segs, ctl)?.0
 }
 
 /// `run_groups`, plus what it read.
-pub fn run_groups_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], ctl: Ctl) -> (olly.core.GroupsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+pub fn run_groups_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>], ctl: Ctl) -> (olly.core.GroupsResult, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+    let (found, stats) = aggregate(q, pats, segs, ctl)?
+    match move found {
+        .Grid { plan, grid } => (grid_result(q, plan, grid), stats)
+        .Table(groups) => (groups, stats)
+    }
+}
+
+/// `run_groups` that appends the result to `out` as JSON, see `olly.api.groups_to_json`. A grid needs no value per group for that.
+pub fn run_groups_json(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>], ctl: Ctl, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+    match move aggregate(q, pats, segs, ctl)?.0 {
+        .Grid { plan, grid } => grid_json(q, plan, grid, mut out)
+        .Table(groups) => olly.api.groups_to_json(move groups, mut out)
+    }
+}
+
+/// The result of an aggregation.
+priv enum Aggregated {
+    Grid { plan: GridPlan, grid: Grid }
+    Table(olly.core.GroupsResult)
+}
+
+priv fn aggregate(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>], ctl: Ctl) -> (Aggregated, ScanStats) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     check_filter(q, q.filter)?
     check_aggs(q)?
     let g = guard_of(q, ctl)
     check_limits(g)?
     let t = span_of(q, ctl)
     let f = arrange(q.filter)
-    let (units, opened) = plan_units(planner(q, f, pats, segs, t))?
+    let p = planner(q, f, pats, segs, t)
     let plan = agg_plan(q)
+    let srcs = segments_in_range(p)
+    let units: Vec<Unit> = []
+    let counts = CountPlan {}
+    if on_tables(q, plan) {
+        counts = plan_counts(p, srcs)
+        units = scan_units(p, counts.scans)
+    } else {
+        open_segments(p, srcs, mut units)?
+    }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let scanned: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let pool: std.sync.Mutex<Option<Partial>> = std.sync.Mutex.new(Option<Partial>.None)
-    let grid = grid_plan(q, plan, units, t)
-    let job = GroupJob { q, f, pats, segs, units, t, g, plan, grid }
-    let ended = std.tasks.par_map_dynamic(worker_ids(units.len()), 1) { _ => try group_worker(job, pool, next, scanned) }
+    let grid = grid_plan(p, plan, srcs)
+    let job = GroupJob { q, f, pats, segs, tables: counts.tables, units, g, plan, grid }
+    let ended = std.tasks.par_map_dynamic(worker_ids(counts.cells / TASK_CELLS + 1 + units.len()), 1) { _ => try group_worker(job, pool, next, scanned) }
     let merged = std.sync.Mutex.into_inner(move pool)
     for r in move ended { r? }
     check_limits(g)?
     let all = merged ?? new_partial(plan)
-    let stats = ScanStats { opened, planned: units.len(), scanned: scanned.load(.Relaxed) }
+    let stats = ScanStats { opened: srcs.len(), planned: units.len(), scanned: scanned.load(.Relaxed) }
     if grid is .Some(p) && all.keys.len() == 0 {
         let n = grid_groups(all.grid)
         if n > MAX_GROUPS { fail olly.core.QueryError.MemoryExceeded }
         track(g, 0, all.grid.keys.data.len() * p.buckets + n * GROUP_BYTES)
         check_memory(g)?
-        return (grid_result(q, p, all.grid), stats)
+        return (Aggregated.Grid { plan: p, grid: std.mem.replace(mut all.grid, Grid { keys: key_table(plan.seed) }) }, stats)
     }
     if grid is .Some(p) {
         let cells = std.mem.replace(mut all.grid, Grid { keys: key_table(plan.seed) })
@@ -55,7 +86,7 @@ pub fn run_groups_stats(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.
     fit_states(plan, mut all)
     track(g, 0, result_bytes(q, all))
     check_memory(g)?
-    (finish(q, plan, move all), stats)
+    (Aggregated.Table(finish(q, plan, move all)), stats)
 }
 
 priv fn check_aggs(q: olly.core.Query) fails { olly.core.QueryError } {
@@ -77,13 +108,17 @@ priv struct GroupJob {
     q: view olly.core.Query
     f: view olly.core.Filter
     pats: view olly.api.Patterns
-    segs: [std.sync.Shared<olly.seg.SegFile>]
+    segs: [std.sync.Shared<olly.seg.Segment>]
+    /// The work: first the tables, then the units.
+    tables: [TableUse]
     units: [Unit]
-    t: Span
     g: view Guard
     plan: view AggPlan
     grid: Option<GridPlan>
 }
+
+/// Cells of count tables that are worth a worker.
+priv const TASK_CELLS: u64 = 262_144
 
 /// Rough size of one group of a grid in the result.
 priv const GROUP_BYTES: u64 = 128
@@ -104,6 +139,7 @@ priv struct GroupScan {
     table: Vec<u32> = []
     numbers: Numbering
     texts: KeyTable
+    known: KnownKeys
     key: Vec<u8> = []
     /// See `run_keys`.
     run_keys: Vec<Vec<u8>> = []
@@ -114,7 +150,7 @@ priv struct GroupScan {
     stretches: Vec<Stretch> = []
 }
 
-priv fn group_worker(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: std.sync.Atomic<u64>, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+priv fn group_worker(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: std.sync.Atomic<u64>, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     let r = try {
         let t = scan_groups(j, pool, next, scanned)?
         combine(j, pool, move t)?
@@ -124,21 +160,29 @@ priv fn group_worker(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: s
 }
 
 /// Takes units until none is left. Returns the groups that did not go to `pool`.
-priv fn scan_groups(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: std.sync.Atomic<u64>, scanned: std.sync.Atomic<u64>) -> Partial needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
-    let w = GroupScan { s: new_scan(), numbers: Numbering {}, texts: key_table(j.plan.seed) }
+priv fn scan_groups(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: std.sync.Atomic<u64>, scanned: std.sync.Atomic<u64>) -> Partial needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
+    let w = GroupScan { s: new_scan(), numbers: Numbering {}, texts: key_table(j.plan.seed), known: KnownKeys { texts: key_table(j.plan.seed) } }
     for _ in j.q.group_by { w.codes.push([]) }
     let t = new_partial(j.plan)
     let held: u64 = 0
     defer track(j.g, held, 0)
     while !halted(j.g) {
         let i = next.fetch_add(1, .Relaxed)
-        if i >= j.units.len() { break }
-        group_unit(j, j.units[i], mut w, mut t, scanned)?
+        if i >= j.tables.len() + j.units.len() { break }
+        if i < j.tables.len() {
+            let x = j.tables[i]
+            (j.segs[x.src].with { s => try add_table(j, x, s.meta.counts, mut w, mut t) })?
+        } else {
+            group_unit(j, j.units[i - j.tables.len()], mut w, mut t, scanned)?
+        }
         let now = buffer_bytes(w)
         track(j.g, held, now)
         held = now
         report(j.g, mut t)?
-        if groups_held(j.g) > MAX_GROUPS { combine(j, pool, std.mem.replace(mut t, new_partial(j.plan)))? }
+        if groups_held(j.g) > MAX_GROUPS {
+            combine(j, pool, std.mem.replace(mut t, new_partial(j.plan)))?
+            forget_keys(mut w.known)
+        }
     }
     if j.grid is .Some(p) {
         table_to_grid(p, j.plan, mut t)
@@ -149,7 +193,7 @@ priv fn scan_groups(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: st
 
 /// Rough size of the buffers of one worker.
 priv fn buffer_bytes(w: GroupScan) -> u64 {
-    scan_bytes(w.s) + w.texts.bytes() + (w.rows.len() * (3 + w.codes.len()) + w.table.len()) * 4
+    scan_bytes(w.s) + w.texts.bytes() + w.known.texts.bytes() + (w.rows.len() * (3 + w.codes.len()) + w.table.len()) * 4
 }
 
 /// Counts what `t` holds against the limits.
@@ -207,21 +251,21 @@ priv fn merge_two(j: GroupJob, move into: Partial, move from: Partial) -> Partia
     into
 }
 
-priv fn group_unit(j: GroupJob, u: Unit, mut w: GroupScan, mut t: Partial, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, Stop } fails { olly.core.QueryError } {
+priv fn group_unit(j: GroupJob, u: Unit, mut w: GroupScan, mut t: Partial, scanned: std.sync.Atomic<u64>) needs { std.sys.Fs, std.tasks.Tasks, Stop } fails { olly.core.QueryError } {
     check_limits(j.g)?
     let _ = scanned.fetch_add(1, .Relaxed)
-    (j.segs[u.src.to_u64()].with { f => try add_group(j, u, f.seg, mut w, mut t) })?
+    (j.segs[u.src.to_u64()].with { f => try add_group(j, u, f, mut w, mut t) })?
 }
 
 // ---- row groups, column by column ----
 
-priv fn add_group(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, mut t: Partial) needs { std.sys.Fs } fails { olly.core.QueryError } {
+priv fn add_group(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, mut t: Partial) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     next_group(mut w.s)
     let only_rows = j.q.group_by.len() == 0 && !j.plan.wants.any({ x => x.kind != S_ROWS })
     if u.known == UNKNOWN && add_runs(j, u, seg, mut w, mut t)? { return }
     let n = u.known.to_u64()
-    if u.known == UNKNOWN || !only_rows || !covers(j.t, u.min_ts, u.max_ts) {
-        select_rows(j.f, j.q, j.pats, seg, u, j.t, mut w.s, mut w.sel)?
+    if u.known == UNKNOWN || !only_rows || !covers(u.t, u.min_ts, u.max_ts) {
+        select_rows(j.f, j.q, j.pats, seg, u, mut w.s, mut w.sel)?
         n = count_bits(w.sel)
     }
     if n == 0 { return }

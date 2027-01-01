@@ -52,21 +52,22 @@ priv struct Scan {
     /// Values per run of the last column that was read that way.
     run_str: olly.seg.StrCol
     /// Run of every rank. Empty when the row group has one run.
-    order: Vec<u8> = []
-    minutes: olly.seg.Minutes
+    order: Vec<u16> = []
     numbers: olly.seg.NumberCol
     /// Values of a dictionary column and their numbers of rows.
     dict: olly.core.StrList
     dict_counts: Vec<u32> = []
     /// The class of every template of the row group for the only search of a body in the query, and `NO_ROW` for
-    /// a missing body. The text index gives it. Empty when it is not known.
+    /// a missing body. The template index gives it. Empty when it is not known.
     cls: Vec<u8> = []
+    /// Bit `i`: a variable of the row group may hold piece `i` of that search.
+    live: u32 = ALL_LIVE
 }
 
 priv fn new_scan() -> Scan {
     let body = olly.seg.BodyCol.new()
     body.is_template = true
-    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body, run_str: olly.seg.StrCol.new(), minutes: olly.seg.Minutes {}, numbers: olly.seg.NumberCol {}, dict: olly.core.StrList.new() }
+    Scan { sc: olly.seg.Scratch.new(), trace: olly.seg.TraceCol {}, body, run_str: olly.seg.StrCol.new(), numbers: olly.seg.NumberCol {}, dict: olly.core.StrList.new() }
 }
 
 /// Forgets the columns of the last row group and keeps the buffers.
@@ -84,7 +85,7 @@ priv fn next_group(mut s: Scan) {
 
 /// Rough size of the decoded columns, spare buffers included.
 priv fn scan_bytes(s: Scan) -> u64 {
-    let n = s.bytes.len() + s.order.len() + s.trace.dict.len() + s.trace.ids.len() * 4
+    let n = s.bytes.len() + s.order.len() * 2 + s.trace.dict.len() + s.trace.ids.len() * 4
     n += list_bytes(s.body.templates) + list_bytes(s.body.vars) + (s.body.ids.len() + s.body.first_var.len()) * 4
     for c in s.ints { n += (c.data.vals.len() + c.data.present.len()) * 8 }
     for c in s.floats { n += (c.data.vals.len() + c.data.present.len()) * 8 }
@@ -168,17 +169,38 @@ priv fn need_bool(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 
 
 /// Any string column, and the body of a row group that does not use templates.
 priv fn need_str(mut s: Scan, seg: olly.seg.Segment, rg: u64, col: u32) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+    let at = str_slot(mut s, col)
+    if at == s.n_strs {
+        seg.read_str(rg, col, mut s.sc, mut s.strs[at].data) catch {
+            std.sys.IoError { path, kind } => fail io_error(path, kind)
+            olly.seg.SegError { msg } => fail damaged(msg)
+        }
+        s.n_strs = at + 1
+    }
+    at
+}
+
+/// `need_str` for a body of which all rows are wanted. It expands a large one on several threads.
+priv fn need_text(mut s: Scan, seg: olly.seg.Segment, rg: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let at = str_slot(mut s, olly.seg.C_BODY)
+    if at == s.n_strs {
+        seg.read_text(rg, mut s.sc, mut s.strs[at].data) catch {
+            std.sys.IoError { path, kind } => fail io_error(path, kind)
+            olly.seg.SegError { msg } => fail damaged(msg)
+        }
+        s.n_strs = at + 1
+    }
+    at
+}
+
+/// The slot of a string column. It is `s.n_strs` when the column is not read yet.
+priv fn str_slot(mut s: Scan, col: u32) -> u64 {
     for i in 0..s.n_strs {
         if s.strs[i].col == col { return i }
     }
     let at = s.n_strs
     if at == s.strs.len() { s.strs.push(StrSlot { col, data: olly.seg.StrCol.new() }) }
     s.strs[at].col = col
-    seg.read_str(rg, col, mut s.sc, mut s.strs[at].data) catch {
-        std.sys.IoError { path, kind } => fail io_error(path, kind)
-        olly.seg.SegError { msg } => fail damaged(msg)
-    }
-    s.n_strs = at + 1
     at
 }
 

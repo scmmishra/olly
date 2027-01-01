@@ -1,7 +1,7 @@
 namespace olly.seg
 
-// A batch in memory as a segment with one row group. Its footer, text index and trace index are made of the
-// rows, so that a query prunes, counts and reads a batch in the way it does a row group of a file.
+// A batch in memory as a segment with one row group. Its footer and the keys of its indexes are made of the rows,
+// so that a query prunes, counts and reads a batch in the way it does a row group of a file.
 //
 // The rows of a batch lie in rank order. Its runs are the kinds of the rows (see `olly.core.Kind`): they do not
 // lie side by side, so `RowGroup.mixed` is set. Chunks have the encoding `Batch` and hold no bytes.
@@ -11,9 +11,8 @@ pub struct NewBatch {
     pub rows: olly.core.RowBuf
     priv meta: Meta
     priv cols: Vec<BatchCol>
-    priv minutes: Option<Minutes>
-    priv trace: TraceIndex
-    priv text: TextIndex
+    priv trace: Vec<u32>
+    priv body: Vec<u32>
 }
 
 /// The rows of a segment that is a batch.
@@ -21,8 +20,10 @@ priv struct BatchPart {
     rows: Shared<olly.core.RowBuf>
     /// Where the values of attribute column `C_ATTRS + i` are.
     cols: Vec<BatchCol>
-    /// Counts per kind and minute, when there are few.
-    minutes: Option<Minutes>
+    /// Keys of the trace ids, see `trace_keys`.
+    trace: Vec<u32>
+    /// Keys of its bodies, see textindex.blood.
+    body: Vec<u32>
 }
 
 /// Indexes in `RowBuf.cols` and `RowBuf.group_cols`, NOWHERE for none.
@@ -41,43 +42,40 @@ pub fn NewBatch.of(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> New
     let cols: Vec<BatchCol> = []
     let attrs: Vec<Column> = []
     add_attr_chunks(rows, mut cols, mut attrs, mut g)
-    let runs = g.runs.len()
-    let minutes = count_minutes(rows, runs)
-    let trace = index_new()
-    index_add(mut trace, trace_filter(distinct_ids(rows.trace)))
-    let text = text_indexer_new()
-    let uses: Vec<u64> = Vec.filled(rows.templates.len() + 1, 0u64)
-    for e in rows.template_ids { uses[e.to_u64()] += 1 }
-    uses.truncate(rows.templates.len())
-    text_index_add(mut text, .Some(text_part(mut text_scratch_new(), rows.templates, uses, rows.vars)))
+    let counter = counter_new()
+    add_part(mut counter, count_kinds(rows))
+    let counts = finish_counts(counter, rows.byte_len())
+    let trace = trace_keys(distinct_ids(rows.trace))
+    let part = body_part(mut text_scratch_new(), rows.templates, rows.vars, false)
+    g.longest_hex = part.longest_hex
+    g.word_vars = part.word_vars
     let meta = Meta {
         signal, gen: 0, rows: n, min_ts: rows.min_ts, max_ts: rows.max_ts, min_seq: 0, max_seq: n - 1, attrs, groups: [move g]
-        trace_index_len: 0, trace_index_off: 0, trace_index_sum: 0, text_index: NO_BLOB
+        trace: no_index(), body: no_index(), templates: NO_BLOB, counts
     }
-    NewBatch { rows, meta, cols, minutes, trace, text: text.index }
+    NewBatch { rows, meta, cols, trace, body: part.keys }
 }
 
 /// Bytes of memory that the batch takes, summaries included.
 pub fn NewBatch.bytes(b: NewBatch) -> u64 {
-    let n = b.rows.byte_len() + b.text.bytes() + (b.trace.words.len() + b.trace.starts.len()) * 8 + b.cols.len() * std.mem.size_of<BatchCol>()
-    n += std.mem.size_of<SegFile>() + b.meta.attrs.len() * std.mem.size_of<Column>()
+    let n = b.rows.byte_len() + (b.trace.len() + b.body.len()) * 4 + b.cols.len() * std.mem.size_of<BatchCol>()
+    n += std.mem.size_of<Segment>() + b.meta.attrs.len() * std.mem.size_of<Column>()
     for a in b.meta.attrs { n += a.key.len() }
     for g in b.meta.groups {
         n += g.cols.len() * 4 + g.runs.len() * 4
         for c in g.chunks { n += std.mem.size_of<Chunk>() + c.value.len() }
     }
-    if b.minutes is .Some(m) { n += m.rows.len() * 4 }
+    n += b.meta.counts.bytes()
     n
 }
 
 /// Gives the rows the sequence numbers from `base_seq` on.
-pub fn NewBatch.number(move b: NewBatch, base_seq: u64) -> SegFile {
-    let NewBatch { rows, meta, cols, minutes, trace, text } = move b
+pub fn NewBatch.number(move b: NewBatch, base_seq: u64) -> Segment {
+    let NewBatch { rows, meta, cols, trace, body } = move b
     rows.base_seq = base_seq
     meta.min_seq = base_seq
     meta.max_seq += base_seq
-    let seg = Segment { path: "", file_bytes: 0, id: 0, meta, fd: .None, batch: .Some(BatchPart { rows: Shared.new(move rows), cols, minutes }) }
-    SegFile { seg, trace: std.sync.Mutex.new(Option<TraceIndex>.Some(trace)), text: std.sync.Mutex.new(Option<TextIndex>.Some(text)) }
+    Segment { path: "", file_bytes: 0, id: 0, meta, fd: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64), batch: .Some(BatchPart { rows: Shared.new(move rows), cols, trace, body }) }
 }
 
 /// A handle to the rows of a batch, or `.None` for a segment file.
@@ -242,24 +240,25 @@ priv fn col_range(c: olly.core.AttrCol) -> (u64, u64) {
     }
 }
 
-/// `ts` counted by kind and minute, like the Minutes chunk of a file. `.None` when that takes much room.
-priv fn count_minutes(b: olly.core.RowBuf, runs: u64) -> Option<Minutes> {
-    let first = floor_div(b.min_ts, MINUTE)
-    let last = floor_div(b.max_ts, MINUTE)
-    let span = (last - first).to_u64()
-    if span >= MAX_MINUTES / runs { return .None }
-    let m = Minutes { first: first * MINUTE, count: span + 1, rows: Vec.filled((span + 1) * runs, 0u32) }
-    // Rows lie in time order, so the minute seldom changes.
-    let at: u64 = 0
-    let end = first
-    for i in 0..b.len() {
-        if i == 0 || b.ts[i] - m.first >= MINUTE * (end - first + 1) {
-            end = floor_div(b.ts[i], MINUTE)
-            at = (end - first).to_u64() * runs
+/// The rows by kind and minute. With too many kinds the key of every row is made.
+priv fn count_kinds(b: olly.core.RowBuf) -> CountPart {
+    let key: Vec<u8> = []
+    if b.kinds.len() > 0 {
+        let keys = olly.core.StrList.new()
+        for k in b.kinds {
+            put_run_key(b.service.list.entry(k.service.to_u64()), b.name.list.entry(k.name.to_u64()), k.num1, mut key)
+            olly.core.list_push(mut keys, key)
         }
-        m.rows[at + (if runs == 1 { 0 } else { b.kind_of[i].to_u64() })] += 1
+        return CountPart { keys, cells: count_cells(b.ts, b.kinds.len()) { i => b.kind_of[i].to_u32() } }
     }
-    .Some(m)
+    let t = olly.core.interner_new()
+    let ids: Vec<u32> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        put_run_key(b.service.get(i), b.name.get(i), if b.num1.len() == 0 { 0 } else { b.num1[i] }, mut key)
+        ids.push(olly.core.intern(mut t, key).to_u32())
+    }
+    let cells = count_cells(b.ts, t.list.len()) { i => ids[i] }
+    CountPart { keys: t.list, cells }
 }
 
 /// The different ids among 16-byte ids. One may come twice when others lie between.

@@ -1,13 +1,18 @@
 namespace olly.store
 
-// Merging small segments. A flush writes one segment per hour when files expire, so a store with retention gets many
-// small files. A merge takes neighbours in time of one signal and writes one file with their rows.
+// Merging segments. A flush writes one segment per signal, or one per hour when files expire, so a store gets many of them. A merge
+// takes neighbours in time of one signal and writes one file with their rows. There are two kinds:
 //
-// What is merged: at least MIN_INPUTS files with at most half of `Config.compact_rows` rows each, while the result
-// has at most `compact_rows` rows. So a large file is never rewritten, and a row is rewritten about
-// log(compact_rows / rows of a flushed file) times to the base MIN_INPUTS. With a TTL the result spans at most
-// an hour, because a file goes only when its newest row has expired. Until then queries hide the expired rows.
-// With a disk ceiling the result takes at most a sixteenth of it, because eviction deletes whole files.
+//   rewrite  for results of at most `rewrite_rows` rows, an eighth of `Config.compact_rows`. It reads the rows and writes them again, so
+//            that small row groups become full ones. It needs at least MIN_INPUTS files.
+//   join     for results of up to `compact_rows` rows and MAX_GROUPS row groups. It copies the chunks and merges only what describes
+//            them (seg/join.blood).
+//
+// An input has at most half of the rows that the result may have. A join waits until its result has more than half of `compact_rows`, so
+// that a row is joined once and never again. It waits no longer when no later file can come in between, because a limit stopped it,
+// or when no rows are in memory. Then MIN_INPUTS files are enough.
+// With a TTL the result spans at most an hour, because a file goes only when its newest row has expired. Until then queries hide the
+// expired rows. With a disk ceiling the result takes at most a sixteenth of it, because eviction deletes whole files.
 //
 // Why no row is lost or doubled:
 //   1. The new file is written and synced under a temporary name. A crash up to here leaves the inputs, and a
@@ -27,8 +32,10 @@ namespace olly.store
 priv const MIN_INPUTS: u64 = 4
 /// Most files of one merge.
 priv const MAX_INPUTS: u64 = 64
-/// Memory that a merge takes per row, about.
-priv const COMPACT_ROW_BYTES: u64 = 500
+/// Memory that a rewrite takes per row, about.
+priv const REWRITE_ROW_BYTES: u64 = 500
+/// Most row groups of a joined segment, so that a byte holds the number of one in the indexes.
+priv const MAX_GROUPS: u64 = 256
 /// Pause after a merge that failed.
 priv const COMPACT_PAUSE_NS: u64 = 60_000_000_000
 
@@ -39,44 +46,54 @@ priv struct Merge {
     rows: u64
 }
 
-/// Most rows of a merged segment. A merge takes at most half of the memory that ingest may use.
-priv fn merge_rows(core: Core) -> u64 { std.num.min(core.cfg.compact_rows, core.cfg.max_memory_bytes / 2 / COMPACT_ROW_BYTES) }
+/// Most rows of a rewritten segment. A rewrite takes at most half of the memory that ingest may use.
+priv fn rewrite_rows(core: Core) -> u64 { std.num.min(core.cfg.compact_rows / 8, core.cfg.max_memory_bytes / 2 / REWRITE_ROW_BYTES) }
 
 priv fn compaction_is_due(core: Core) -> bool { core.view.with { v => find_inputs(core, v).len() > 0 } }
 
 /// Indexes of segments to merge, neighbours in time. Empty when there is nothing to do.
 priv fn find_inputs(core: Core, v: View) -> Vec<u64> {
-    let max_rows = merge_rows(core)
-    let max_bytes = if core.cfg.max_disk_bytes > 0 { core.cfg.max_disk_bytes / 16 } else { std.u64.MAX }
-    let max_span = if core.cfg.ttl_ns > 0 { HOUR_NS.to_u64() } else { std.u64.MAX }
-    if max_rows == 0 { return [] }
     for k in 0..olly.core.SIGNAL_COUNT {
-        let signal = olly.core.Signal.from_index(k)
-        let small: Vec<u64> = []
-        for i in 0..v.segs.len_linear() { if v.segs[i].signal == signal && v.segs[i].rows <= max_rows / 2 { small.push(i) } }
-        small.sort_by { a, b => v.segs[a].min_ts.cmp(v.segs[b].min_ts) }
-        let from: u64 = 0
-        while from + MIN_INPUTS <= small.len() {
-            let to = from
-            let rows: u64 = 0
-            let bytes: u64 = 0
-            let newest = std.i64.MIN
-            while to < small.len() && to - from < MAX_INPUTS {
-                let s = small[to]
-                rows += v.segs[s].rows
-                bytes += v.segs[s].bytes
-                newest = std.num.max(newest, v.segs[s].max_ts)
-                if rows > max_rows || bytes > max_bytes || newest.wrapping_sub(v.segs[small[from]].min_ts).to_u64() > max_span { break }
-                to += 1
-            }
-            if to - from >= MIN_INPUTS { return small[from..to].to_vec() }
-            from += 1
+        for join in [false, true] {
+            let found = find_run_of(core, v, olly.core.Signal.from_index(k), join)
+            if found.len() > 0 { return found }
         }
     }
     []
 }
 
-/// Merges some small segments, when no flush waits and no other caller does it. Returns how many.
+/// Segments of one signal for a join, or for a rewrite.
+priv fn find_run_of(core: Core, v: View, signal: olly.core.Signal, join: bool) -> Vec<u64> {
+    let max_rows = if join { core.cfg.compact_rows } else { rewrite_rows(core) }
+    let max_bytes = if core.cfg.max_disk_bytes > 0 { core.cfg.max_disk_bytes / 16 } else { std.u64.MAX }
+    let max_span = if core.cfg.ttl_ns > 0 { HOUR_NS.to_u64() } else { std.u64.MAX }
+    let small: Vec<u64> = []
+    for i in 0..v.segs.len_linear() { if v.segs[i].signal == signal && v.segs[i].rows <= max_rows / 2 { small.push(i) } }
+    small.sort_by { a, b => v.segs[a].min_ts.cmp(v.segs[b].min_ts) }
+    for from in 0..small.len() {
+        let to = from
+        let rows: u64 = 0
+        let bytes: u64 = 0
+        let groups: u64 = 0
+        let newest = std.i64.MIN
+        while to < small.len() && to - from < MAX_INPUTS {
+            let s = small[to]
+            bytes += v.segs[s].bytes
+            groups += v.segs[s].groups
+            newest = std.num.max(newest, v.segs[s].max_ts)
+            if rows + v.segs[s].rows > max_rows || bytes > max_bytes || (join && groups > MAX_GROUPS) { break }
+            if newest.wrapping_sub(v.segs[small[from]].min_ts).to_u64() > max_span { break }
+            rows += v.segs[s].rows
+            to += 1
+        }
+        let n = to - from
+        let ready = !join || to < small.len() || v.active.rows == 0
+        if (n >= MIN_INPUTS && ready) || (join && n >= 2 && rows > max_rows / 2) { return small[from..to].to_vec() }
+    }
+    []
+}
+
+/// Merges some segments, when no flush waits and no other caller does it. Returns how many.
 priv fn compact(core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if core.cfg.compact_rows == 0 || std.sys.Clock.now() < core.compact_after.load(.SeqCst) || core.compacting.swap(true, .SeqCst) { return 0 }
     let r = try run_merge(core)
@@ -102,13 +119,17 @@ priv fn run_merge(core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.task
         // A full store has no room for a second copy, nor for the memory.
         let used = view_mem_bytes(v)
         let bytes: u64 = 0
-        for s in inputs.view_linear() { bytes += s.bytes }
+        let need = if rows <= rewrite_rows(core) { rows * REWRITE_ROW_BYTES } else { olly.seg.JOIN_BYTES }
+        for s in inputs.view_linear() {
+            bytes += s.bytes
+            if rows > rewrite_rows(core) { need += s.seg.with { f => f.join_bytes() } }
+        }
         let disk = v.wal_bytes + v.seg_bytes + bytes
-        if used + rows * COMPACT_ROW_BYTES > core.cfg.max_memory_bytes || (core.cfg.max_disk_bytes > 0 && disk > core.cfg.max_disk_bytes) {
+        if used + need > core.cfg.max_memory_bytes || (core.cfg.max_disk_bytes > 0 && disk > core.cfg.max_disk_bytes) {
             livesegs_release(move inputs)
             return .None
         }
-        core.compact_bytes.store(rows * COMPACT_ROW_BYTES, .SeqCst)
+        core.compact_bytes.store(need, .SeqCst)
         .Some(Merge { signal: v.segs[which[0]].signal, inputs: move inputs, rows })
     }
     let .Some(m) = move found else { return 0 }
@@ -119,7 +140,7 @@ priv fn run_merge(core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.task
 }
 
 priv fn liveseg_share(s: LiveSeg) -> LiveSeg {
-    LiveSeg { signal: s.signal, path: s.path.clone(), gen: s.gen, part: s.part, rows: s.rows, bytes: s.bytes, min_ts: s.min_ts, max_ts: s.max_ts, seg: s.seg.share() }
+    LiveSeg { signal: s.signal, path: s.path.clone(), gen: s.gen, part: s.part, rows: s.rows, groups: s.groups, bytes: s.bytes, min_ts: s.min_ts, max_ts: s.max_ts, seg: s.seg.share() }
 }
 
 /// Writes the new file and puts it in the place of the inputs. Returns the number of inputs, or 0 when one of them
@@ -132,10 +153,8 @@ priv fn merge_segments(core: Core, m: Merge) -> u64 needs { std.sys.Fs, std.task
         gen = std.num.max(gen, s.gen)
     }
     let tmp = std.path.join(core.seg_dir, "${m.signal.name()}-merge$TMP_SUFFIX")
-    let bufs = read_inputs(core, m)?
     let replaces = [file_id(s) for s in m.inputs.view_linear()]
-    let wrote = try olly.seg.write_segment_with(tmp, m.signal, gen, bufs.view_linear(), std.i64.MIN, std.i64.MAX, olly.seg.WriteOptions { replaces })
-    bufs.drain_with { move b => b.release() }
+    let wrote = if m.rows <= rewrite_rows(core) { try rewrite(core, m, gen, tmp, replaces) } else { try join(core, m, gen, tmp, replaces) }
     let ok = wrote is .Ok(st) && st.rows == m.rows
     let done: Result<u64, std.sys.IoError> = if ok { core.maint.with { mut t => try commit_merge(core, mut t, m, gen, tmp) } } else { .Ok(0) }
     if !(done is .Ok(n) && n > 0) { std.sys.Fs.remove(tmp) ?? () }
@@ -144,12 +163,36 @@ priv fn merge_segments(core: Core, m: Merge) -> u64 needs { std.sys.Fs, std.task
     done?
 }
 
+/// Writes the rows of all inputs to new row groups.
+priv fn rewrite(core: Core, m: Merge, gen: u64, tmp: str, move replaces: Vec<olly.seg.FileId>) -> olly.seg.WriteStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let bufs = read_inputs(core, m)?
+    let wrote = try olly.seg.write_segment_with(tmp, m.signal, gen, bufs.view_linear(), std.i64.MIN, std.i64.MAX, core.gate, olly.seg.WriteOptions { replaces })
+    bufs.drain_with { move b => b.release() }
+    wrote?
+}
+
+/// Copies the row groups of all inputs.
+priv fn join(core: Core, m: Merge, gen: u64, tmp: str, replaces: Vec<olly.seg.FileId>) -> olly.seg.WriteStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let segs: Vec<Shared<olly.seg.Segment>> = Vec.new_linear()
+    defer segs_release(move segs)
+    for s in m.inputs.view_linear() { segs.push_linear(s.seg.share()) }
+    olly.seg.join_segments(tmp, m.signal, gen, segs.view_linear(), core.gate, replaces) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        olly.seg.SegError { .. } => {
+            core.counters.with { mut c => c.integrity_errors += 1 }
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: tmp.clone() }
+        }
+    }
+}
+
+priv fn segs_release(move segs: Vec<Shared<olly.seg.Segment>>) needs { std.sys.Fs } { segs.drain_with { move s => seg_release(move s) } }
+
 /// The rows of all inputs, one batch per row group.
 priv fn read_inputs(core: Core, m: Merge) -> Vec<Shared<olly.core.RowBuf>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let groups: Vec<(u64, u64)> = []
     let inputs = m.inputs.view_linear()
-    for i in 0..inputs.len() { for rg in 0..inputs[i].seg.with({ f => f.seg.group_count() }) { groups.push((i, rg)) } }
-    let read = std.tasks.par_map_dynamic(groups, 1) { g => inputs[g.0].seg.with { f => try read_group(core, f.seg, g.1) } }
+    for i in 0..inputs.len() { for rg in 0..inputs[i].seg.with({ f => f.group_count() }) { groups.push((i, rg)) } }
+    let read = std.tasks.par_map_dynamic(groups, 1) { g => inputs[g.0].seg.with { f => try read_group(core, f, g.1) } }
     let out: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
     let why: Option<std.sys.IoError> = .None
     for r in move read {

@@ -131,7 +131,8 @@ priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], raw_len: u64) -> Vec<u8
     meta.groups[0].chunks[at].stored_len = stored.len().to_u32()
     meta.groups[0].chunks[at].raw_len = raw_len.to_u32()
     meta.groups[0].chunks[at].sum = std.hash.xxh64(stored, 0)
-    with_footer_at(out, encode_footer(meta))
+    put_footer(0, encode_footer(meta), mut out)
+    out
 }
 
 test "picking rows from damaged chunks with valid checksums never traps" (seed: u64, mut t: std.Tape) {

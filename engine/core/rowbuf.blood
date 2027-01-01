@@ -79,8 +79,8 @@ pub struct Kind {
     pub rows: u32
 }
 
-/// Most kinds that are told apart, so that a byte holds the number of one.
-pub const MAX_KINDS: u64 = 255
+/// Most kinds of so many rows that are told apart. More would cost more than they save.
+pub fn most_kinds(rows: u64) -> u64 { std.num.clamp(rows / 8, 255, 65_535) }
 
 /// An immutable batch of rows. Made by `RowBuilder`.
 pub struct RowBuf {
@@ -117,9 +117,9 @@ pub struct RowBuf {
     pub group_of: Vec<u32> = []
     /// Like `cols`, with groups in place of rows. No row has a key both here and in `cols`.
     pub group_cols: Vec<AttrCol> = []
-    /// The different (service, name, num1), and the one of each row. Both empty when there are more than MAX_KINDS.
+    /// The different (service, name, num1), and the one of each row. Both empty when there are more than `most_kinds`.
     pub kinds: Vec<Kind> = []
-    pub kind_of: Vec<u8> = []
+    pub kind_of: Vec<u16> = []
 }
 
 pub fn RowBuf.new() -> RowBuf {

@@ -133,8 +133,8 @@ test "distinct counts agree however a row group stores the values" {
         defer close_world(move w)
         w.segs.push_linear(write_seg(dir, "a.seg", olly.core.Signal.Logs, [batch_of(recs[..3000])], 1000)?)
         w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[3000..])))
-        let col = w.segs[0].with { f => f.seg.attr_col("user", olly.core.T_STR) ?? 0 }
-        let encs = w.segs[0].with { f => Vec.from_fn(3) { rg => if f.seg.chunk(rg, col) is .Some(c) { c.enc } else { olly.seg.Enc.Const } } }
+        let col = w.segs[0].with { f => f.attr_col("user", olly.core.T_STR) ?? 0 }
+        let encs = w.segs[0].with { f => Vec.from_fn(3) { rg => if f.chunk(rg, col) is .Some(c) { c.enc } else { olly.seg.Enc.Const } } }
         assert encs[0] == olly.seg.Enc.Numbered && encs[1] != olly.seg.Enc.Numbered && encs[2] != olly.seg.Enc.Numbered
         let q = olly.core.Query { keys: ["user"], aggs: [olly.core.Agg { func: .CountDistinct, field: .Some(.Attr(0)) }] }
         assert agrees(q, recs, w, std.i64.MIN)

@@ -61,6 +61,7 @@ priv fn core_new(
         tail_count: Atomic.new(0u64)
         fresh: Mutex.new(Vec.new_linear())
         merging: Atomic.new(false)
+        gate: olly.seg.Gate.new()
         queries: Mutex.new(Queries { active: 0, by_id: Map.new() })
         counters: Mutex.new(olly.engine.Stats { integrity_errors })
         freeze_wanted: Atomic.new(false)
@@ -172,7 +173,7 @@ priv fn recover_segments(mut b: Boot, seg_dir: str, wals: Vec<u64>) needs { std.
         }
         match move r {
             .Ok(s) => {
-                b.next_seq = std.num.max(b.next_seq, s.seg.with { x => x.seg.meta.max_seq } + 1)
+                b.next_seq = std.num.max(b.next_seq, s.seg.with { x => x.meta.max_seq } + 1)
                 b.segs.push_linear(move s)
             }
             .Err(_) => {
@@ -186,7 +187,7 @@ priv fn recover_segments(mut b: Boot, seg_dir: str, wals: Vec<u64>) needs { std.
 /// Deletes the segments that another one replaces: the process died between the two steps of a merge.
 priv fn remove_replaced(mut b: Boot, seg_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let gone: Vec<(olly.core.Signal, olly.seg.FileId)> = []
-    for s in b.segs.view_linear() { s.seg.with { f => for x in f.seg.meta.replaces { gone.push((s.signal, x)) } } }
+    for s in b.segs.view_linear() { s.seg.with { f => for x in f.meta.replaces { gone.push((s.signal, x)) } } }
     if gone.len() == 0 { return }
     let some = false
     let i: u64 = 0
@@ -204,7 +205,7 @@ priv fn remove_replaced(mut b: Boot, seg_dir: str) needs { std.sys.Fs } fails { 
     if some { olly.wal.sync_dir(seg_dir)? }
 }
 
-priv fn file_id(s: LiveSeg) -> olly.seg.FileId { olly.seg.FileId { gen: s.gen, part: s.part, id: s.seg.with { f => f.seg.id } } }
+priv fn file_id(s: LiveSeg) -> olly.seg.FileId { olly.seg.FileId { gen: s.gen, part: s.part, id: s.seg.with { f => f.id } } }
 
 /// Opens a segment file and checks that it is the one its name says.
 priv fn open_segment(path: str, signal: olly.core.Signal, gen: u64, part: u32) -> LiveSeg needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
@@ -214,10 +215,11 @@ priv fn open_segment(path: str, signal: olly.core.Signal, gen: u64, part: u32) -
         fail olly.seg.SegError { msg: "$path: the footer does not match the file name" }
     }
     let rows = s.meta.rows
+    let groups = s.group_count()
     let bytes = s.file_bytes
     let min_ts = s.meta.min_ts
     let max_ts = s.meta.max_ts
-    LiveSeg { signal, path: path.clone(), gen, part, rows, bytes, min_ts, max_ts, seg: Shared.new(olly.seg.SegFile.new(move s)) }
+    LiveSeg { signal, path: path.clone(), gen, part, rows, groups, bytes, min_ts, max_ts, seg: Shared.new(move s) }
 }
 
 /// Replays one WAL file into a frozen generation.

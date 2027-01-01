@@ -110,7 +110,7 @@ priv fn same_all(got: Vec<olly.core.Record>, want: Vec<olly.core.Record>) -> boo
 priv fn check_round(bufs: Vec<olly.core.RowBuf>, lo: i64, hi: i64, rg_rows: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
     let want = expected(bufs, lo, hi)
     let st = write_batches("/t.seg", olly.core.Signal.Traces, 9, bufs, lo, hi, WriteOptions { rg_rows })?
-    if want.len() == 0 { return st.rows == 0 && !std.sys.Fs.exists("/t.seg")? && !std.sys.Fs.exists("/t.seg.tmp")? }
+    if want.len() == 0 { return st.rows == 0 && !std.sys.Fs.exists("/t.seg")? && !std.sys.Fs.exists("/t.tmp")? }
     let s = Segment.open("/t.seg")?
     defer Segment.close(move s)
     let m = s.file_bytes == st.file_bytes && s.rows() == want.len() && st.rows == want.len() && s.meta.gen == 9
@@ -294,12 +294,12 @@ test "a batch reads like a segment file" {
             assert batch.bytes() > b.byte_len()
             let f = batch.number(b.base_seq)
             defer f.close()
-            assert f.seg.rows() == b.len() && f.seg.group_count() == 1
+            assert f.rows() == b.len() && f.group_count() == 1
             let sc = Scratch.new()
-            let picked = f.seg.materialize(0, Vec.from_fn(b.len()) { i => i.to_u32() }, mut sc)?
+            let picked = f.materialize(0, Vec.from_fn(b.len()) { i => i.to_u32() }, mut sc)?
             assert same_all(picked, want)
-            assert same_all(read_columns(f.seg, 0)?, want)
-            assert stats_hold(f.seg, want, b.len())
+            assert same_all(read_columns(f, 0)?, want)
+            assert stats_hold(f, want, b.len())
             let _ = write_batches("/m.seg", olly.core.Signal.Logs, 1, one, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 5000 })?
             let s = Segment.open("/m.seg")?
             defer s.close()

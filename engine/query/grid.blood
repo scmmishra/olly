@@ -28,9 +28,11 @@ priv struct Grid {
     cells: Vec<u64> = []
 }
 
-/// The grid of a query, when it only counts rows and its buckets are few. `units` say which times occur.
-priv fn grid_plan(q: olly.core.Query, plan: AggPlan, units: [Unit], t: Span) -> Option<GridPlan> {
-    if units.len() == 0 || q.group_by.len() == 0 || plan.wants.any({ x => x.kind != S_ROWS }) { return .None }
+/// The grid of a query, when it only counts rows and its buckets are few. The segments `srcs`, which
+/// have rows in the time range, say which times occur.
+priv fn grid_plan(p: Planner, plan: AggPlan, srcs: [u64]) -> Option<GridPlan> {
+    let q = p.q
+    if srcs.len() == 0 || q.group_by.len() == 0 || plan.wants.any({ x => x.kind != S_ROWS }) { return .None }
     let last = q.group_by.len() - 1
     let found: Option<(u64, i64)> = .None
     for k in 0..q.group_by.len() {
@@ -43,9 +45,11 @@ priv fn grid_plan(q: olly.core.Query, plan: AggPlan, units: [Unit], t: Span) -> 
     if at != 0 && at != last { return .None }
     let lo = std.i64.MAX
     let hi = std.i64.MIN
-    for u in units {
-        lo = std.num.min(lo, std.num.max(u.min_ts, t.lo))
-        hi = std.num.max(hi, std.num.min(u.max_ts, t.hi))
+    for src in srcs {
+        p.segs[src].with { s =>
+            lo = std.num.min(lo, std.num.max(s.meta.min_ts, p.t.lo))
+            hi = std.num.max(hi, std.num.min(s.meta.max_ts, p.t.hi))
+        }
     }
     let first = bucket_of(lo, width)
     // Times near the ends of i64 stay with the hash table.
@@ -150,19 +154,10 @@ priv fn grid_groups(g: Grid) -> u64 {
 
 /// The groups of a grid in key order.
 priv fn grid_result(q: olly.core.Query, p: GridPlan, g: Grid) -> olly.core.GroupsResult needs { std.tasks.Tasks } {
-    let ids: Vec<u32> = Vec.from_fn(g.cells.len() / p.buckets) { i => i.to_u32() }
-    sort_ids(g.keys, mut ids)
-    // One task per key, or per range of buckets when they lead.
-    let tasks = if p.leads { p.buckets / GRID_RANGE + 1 } else { ids.len() }
-    let parts = std.tasks.par_map_dynamic(Vec.from_fn(tasks) { i => i }, 1) { i =>
+    let ids = grid_order(g, p)
+    let parts = std.tasks.par_map_dynamic(grid_tasks(p, ids), 1) { i =>
         let out: Vec<olly.core.Group> = []
-        if p.leads {
-            for b in i * GRID_RANGE..std.num.min((i + 1) * GRID_RANGE, p.buckets) {
-                for k in ids { push_cell(q, p, g, k.to_u64(), b, mut out) }
-            }
-        } else {
-            for b in 0..p.buckets { push_cell(q, p, g, ids[i].to_u64(), b, mut out) }
-        }
+        each_cell(p, g, ids, i) { k, b, n => push_cell(q, p, g, k, b, n, mut out) }
         out
     }
     let groups: Vec<olly.core.Group> = []
@@ -170,12 +165,79 @@ priv fn grid_result(q: olly.core.Query, p: GridPlan, g: Grid) -> olly.core.Group
     olly.core.GroupsResult { groups }
 }
 
+/// The groups of a grid as JSON. Every key and every bucket is formatted once.
+priv fn grid_json(q: olly.core.Query, p: GridPlan, g: Grid, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    let ids = grid_order(g, p)
+    let keys = olly.core.StrList.new()
+    let text = std.bytes.Bytes.new()
+    for k in 0..ids.len() {
+        text.clear()
+        let d = g.keys.key(k)
+        let at: u64 = 0
+        while at < d.len() {
+            if at > 0 { text.push_byte(',') }
+            if take_entry(d, mut at) is .Some(v) { olly.api.put_result_value(v, mut text) } else { text.push_str("null") }
+        }
+        olly.core.list_push(mut keys, text)
+    }
+    let starts = olly.core.StrList.new()
+    for b in 0..p.buckets {
+        text.clear()
+        olly.api.put_result_value(olly.core.Value.Int(start_of(p, b)), mut text)
+        olly.core.list_push(mut starts, text)
+    }
+    let pieces = std.tasks.par_map_dynamic(grid_tasks(p, ids), 1) { i =>
+        let piece = std.bytes.Bytes.new()
+        let count = std.bytes.Bytes.new()
+        each_cell(p, g, ids, i) { k, b, n =>
+            piece.push_str(if piece.len() == 0 { "{\"key\":[" } else { ",{\"key\":[" })
+            let key = keys.entry(k)
+            piece.push_bytes(if p.leads { starts.entry(b) } else { key })
+            if key.len() > 0 {
+                piece.push_byte(',')
+                piece.push_bytes(if p.leads { key } else { starts.entry(b) })
+            }
+            piece.push_str("],\"values\":[")
+            count.clear()
+            olly.api.put_aggregate(n.to_f64(), mut count)
+            for a in 0..q.aggs.len() {
+                if a > 0 { piece.push_byte(',') }
+                piece.push_bytes(count)
+            }
+            piece.push_str("]}")
+        }
+        piece
+    }
+    out.push_str("{\"groups\":[")
+    olly.api.join_pieces(pieces, mut out)
+    out.push_str("]}")
+}
+
+/// The rows of a grid in key order.
+priv fn grid_order(g: Grid, p: GridPlan) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.from_fn(g.cells.len() / p.buckets) { i => i.to_u32() }
+    sort_ids(g.keys, mut ids)
+    ids
+}
+
+/// One task per key, or per range of buckets when they lead.
+priv fn grid_tasks(p: GridPlan, ids: [u32]) -> Vec<u64> { Vec.from_fn(if p.leads { p.buckets / GRID_RANGE + 1 } else { ids.len() }) { i => i } }
+
+/// Calls `body` for every group of task `i` in key order: with the row of the grid, the bucket and the count.
+priv fn each_cell(p: GridPlan, g: Grid, ids: [u32], i: u64, body: (u64, u64, u64) -> ()) {
+    let (from, to) = if p.leads { (i * GRID_RANGE, std.num.min((i + 1) * GRID_RANGE, p.buckets)) } else { (0u64, p.buckets) }
+    for b in from..to {
+        for k in (if p.leads { ids } else { ids[i..i + 1] }) {
+            let n = g.cells[k.to_u64() * p.buckets + b]
+            if n > 0 { body(k.to_u64(), b, n) }
+        }
+    }
+}
+
 /// Buckets of one task when the bucket leads the key.
 priv const GRID_RANGE: u64 = 256
 
-priv fn push_cell(q: olly.core.Query, p: GridPlan, g: Grid, k: u64, b: u64, mut out: Vec<olly.core.Group>) {
-    let n = g.cells[k * p.buckets + b]
-    if n == 0 { return }
+priv fn push_cell(q: olly.core.Query, p: GridPlan, g: Grid, k: u64, b: u64, n: u64, mut out: Vec<olly.core.Group>) {
     let start = olly.core.Value.Int(start_of(p, b))
     let key = Vec.with_capacity<Option<olly.core.Value>>(q.group_by.len())
     if p.leads { key.push(.Some(start.clone())) }

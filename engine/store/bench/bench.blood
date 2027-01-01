@@ -155,7 +155,7 @@ priv fn stages(dir: str, sig: olly.core.Signal) needs { std.sys.Fs, std.sys.Stdi
     }
     let t = std.perf.now_ns()
     let path = std.path.join(dir, "stages.seg")
-    let st = try olly.seg.write_segment(path, sig, 1, all.view_linear(), std.i64.MIN, std.i64.MAX)
+    let st = try olly.seg.write_segment(path, sig, 1, all.view_linear(), std.i64.MIN, std.i64.MAX, olly.seg.Gate.new())
     took[3] = std.perf.now_ns() - t
     all.drain_with { move b => b.release() }
     std.sys.Fs.remove(path)?

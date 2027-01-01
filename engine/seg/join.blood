@@ -1,0 +1,131 @@
+namespace olly.seg
+
+// Joining segments: the chunks of the inputs are copied as they are, one input after the other, and only what describes them is
+// made anew. The row groups keep their rows, so those of a joined segment may overlap in time. Attribute columns get new ids, the
+// indexes merge by their hashes, and the templates and the counts are added up. No row is read.
+//
+// The checksums of the chunks are copied too, so damage in an input is found by the first read, as before.
+
+/// What a joined segment is made of so far.
+priv struct Joiner {
+    meta: Meta
+    /// Bytes written.
+    at: u64
+    templates: TemplateIndexer
+    counter: Counter
+    buf: std.bytes.Bytes
+}
+
+/// Bytes copied in one piece.
+priv const COPY_BYTES: u64 = 4_194_304
+
+/// Memory that a join takes besides what depends on its inputs: the buffers and one bucket of every index.
+pub const JOIN_BYTES: u64 = 16_777_216
+
+/// Memory that this segment adds to a join: its templates, its counts and its footer, each once as they are and once in the result.
+pub fn Segment.join_bytes(s: Segment) -> u64 {
+    let n = s.meta.templates.raw_len * 4 + s.meta.counts.bytes() * 4 + (s.meta.trace.ends.len() + s.meta.body.ends.len()) * 8
+    for g in s.meta.groups {
+        n += g.runs.len() * 8
+        for c in g.chunks { n += (std.mem.size_of<Chunk>() + c.value.len() + c.absent.len() + c.filter.len()) * 2 }
+    }
+    n
+}
+
+/// Writes the rows of `segs` as one segment file and syncs it. The segments are of `signal` and follow each other in the order of
+/// their first rows. On a failure the caller removes the file. It is one worker at `gate`.
+pub fn join_segments(path: str, signal: olly.core.Signal, gen: u64, segs: [Shared<Segment>], gate: Gate, replaces: Vec<FileId>) -> WriteStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let working: Atomic<u64> = Atomic.new(0u64)
+    worker_begin(gate, working)
+    defer worker_end(gate, working)
+    let j = Joiner { meta: joined_meta(signal, gen, segs), at: 0, templates: template_indexer_new(), counter: counter_new(), buf: std.bytes.Bytes.new() }
+    j.meta.replaces = replaces.clone()
+    for s in segs { join_shared(s, fd, mut j)? }
+    let out: Vec<u8> = []
+    for body in [false, true] {
+        let index = merge_indexes(segs, body, j.at, mut out) { mut piece =>
+            std.sys.Fs.write_all(fd, piece)?
+            j.at += piece.len()
+            piece.clear()
+        }?
+        if body { j.meta.body = index } else { j.meta.trace = index }
+        std.sys.Fs.write_all(fd, out)?
+        j.at += out.len()
+        out.clear()
+    }
+    put_templates(j.at, j.templates.index, mut j.meta, mut out)
+    j.meta.counts = finish_counts(j.counter, j.at + out.len())
+    put_footer(j.at, encode_footer(j.meta), mut out)
+    std.sys.Fs.write_all(fd, out)?
+    std.sys.Fs.sync(fd, .Stable)?
+    WriteStats { rows: j.meta.rows, row_groups: j.meta.groups.len(), file_bytes: j.at + out.len(), min_ts: j.meta.min_ts, max_ts: j.meta.max_ts }
+}
+
+/// The footer of the joined segment without its row groups and indexes.
+priv fn joined_meta(signal: olly.core.Signal, gen: u64, segs: [Shared<Segment>]) -> Meta {
+    let m = Meta {
+        signal, gen, rows: 0, min_ts: std.i64.MAX, max_ts: std.i64.MIN, min_seq: std.u64.MAX, max_seq: 0, attrs: [], groups: []
+        trace: no_index(), body: no_index(), templates: NO_BLOB, counts: CountTable.new()
+    }
+    for s in segs {
+        s.with { f =>
+            m.rows += f.meta.rows
+            m.min_ts = std.num.min(m.min_ts, f.meta.min_ts)
+            m.max_ts = std.num.max(m.max_ts, f.meta.max_ts)
+            m.min_seq = std.num.min(m.min_seq, f.meta.min_seq)
+            m.max_seq = std.num.max(m.max_seq, f.meta.max_seq)
+            for a in f.meta.attrs { m.attrs.push(a.clone()) }
+        }
+    }
+    m.attrs.sort_by { a, b => col_cmp(a.key, a.ty, b) }
+    m.attrs.dedup_by { a, b => a.key == b.key && a.ty == b.ty }
+    m
+}
+
+/// `join_one` for a shared segment.
+priv fn join_shared(s: Shared<Segment>, fd: std.os.Fd, mut j: Joiner) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let io: Option<std.sys.IoError> = .None
+    let damage: Option<SegError> = .None
+    s.with { f =>
+        join_one(f, fd, mut j) catch {
+            std.sys.IoError { path, kind } => io = .Some(std.sys.IoError { path, kind })
+            SegError { msg } => damage = .Some(SegError { msg })
+        }
+    }
+    if io is .Some(e) { fail e.clone() }
+    if damage is .Some(e) { fail e.clone() }
+}
+
+/// Copies the chunks of `s` and adds what its footer says.
+priv fn join_one(s: Segment, fd: std.os.Fd, mut j: Joiner) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let base = j.at
+    // Chunks lie back to back from the start of the file.
+    let end: u64 = 0
+    for g in s.meta.groups { for c in g.chunks { end = std.num.max(end, c.off + c.stored_len.to_u64()) } }
+    let from: u64 = 0
+    while from < end {
+        let n = std.num.min(end - from, COPY_BYTES)
+        j.buf.clear()
+        read_file(s, from, n, mut j.buf)?
+        std.sys.Fs.write_all(fd, j.buf)?
+        from += n
+    }
+    j.at += end
+    let ids: Vec<u32> = [j.meta.attr_col(a.key, a.ty) ?? NOWHERE for a in s.meta.attrs]
+    for group in s.meta.groups {
+        let g = group.clone()
+        // Both segments have their columns in the same order, so the new ids ascend as well.
+        for col in mut g.cols { col = joined_col(ids, col) }
+        for c in mut g.chunks {
+            if c.stored_len > 0 { c.off += base }
+            if c.source != NO_SOURCE { c.source = joined_col(ids, c.source) }
+        }
+        j.meta.groups.push(g)
+    }
+    add_template_index(mut j.templates, s.load_templates()?, s.meta.groups.len())
+    add_table(mut j.counter, s.meta.counts)
+}
+
+priv fn joined_col(ids: [u32], col: u32) -> u32 { if col < C_ATTRS { col } else { ids[(col - C_ATTRS).to_u64()] } }

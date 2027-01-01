@@ -12,10 +12,13 @@ priv struct Unit {
     n: u64
     min_ts: i64
     max_ts: i64
+    /// The time range in which its rows count.
+    t: Span
     /// Rows of a row group that pass the filter, when the indexes say it, else `UNKNOWN`.
     known: u32 = UNKNOWN
     /// See `Scan`.
     cls: Vec<u8> = []
+    live: u32 = ALL_LIVE
 }
 
 priv const UNKNOWN: u32 = 0xFFFF_FFFF
@@ -26,36 +29,25 @@ priv struct Planner {
     /// The arranged filter.
     f: view olly.core.Filter
     pats: view olly.api.Patterns
-    segs: [std.sync.Shared<olly.seg.SegFile>]
+    segs: [std.sync.Shared<olly.seg.Segment>]
     t: Span
     /// A trace index can rule out row groups.
     traced: bool
-    /// The number of searches of a body in the filter, which the text index judges.
+    /// The number of searches of a body in the filter.
     searches: u64
-    /// Bytes of trace indexes and text indexes this query may still add to the cache.
+    /// Bytes of template indexes that this query may still keep in memory.
     room: std.sync.Atomic<i64>
-    text_room: std.sync.Atomic<i64>
 }
 
-/// Trace indexes that stay in memory, per signal. An index takes about 0.33 bytes per row, so this is
-/// enough for about 800M rows. An index that does not fit is read again by every lookup that needs it.
-/// Queries that load at the same moment do not see each other's indexes and may pass the cap together.
-priv const TRACE_CACHE_BYTES: u64 = 268_435_456
-/// The same for text indexes. One takes 5 to 7 bytes per row, so this is enough for about 80M rows.
-priv const TEXT_CACHE_BYTES: u64 = 536_870_912
+/// Template indexes that stay in memory, per signal. One takes about a byte per row. An index that does not fit is read again by every
+/// count that needs it. Queries that load at the same moment do not see each other's indexes and may pass the cap together.
+priv const TEMPLATE_CACHE_BYTES: u64 = 67_108_864
 
-priv fn planner(q: olly.core.Query, f: olly.core.Filter, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>], t: Span) -> Planner from { q, f, pats, segs } {
-    let traced = wants_trace(f)
-    let room = TRACE_CACHE_BYTES.to_i64()
-    if traced {
-        for s in segs { room -= s.with({ f => f.trace_cached() }).to_i64() }
-    }
+priv fn planner(q: olly.core.Query, f: olly.core.Filter, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>], t: Span) -> Planner from { q, f, pats, segs } {
     let searches = body_searches(f)
-    let text_room = TEXT_CACHE_BYTES.to_i64()
-    if searches > 0 {
-        for s in segs { text_room -= s.with({ f => f.text_cached() }).to_i64() }
-    }
-    Planner { q, f, pats, segs, t, traced, searches, room: std.sync.Atomic.new(room), text_room: std.sync.Atomic.new(text_room) }
+    let room = TEMPLATE_CACHE_BYTES.to_i64()
+    if searches > 0 { for s in segs { room -= s.with({ s => s.templates_kept() }).to_i64() } }
+    Planner { q, f, pats, segs, t, traced: wants_trace(f), searches, room: std.sync.Atomic.new(room) }
 }
 
 priv fn body_searches(f: olly.core.Filter) -> u64 {
@@ -89,13 +81,22 @@ priv fn wants_trace(f: olly.core.Filter) -> bool {
 priv fn segments_in_range(p: Planner) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..p.segs.len() {
-        if p.segs[i].with({ s => s.seg.meta.signal == p.q.signal && meets(p.t, s.seg.meta.min_ts, s.seg.meta.max_ts) }) { out.push(i) }
+        if p.segs[i].with({ s => s.meta.signal == p.q.signal && meets(p.t, s.meta.min_ts, s.meta.max_ts) }) { out.push(i) }
     }
     out
 }
 
 /// Appends the row groups of the segments `srcs` that may hold a matching row.
 priv fn open_segments(p: Planner, srcs: [u64], mut out: Vec<Unit>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let reads_templates = p.searches > 0 && p.q.aggs.len() > 0
+    if srcs.len() <= FEW_SEGMENTS && !reads_templates {
+        // Faster than to wake other threads, and a flush cannot get in between.
+        for i in srcs {
+            let units = group_units(p, i)?
+            out.append_move(move units)
+        }
+        return
+    }
     let found = std.tasks.par_map_dynamic(srcs, 1) { i => try group_units(p, i) }
     for r in move found {
         let units = r?
@@ -103,41 +104,65 @@ priv fn open_segments(p: Planner, srcs: [u64], mut out: Vec<Unit>) needs { std.s
     }
 }
 
-priv fn group_units(p: Planner, src: u64) -> Vec<Unit> needs { std.sys.Fs } fails { olly.core.QueryError } {
+/// Up to so many segments are searched by the thread of the request.
+priv const FEW_SEGMENTS: u64 = 8
+
+priv fn group_units(p: Planner, src: u64) -> Vec<Unit> needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     let out: Vec<Unit> = []
     (p.segs[src].with { s => try search_footer(p, s, src, mut out) })?
     out
 }
 
-priv fn search_footer(p: Planner, s: olly.seg.SegFile, src: u64, mut out: Vec<Unit>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+/// `out` is empty.
+priv fn search_footer(p: Planner, s: olly.seg.Segment, src: u64, mut out: Vec<Unit>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     try {
-        if p.traced {
-            s.with_trace(p.room) { index => add_groups(p, s.seg, mut Evidence { trace: .Some(index), text: .None }, src, mut out) }?
-        } else {
-            add_groups(p, s.seg, mut no_evidence(), src, mut out)
+        let looks: Vec<Look> = []
+        if uses_index(p) { look_up(p.f, s, mut looks)? }
+        add_groups(p, s, p.t, mut Evidence { looks: if looks.len() > 0 { .Some(looks) } else { .None } }, src, mut out)
+        if p.searches == 0 { return }
+        if p.q.aggs.len() > 0 && out.len() > FEW_GROUPS && s.has_templates() {
+            s.with_templates(p.room) { index => judge_units(p, s, index, looks, mut out) }?
+        } else if p.searches == 1 {
+            for look in looks { if look.search { for u in mut out { u.live = live_in(look, u.at.to_u64()) } } }
         }
-        if p.searches > 0 && out.len() > 0 { s.with_text(p.text_room) { index => judge_units(p, s.seg, index, mut out) }? }
     } catch {
         std.sys.IoError { path, kind } => fail io_error(path, kind)
         olly.seg.SegError { msg } => fail damaged(msg)
     }
 }
 
-/// Appends the row groups in the time range that the footer and `ev` do not rule out.
-priv fn add_groups(p: Planner, seg: olly.seg.Segment, mut ev: Evidence, src: u64, mut out: Vec<Unit>) {
-    for rg in 0..seg.meta.groups.len() {
-        let g = seg.meta.groups.get_view(rg)
-        let .Some(g) = g else { continue }
-        if !meets(p.t, g.min_ts, g.max_ts) || verdict(p.f, p.q, p.pats, seg, rg, mut ev) == NONE { continue }
-        out.push(Unit { src: src.to_u32(), at: rg.to_u32(), n: g.rows, min_ts: g.min_ts, max_ts: g.max_ts })
+/// An aggregation with a search that the body index narrows to so few row groups of a segment reads the templates of each instead of
+/// the template index, which holds those of all. So does every row query, because it seldom looks at all row groups.
+priv const FEW_GROUPS: u64 = 4
+
+/// Asks the indexes about every trace id and every search of a body in `f`, in the order of `verdict`.
+priv fn look_up(f: olly.core.Filter, seg: olly.seg.Segment, mut out: Vec<Look>) needs { std.sys.Fs } fails { std.sys.IoError, olly.seg.SegError } {
+    match f {
+        .And(parts) | .Or(parts) => {
+            for p in parts { look_up(p, seg, mut out)? }
+        }
+        .Not(inner) => look_up(inner.view(), seg, mut out)?
+        .IdEq { field, id } => if field is .TraceId { out.push(Look { any: seg.find_trace(id)? }) }
+        _ => if searches_body(f) { out.push(look_for(f, seg)?) }
     }
 }
 
-/// Drops the units that the text index rules out, and notes in the others what it knows about them.
-priv fn judge_units(p: Planner, seg: olly.seg.Segment, index: olly.seg.TextIndex, mut units: Vec<Unit>) {
+/// Appends the row groups in the time range `t` that the footer and `ev` do not rule out.
+priv fn add_groups(p: Planner, seg: olly.seg.Segment, t: Span, mut ev: Evidence, src: u64, mut out: Vec<Unit>) {
+    for rg in 0..seg.meta.groups.len() {
+        let g = seg.meta.groups.get_view(rg)
+        let .Some(g) = g else { continue }
+        ev.met = 0
+        if !meets(t, g.min_ts, g.max_ts) || verdict(p.f, p.q, p.pats, seg, rg, mut ev) == NONE { continue }
+        out.push(Unit { src: src.to_u32(), at: rg.to_u32(), n: g.rows, min_ts: g.min_ts, max_ts: g.max_ts, t })
+    }
+}
+
+/// Drops the units that the templates rule out, and notes in the others what they say about them.
+priv fn judge_units(p: Planner, seg: olly.seg.Segment, index: olly.seg.TemplateIndex, looks: Vec<Look>, mut units: Vec<Unit>) needs { std.tasks.Tasks } {
     let judges: Vec<Judge> = []
-    judge_all(p.f, p.pats, index, mut judges)
-    let ev = Evidence { trace: .None, text: .Some(index), judges: .Some(judges) }
+    judge_all(p.f, p.pats, index, looks, mut judges)
+    let ev = Evidence { looks: .Some(looks), templates: .Some(index), judges: .Some(judges) }
     let kept: u64 = 0
     for i in 0..units.len() {
         let at = units[i].at.to_u64()
@@ -148,7 +173,9 @@ priv fn judge_units(p: Planner, seg: olly.seg.Segment, index: olly.seg.TextIndex
             if searches_body(p.f) && !found.search && !found.rebuild {
                 units[i].known = found.sure.to_u32()
             }
-            if index.uses_of(at) is .Some(uses) { units[i].cls = classes_of(judges[0], uses, found) }
+            for k in 0..looks.len() {
+                if looks[k].search && index.uses_of(at) is .Some(uses) { units[i].cls = classes_of(judges[k], uses, found) }
+            }
         }
         units.swap(kept, i)
         kept += 1
@@ -156,13 +183,6 @@ priv fn judge_units(p: Planner, seg: olly.seg.Segment, index: olly.seg.TextIndex
     units.truncate(kept)
 }
 
-/// Every unit that may hold a matching row, and how many segments were opened.
-priv fn plan_units(p: Planner) -> (Vec<Unit>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
-    let out: Vec<Unit> = []
-    let srcs = segments_in_range(p)
-    open_segments(p, srcs, mut out)?
-    (out, srcs.len())
-}
 
 // ---- row queries ----
 
@@ -196,13 +216,12 @@ priv struct Walk {
 priv fn start_walk(p: Planner) -> Walk {
     let w = Walk { sources: std.BinaryHeap.new(), waiting: std.BinaryHeap.new(), units: [] }
     for i in segments_in_range(p) {
-        w.sources.push(Ranked { good: ~p.segs[i].with({ s => best_rank(p.q.order_desc, s.seg.meta.min_ts, s.seg.meta.max_ts) }), at: i })
+        w.sources.push(Ranked { good: ~p.segs[i].with({ s => best_rank(p.q.order_desc, s.meta.min_ts, s.meta.max_ts) }), at: i })
     }
     w
 }
 
-/// A query that uses an index opens segments here, between two rounds, in parallel: it reads files or judges
-/// many templates. The first search of bodies opens the best segment alone, since common text fills the page
+/// A query that uses an index opens segments here, between two rounds, in parallel: it reads files. The first search of bodies opens the best segment alone, since common text fills the page
 /// from it. A trace lookup seldom fills its page, so it opens all segments at once. Other queries open a segment
 /// when `next_unit` reaches it.
 priv fn open_ahead(p: Planner, worst: u64, walk: std.sync.Mutex<Walk>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
@@ -250,7 +269,7 @@ priv fn next_unit(p: Planner, mut w: Walk, worst: u64) -> Option<u64> {
             if uses_index(p) { return .None }
             let _ = w.sources.pop()
             let from = w.units.len()
-            p.segs[s.at].with { f => add_groups(p, f.seg, mut no_evidence(), s.at, mut w.units) }
+            p.segs[s.at].with { f => add_groups(p, f, p.t, mut no_evidence(), s.at, mut w.units) }
             w.opened += 1
             wait_from(p.q.order_desc, from, mut w)
             continue

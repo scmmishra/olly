@@ -131,27 +131,30 @@ priv fn check_filter(q: olly.core.Query, f: olly.core.Filter) fails { olly.core.
 // ---- selecting rows ----
 
 /// Sets `sel` to the visible rows of the row group that pass `f`.
-priv fn select_rows(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, u: Unit, t: Span, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
+priv fn select_rows(f: olly.core.Filter, q: olly.core.Query, pats: olly.api.Patterns, seg: olly.seg.Segment, u: Unit, mut s: Scan, mut sel: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     let rg = u.at.to_u64()
     s.cls = u.cls.clone()
+    s.live = u.live
     set_all(mut sel, u.n)
-    let (from, to) = ranks_in(seg, rg, t, u, mut s)?
+    let (from, to) = ranks_in(seg, rg, u, mut s)?
     if from > 0 || to < u.n { keep_ranks(mut s, seg, rg, from, to, mut sel)? }
     narrow(f, q, pats, seg, rg, mut s, mut sel)?
 }
 
 /// The rows that pass `q.filter` in each batch of `segs` that has one: the index of the batch and its rows. Every
 /// other part of `q` but the signal is ignored.
-pub fn matching_rows(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.SegFile>]) -> Vec<(u64, Vec<u32>)> needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+pub fn matching_rows(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.Shared<olly.seg.Segment>]) -> Vec<(u64, Vec<u32>)> needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     let all = Span { lo: std.i64.MIN, hi: std.i64.MAX }
     let f = arrange(q.filter)
-    let (units, _) = plan_units(planner(q, f, pats, segs, all))?
+    let p = planner(q, f, pats, segs, all)
+    let units: Vec<Unit> = []
+    open_segments(p, segments_in_range(p), mut units)?
     let out: Vec<(u64, Vec<u32>)> = []
     let s = new_scan()
     let sel: Vec<u64> = []
     for u in units {
         next_group(mut s)
-        (segs[u.src.to_u64()].with { x => try select_rows(f, q, pats, x.seg, u, all, mut s, mut sel) })?
+        (segs[u.src.to_u64()].with { x => try select_rows(f, q, pats, x, u, mut s, mut sel) })?
         let rows: Vec<u32> = []
         list_bits(sel, mut rows)
         if rows.len() > 0 { out.push((u.src.to_u64(), rows)) }

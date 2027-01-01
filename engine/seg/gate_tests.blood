@@ -1,0 +1,45 @@
+namespace olly.seg
+
+test "workers leave while a query runs, but never the last one of a file" {
+    let g = Gate.new()
+    let a: Atomic<u64> = Atomic.new(0u64)
+    let b: Atomic<u64> = Atomic.new(0u64)
+    for _ in 0..4 { worker_begin(g, a) }
+    worker_begin(g, b)
+    // No query: all go on, and another writer may start as many as there are cores.
+    assert !worker_leaves(g, a, 4) && workers_to_start(g, 4) == 4
+    g.query_begin()
+    assert workers_to_start(g, 4) == 1 && workers_to_start(g, 16) == 3 && workers_to_start(g, 1) == 1
+    // Five workers on six cores: two of them leave.
+    assert !worker_leaves(g, b, 6)
+    assert worker_leaves(g, a, 6) && worker_leaves(g, a, 6) && !worker_leaves(g, a, 6)
+    // The gate stays narrow for a moment after the query.
+    g.query_end()
+    for _ in 0..2 { worker_begin(g, a) }
+    assert worker_leaves(g, a, 6)
+}
+
+test "writers that start and lose workers write the same file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let recs: Vec<olly.core.Record> = Vec.from_fn(3000) { i => rec(i, i.to_i64()) }
+        let bufs: Vec<Shared<olly.core.RowBuf>> = Vec.new_linear()
+        defer bufs.drain_with { move b => b.release() }
+        bufs.push_linear(Shared.new(buf_of(recs, 0)))
+        let g = Gate.new()
+        // Queries come and go while four files are written.
+        let files: Vec<u64> = [0, 1, 2, 3, 4, 5]
+        let ok = std.tasks.par_map_dynamic(files, 1) { k =>
+            if k > 3 {
+                for _ in 0..2000 {
+                    g.query_begin()
+                    g.query_end()
+                }
+                return true
+            }
+            let st = write_segment_with("/g$k.seg", olly.core.Signal.Logs, 1, bufs.view_linear(), std.i64.MIN, std.i64.MAX, g, WriteOptions { rg_rows: 20 }) catch { _ => return false }
+            st.rows == 3000 && st.row_groups == 150
+        }
+        assert !ok.contains(false) && g.workers.load(.SeqCst) == 0
+        for k in 1..4 { assert std.sys.Fs.read("/g$k.seg")? == std.sys.Fs.read("/g0.seg")? }
+    }
+}

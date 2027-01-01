@@ -20,9 +20,9 @@ pub struct Config {
     pub ttl_ns: i64 = 0
     /// True syncs the WAL with `SyncMode.Stable` (power-loss safe). False uses `SyncMode.Ordered`.
     pub stable_sync: bool = true
-    /// Small neighbouring segments are merged in the background while the result has at most this many rows. 0 turns
-    /// it off.
-    pub compact_rows: u64 = 524_288
+    /// Neighbouring segments are merged in the background while the result has at most this many rows. Results of up to an
+    /// eighth of it are written anew, larger ones are joined as they are. 0 turns it off.
+    pub compact_rows: u64 = 4_194_304
     /// Default memory budget of one query.
     pub query_memory_bytes: u64 = 268_435_456
     /// Rows a live-tail subscriber may have waiting before newer rows are dropped. Whatever this says,
@@ -115,6 +115,9 @@ pub shareable service Engine {
 
     /// Runs an aggregation query (`q.aggs` non-empty).
     fn query_groups(q: olly.core.Query) -> olly.core.GroupsResult fails { olly.core.QueryError }
+
+    /// `query_groups` that appends the result to `out` as JSON (docs/SEMANTICS.md). It is faster for many groups.
+    fn query_groups_json(q: olly.core.Query, mut out: std.bytes.Bytes) fails { olly.core.QueryError }
 
     /// Asks the running query with this `Query.id` to stop. It then fails with `Cancelled`.
     fn cancel(query_id: u64)

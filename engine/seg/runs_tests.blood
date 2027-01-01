@@ -91,7 +91,7 @@ test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.T
             let some: Vec<u64> = Vec.from_fn(40) { _ => t.uint_span(0, std.u64.MAX) }
             let by_run = t.bool()
             let w = s.walk_ranks(0, desc, from, to)?
-            let ranks: Vec<u32> = []
+            let ranks: Vec<Rank> = []
             let rows: Vec<u32> = []
             loop {
                 let before = ranks.len()
@@ -103,7 +103,7 @@ test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.T
                 let rank = if desc { to - 1 - (i - from) } else { i }
                 let r = row_of[rank].to_u64()
                 if !(if by_run { bit(some, run_of[r]) } else { bit(good, r) }) { continue }
-                assert ranks[k].to_u64() == rank && rows[k].to_u64() == r
+                assert ranks[k].n.to_u64() == rank && rows[k].to_u64() == r
                 k += 1
             }
             assert k == ranks.len()
@@ -111,7 +111,7 @@ test "runs, ranks and rows agree with the rows written" (seed: u64, mut t: std.T
             let ts: Vec<i64> = []
             let seq: Vec<u64> = []
             s.read_times(0, ranks, mut sc, mut ts, mut seq)?
-            for i in 0..ranks.len() { assert ts[i] == want[ranks[i].to_u64()].ts && seq[i] == want[ranks[i].to_u64()].seq }
+            for i in 0..ranks.len() { assert ts[i] == want[ranks[i].n.to_u64()].ts && seq[i] == want[ranks[i].n.to_u64()].seq }
         }
     }
 }

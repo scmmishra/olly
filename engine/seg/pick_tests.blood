@@ -66,15 +66,15 @@ test "picked rows of a large row group equal the rows written" (seed: u64, mut t
             // A block of neighbours, or rows from everywhere, in any order.
             let from = t.pick(n)
             let near = t.bool()
-            let ranks: Vec<u32> = []
+            let ranks: Vec<Rank> = []
             for _ in 0..1 + t.pick(120) {
-                let r = (if near { (from + t.pick(130)) % n } else { t.pick(n) }).to_u32()
+                let r = Rank { n: (if near { (from + t.pick(130)) % n } else { t.pick(n) }).to_u32() }
                 if !ranks.contains(r) { ranks.push(r) }
             }
-            let rows = [row_of[r.to_u64()] for r in ranks]
+            let rows = [row_of[r.n.to_u64()] for r in ranks]
             let got = s.materialize(0, rows, mut sc)?
             assert got.len() == rows.len()
-            for k in 0..rows.len() { assert same_record(got[k], want[ranks[k].to_u64()]) }
+            for k in 0..rows.len() { assert same_record(got[k], want[ranks[k].n.to_u64()]) }
             // The same in parts, each with some of the columns.
             let whole: Vec<olly.core.Record> = Vec.from_fn(rows.len()) { _ => olly.core.Record { ts: 0 } }
             let parts = s.split_columns(0, 1 + t.pick(6))
@@ -175,12 +175,12 @@ priv fn with_chunk(file: Vec<u8>, at: u64, stored: [u8], table: u64, raw_len: u6
     let end = std.bytes.load_u64_le(file, file.len() - TRAILER_LEN)
     let out = file[0..end].to_vec()
     out.push_bytes(stored)
-    meta.groups[0].chunks[at].off = end
+    meta.groups[0].chunks[at].off = FileOff { n: end }
     meta.groups[0].chunks[at].stored_len = stored.len().to_u32()
     meta.groups[0].chunks[at].raw_len = raw_len.to_u32()
     meta.groups[0].chunks[at].table_len = table.to_u32()
     meta.groups[0].chunks[at].sum = std.hash.xxh64(stored[..table], 0)
-    put_footer(0, encode_footer(meta), mut out)
+    put_footer(FileOff { n: 0 }, encode_footer(meta), mut out)
     out
 }
 
@@ -200,7 +200,7 @@ test "picking rows from damaged chunks with valid checksums never traps" (seed: 
                 let stored: Vec<u8> = []
                 if k == 0 {
                     // Damage to the part table or to a part.
-                    stored = file[c.off..c.off + c.stored_len.to_u64()].to_vec()
+                    stored = file[c.off.n..c.off.n + c.stored_len.to_u64()].to_vec()
                     mutate(mut stored, mut t)
                     if stored.len() > 0 && t.bool() { stored[t.pick(std.num.min(stored.len(), 12))] = t.pick(256).to_u8() }
                 } else {
@@ -238,16 +238,16 @@ test "the parts of a chunk expand to its bytes, all at once or range by range" (
     let b: Vec<u8> = [1, 2, 3]
     let _ = pack(mut packer_new(), raw, cuts, mut b)
     z.stored = std.bytes.Bytes.from_vec(move b)
-    lazy_start(mut z, 3, z.stored.len(), raw.len())?
+    lazy_start(mut z, BufOff { n: 3 }, BufOff { n: z.stored.len() }, raw.len())?
     assert lazy_all(mut z)?.eq(raw)
-    lazy_start(mut z, 3, z.stored.len(), raw.len())?
+    lazy_start(mut z, BufOff { n: 3 }, BufOff { n: z.stored.len() }, raw.len())?
     for _ in 0..30 {
         let from = t.pick(raw.len() + 1)
         let len = t.pick(std.num.min(raw.len() - from, 5000) + 1)
         assert lazy_get(mut z, from, len)?.eq(raw[from..from + len])
     }
     assert try { let _ = lazy_get(mut z, raw.len(), 1)?; false } catch { SegError { .. } => true }
-    assert (try lazy_start(mut z, 3, z.stored.len(), raw.len() + 1)) is .Err(_)
+    assert (try lazy_start(mut z, BufOff { n: 3 }, BufOff { n: z.stored.len() }, raw.len() + 1)) is .Err(_)
 }
 
 test "parts expanded on several threads are the same bytes" {
@@ -258,7 +258,7 @@ test "parts expanded on several threads are the same bytes" {
         let _ = pack(mut packer_new(), raw, [Cut { at: 7, unit: FRAME_TEXT }], mut stored)
         let z = lazy_new()
         z.stored = std.bytes.Bytes.from_vec(move stored)
-        lazy_start(mut z, 0, z.stored.len(), raw.len())?
+        lazy_start(mut z, BufOff { n: 0 }, BufOff { n: z.stored.len() }, raw.len())?
         expand_wide(mut z)?
         assert lazy_all(mut z)?.eq(raw)
     }
@@ -280,7 +280,7 @@ test "a flipped bit in any part fails the fetch or is in no part that the fetch 
                 let b = file.clone()
                 // The table is as likely as the parts.
                 let span = if t.bool() { c.table_len.to_u64() } else { c.stored_len.to_u64() }
-                b[c.off + t.pick(span)] ^= 1u8 << t.pick(8).to_u8()
+                b[c.off.n + t.pick(span)] ^= 1u8 << t.pick(8).to_u8()
                 std.sys.Fs.write("/x.seg", b)?
                 let x = Segment.open("/x.seg")?
                 defer Segment.close(move x)

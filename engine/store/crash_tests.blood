@@ -168,8 +168,8 @@ priv layer std.sim.CutSweepTarget.LeftoverRun(len: u64): std.sim.CutSweepTarget 
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
         std.sys.Fs.make_dir_all("/data/olly/wal")?
         for dir in ["/", "/data", "/data/olly"] { olly.wal.sync_dir(dir)? }
-        olly.wal.Wal.create("/data/olly/wal", 1, 0)?.close()
-        olly.wal.truncate_file(WAL_1, len)?
+        olly.wal.Wal.create("/data/olly/wal", olly.wal.Gen { n: 1 }, 0)?.close()
+        olly.wal.truncate_file(WAL_1, olly.wal.FileOff { n: len })?
     }
     fn run() fails { std.sys.IoError } { provide { Store.Live(crash_config(true)) } {} }
     fn verify() -> bool fails { std.sys.IoError } {
@@ -198,7 +198,7 @@ test "an older WAL file that lost its header or all its bytes is damage" {
             provide { Store.Live(test_config()) } { let _ = put(LOGS, 0, 10)? }
             // Another start makes a newer file.
             provide { Store.Live(test_config()) } {}
-            olly.wal.truncate_file(WAL_1, len)?
+            olly.wal.truncate_file(WAL_1, olly.wal.FileOff { n: len })?
             provide { Store.Live(test_config()) } { assert Store.stats().integrity_errors == 1 }
             assert std.sys.Fs.exists("$WAL_1.corrupt")?
         }

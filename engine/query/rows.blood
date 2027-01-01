@@ -15,7 +15,7 @@ priv struct Hit {
     unit: u32
     row: u32
     /// Place of the row in the time order of its row group.
-    rank: u32 = 0
+    rank: olly.seg.Rank = olly.seg.Rank { n: 0 }
 }
 
 priv const LAST: Hit = Hit { hi: 0xFFFF_FFFF_FFFF_FFFF, lo: 0xFFFF_FFFF_FFFF_FFFF, unit: 0xFFFF_FFFF, row: 0xFFFF_FFFF }
@@ -100,7 +100,7 @@ priv struct RowScan {
     s: Scan
     sel: Vec<u64> = []
     list: Vec<u32> = []
-    ranks: Vec<u32> = []
+    ranks: Vec<olly.seg.Rank> = []
     ts: Vec<i64> = []
     seq: Vec<u64> = []
     top: Top
@@ -251,7 +251,7 @@ priv enum Offered {
 
 /// Offers a selected row unless it lies before the cursor or cannot beat `worst`.
 @inline
-priv fn offer_row(q: olly.core.Query, ts: i64, seq: u64, unit: u64, row: u32, rank: u32, worst: Hit, mut top: Top) -> Offered {
+priv fn offer_row(q: olly.core.Query, ts: i64, seq: u64, unit: u64, row: u32, rank: olly.seg.Rank, worst: Hit, mut top: Top) -> Offered {
     let h = Hit { hi: rank_ts(q.order_desc, ts), lo: rank_seq(q.order_desc, seq), unit: unit.to_u32(), row, rank }
     if !before(h, worst.hi, worst.lo) { return Offered.Worse }
     if q.cursor is .Some(c) {
@@ -269,7 +269,7 @@ priv fn offer_row(q: olly.core.Query, ts: i64, seq: u64, unit: u64, row: u32, ra
 priv struct Pick {
     unit: Unit
     rows: Vec<u32> = []
-    ranks: Vec<u32> = []
+    ranks: Vec<olly.seg.Rank> = []
     slots: Vec<u64> = []
 }
 

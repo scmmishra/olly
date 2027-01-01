@@ -21,7 +21,7 @@ priv struct Piece {
     /// Rows of the batch, ascending.
     rows: Vec<u32>
     /// Where each goes: its rank and its row in the row group.
-    ranks: Vec<u32>
+    ranks: Vec<Rank>
     places: Vec<u32>
     /// Place of each row of the batch from `rows[0]` on, NOWHERE for one that is not among `rows`. Empty when
     /// `rows` lie far apart.
@@ -180,7 +180,7 @@ priv fn cut_pieces(sorted: [RowRef], mut piece_of: Vec<u32>, bufs: u64) -> Vec<P
         }
         let p = piece_of[b].to_u64()
         out[p].rows.push(sorted[i].row)
-        out[p].ranks.push(i.to_u32())
+        out[p].ranks.push(Rank { n: i.to_u32() })
     }
     out
 }
@@ -188,7 +188,7 @@ priv fn cut_pieces(sorted: [RowRef], mut piece_of: Vec<u32>, bufs: u64) -> Vec<P
 /// Fills in the places, once the row of every rank is known.
 priv fn place_pieces(mut pieces: Vec<Piece>, row_of: [u32]) {
     for p in mut pieces {
-        p.places = [row_of[r.to_u64()] for r in p.ranks]
+        p.places = [row_of[r.n.to_u64()] for r in p.ranks]
         let first = p.rows[0].to_u64()
         let span = p.rows[p.rows.len() - 1].to_u64() + 1 - first
         if span > p.rows.len() * 8 { continue }

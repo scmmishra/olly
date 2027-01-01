@@ -24,8 +24,8 @@ priv struct Fetch {
 
 /// The picked rows of a dictionary column.
 priv struct PickedDict {
-    /// Offset of its chunk in the file.
-    off: u64
+    /// Where its chunk is.
+    off: FileOff
     /// Entry of each row.
     ids: Vec<u64>
     /// Values, and the index of the row of each.
@@ -46,9 +46,9 @@ pub fn Segment.materialize(s: Segment, rg: u64, rows: [u32], mut sc: Scratch) ->
     let n = rows_of(s, rg)?
     for r in rows { if r >= n { fail bad("row index out of range") } }
     if rows.len() == 0 { return [] }
-    if !need_order(s, rg, mut sc)? { return s.materialize_at(rg, rows, rows, (0, std.u32.MAX), mut sc)? }
-    let rank_of: Vec<u32> = Vec.filled(n, 0u32)
-    for i in 0..n { rank_of[sc.row_of[i].to_u64()] = i.to_u32() }
+    if !need_order(s, rg, mut sc)? { return s.materialize_at(rg, rows, [Rank { n: r } for r in rows], (0, std.u32.MAX), mut sc)? }
+    let rank_of: Vec<Rank> = Vec.filled(n, Rank { n: 0 })
+    for i in 0..n { rank_of[sc.row_of[i].to_u64()] = Rank { n: i.to_u32() } }
     s.materialize_at(rg, rows, [rank_of[r.to_u64()] for r in rows], (0, std.u32.MAX), mut sc)?
 }
 
@@ -87,15 +87,15 @@ pub fn join_columns(mut r: olly.core.Record, move part: olly.core.Record) {
 
 /// `materialize` for a caller that knows the rank of every listed row, for the columns `cols.0..cols.1` only. The
 /// fields of other columns keep their defaults.
-pub fn Segment.materialize_at(s: Segment, rg: u64, rows: [u32], ranks: [u32], cols: (u32, u32), mut sc: Scratch) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+pub fn Segment.materialize_at(s: Segment, rg: u64, rows: [u32], ranks: [Rank], cols: (u32, u32), mut sc: Scratch) -> Vec<olly.core.Record> needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let n = rows_of(s, rg)?
     if ranks.len() != rows.len() { fail bad("a rank is missing") }
     for r in rows { if r >= n { fail bad("row index out of range") } }
-    for r in ranks { if r >= n { fail bad("row index out of range") } }
+    for r in ranks { if r.n >= n { fail bad("row index out of range") } }
     if s.batch is .Some(p) { return p.rows.with { b => b.records(rows) } }
     let out: Vec<olly.core.Record> = Vec.from_fn(rows.len()) { _ => olly.core.Record { ts: 0 } }
     if rows.len() == 0 { return out }
-    fill_records(s, mut fetch_of(rg, n, rows), mut fetch_of(rg, n, ranks), cols, mut sc, mut out) catch {
+    fill_records(s, mut fetch_of(rg, n, rows), mut fetch_of(rg, n, [r.n for r in ranks]), cols, mut sc, mut out) catch {
         e => {
             release_chunks(mut sc)
             fail e

@@ -45,6 +45,19 @@ priv const VERSION: u32 = 6
 priv const MAGIC: u32 = 0x4745_534F
 priv const TRAILER_LEN: u64 = 40
 
+/// A place in a segment file, in bytes from its start. While a row group is encoded, those of its chunks count from
+/// the start of the row group.
+@derive(Copy, Eq, Show)
+pub struct FileOff {
+    pub n: u64
+}
+
+/// A row of a row group by its place in (ts, seq) order, see the top of this file. Its row number is another number.
+@derive(Copy, Eq, Ord, Show)
+pub struct Rank {
+    pub n: u32
+}
+
 /// Sanity limits for lengths read from a file.
 priv const MAX_RG_ROWS: u64 = 1_048_576
 priv const MAX_CHUNK_BYTES: u64 = 0x7FFF_FFFF
@@ -186,7 +199,7 @@ pub struct Chunk {
     /// Those of its table of parts.
     priv table_len: u32 = 0
     pub raw_len: u32
-    priv off: u64
+    priv off: FileOff
     priv sum: u64
 }
 
@@ -204,7 +217,7 @@ priv const NO_SOURCE: u32 = 0xFFFF_FFFF
 priv fn has_source(e: Enc) -> bool { e == Enc.Derived || e == Enc.DerivedBytes }
 
 /// Where the chunk starts in the file. Columns with equal chunks share one.
-pub fn Chunk.offset(c: Chunk) -> u64 { c.off }
+pub fn Chunk.offset(c: Chunk) -> FileOff { c.off }
 
 /// The fingerprint bit of a string value. Compute it once per query, then test `chunk.lo & bit`.
 pub fn fingerprint(value: [u8]) -> u64 { 1u64 << (std.hash.xxh64(value, 0) % 64) }
@@ -312,13 +325,13 @@ pub struct FileId {
 /// Bytes in the file outside the row groups, stored in parts.
 @derive(Copy)
 pub struct Blob {
-    priv off: u64
+    priv off: FileOff
     pub len: u64
     priv raw_len: u64
     priv sum: u64
 }
 
-priv const NO_BLOB: Blob = Blob { off: 0, len: 0, raw_len: 0, sum: 0 }
+priv const NO_BLOB: Blob = Blob { off: FileOff { n: 0 }, len: 0, raw_len: 0, sum: 0 }
 
 /// Orders attribute columns by (key bytes, type).
 priv fn col_cmp(key: [u8], ty: u8, other: Column) -> Ordering {
@@ -357,7 +370,7 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
     out.push_u64_le(m.max_seq)
     put_index_place(mut out, m.trace)
     put_index_place(mut out, m.body)
-    for x in [m.templates.off, m.templates.len, m.templates.raw_len, m.templates.sum] { out.push_u64_le(x) }
+    for x in [m.templates.off.n, m.templates.len, m.templates.raw_len, m.templates.sum] { out.push_u64_le(x) }
     out.push_u32_le(m.attrs.len().to_u32())
     for a in m.attrs {
         out.push_byte(a.ty)
@@ -390,7 +403,7 @@ priv fn put_chunk(mut out: Vec<u8>, col: u32, c: Chunk) {
     out.push_byte(enc_code(c.enc))
     if has_source(c.enc) { out.push_u32_le(c.source) }
     out.push_u32_le(c.present)
-    out.push_u64_le(c.off)
+    out.push_u64_le(c.off.n)
     out.push_u32_le(c.stored_len)
     out.push_u32_le(c.table_len)
     out.push_u32_le(c.raw_len)
@@ -404,13 +417,15 @@ priv fn put_chunk(mut out: Vec<u8>, col: u32, c: Chunk) {
 
 priv fn take_u8(d: [u8], mut at: u64) -> u8 fails { SegError } { take(d, mut at, 1)?[0] }
 
+priv fn take_off(d: [u8], mut at: u64) -> FileOff fails { SegError } { FileOff { n: take_u64(d, mut at)? } }
+
 priv fn take_bytes(d: [u8], mut at: u64) -> [u8] from { d } fails { SegError } {
     let n = take_u32(d, mut at)?
     take(d, mut at, n)?
 }
 
-/// Decodes a footer. `data_end` is the file offset where the footer starts.
-priv fn decode_footer(d: [u8], data_end: u64) -> Meta fails { SegError } {
+/// Decodes a footer. `data_end` is where it starts in the file.
+priv fn decode_footer(d: [u8], data_end: FileOff) -> Meta fails { SegError } {
     let at: u64 = 0
     let signal = take_u8(d, mut at)?.to_u64()
     if signal >= olly.core.SIGNAL_COUNT { fail bad("unknown signal") }
@@ -424,7 +439,7 @@ priv fn decode_footer(d: [u8], data_end: u64) -> Meta fails { SegError } {
         max_seq: take_u64(d, mut at)?
         trace: take_index_place(d, mut at, data_end)?
         body: take_index_place(d, mut at, data_end)?
-        templates: Blob { off: take_u64(d, mut at)?, len: take_u64(d, mut at)?, raw_len: take_u64(d, mut at)?, sum: take_u64(d, mut at)? }
+        templates: Blob { off: take_off(d, mut at)?, len: take_u64(d, mut at)?, raw_len: take_u64(d, mut at)?, sum: take_u64(d, mut at)? }
         attrs: []
         groups: []
         counts: CountTable.new()
@@ -454,11 +469,12 @@ priv fn decode_footer(d: [u8], data_end: u64) -> Meta fails { SegError } {
     m
 }
 
-priv fn check_span(off: u64, len: u64, end: u64) fails { SegError } {
-    if off > end || len > end - off { fail bad("data lies outside the file") }
+/// Fails unless the `len` bytes at `off` lie before `end`.
+priv fn check_span(off: FileOff, len: u64, end: FileOff) fails { SegError } {
+    if off.n > end.n || len > end.n - off.n { fail bad("data lies outside the file") }
 }
 
-priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: u64) -> RowGroup fails { SegError } {
+priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: FileOff) -> RowGroup fails { SegError } {
     let g = RowGroup {
         rows: take_u32(d, mut at)?
         min_ts: take_u64(d, mut at)?.to_i64()
@@ -493,11 +509,11 @@ priv fn decode_group(d: [u8], mut at: u64, n_attrs: u64, data_end: u64) -> RowGr
     g
 }
 
-priv fn decode_chunk(d: [u8], mut at: u64, rows: u64, data_end: u64) -> Chunk fails { SegError } {
+priv fn decode_chunk(d: [u8], mut at: u64, rows: u64, data_end: FileOff) -> Chunk fails { SegError } {
     let .Some(enc) = enc_from(take_u8(d, mut at)?) else { fail bad("unknown chunk encoding") }
     let source = if has_source(enc) { take_u32(d, mut at)?.to_u32() } else { NO_SOURCE }
     let present = take_u32(d, mut at)?.to_u32()
-    let off = take_u64(d, mut at)?
+    let off = take_off(d, mut at)?
     let stored_len = take_u32(d, mut at)?.to_u32()
     let table_len = take_u32(d, mut at)?.to_u32()
     let raw_len = take_u32(d, mut at)?.to_u32()

@@ -226,7 +226,7 @@ test "of two chunks for one column the smaller one stays, at the same place" {
         }
         assert e.buf == want && e.group.cols == [3, 20] && e.group.chunks.len() == 2
         let c = e.group.chunks.get_view(1)
-        assert c is .Some(x) && x.off == 9 && x.stored_len == 10 && x.table_len == 7 && x.raw_len == 3
+        assert c is .Some(x) && x.off.n == 9 && x.stored_len == 10 && x.table_len == 7 && x.raw_len == 3
         assert c is .Some(x) && x.enc == (if first_wins { Enc.Dict } else { Enc.Plain })
     }
 }
@@ -541,7 +541,7 @@ priv fn rows_with(b: Vec<u8>, ids: [u32], open: [bool], needle: [u8], ci: bool) 
     let _ = pack(mut packer_new(), b, [], mut stored)
     let z = lazy_new()
     z.stored = std.bytes.Bytes.from_vec(move stored)
-    lazy_start(mut z, 0, z.stored.len(), b.len())?
+    lazy_start(mut z, BufOff { n: 0 }, BufOff { n: z.stored.len() }, b.len())?
     let out: Vec<u64> = Vec.filled(words_for(ids.len()), 0u64)
     let p = slots_new()
     lazy_slots(mut z, 0, open.len(), mut p)?

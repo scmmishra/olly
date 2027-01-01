@@ -27,34 +27,42 @@ priv const ENTRY_MAGIC: u32 = 0xA7E1_5CB3
 /// `ENTRY_MAGIC` as it appears in a file.
 priv const ENTRY_MAGIC_BYTES: [u8; 4] = b"\xB3\x5C\xE1\xA7"
 
+/// The number of a WAL file. A larger number is a newer file.
+@derive(Copy, Eq, Show)
+pub struct Gen { pub n: u64 }
+
+/// A place in a WAL file, in bytes from its start.
+@derive(Copy, Eq, Show)
+pub struct FileOff { pub n: u64 }
+
 pub const HEADER_LEN: u64 = 28
 pub const ENTRY_HEAD: u64 = 32
 
 /// Largest batch in memory that one entry can hold. Its bytes in the file are fewer.
 pub const MAX_ENTRY_BYTES: u64 = 2_147_483_648
 
-priv fn encode_header(gen: u64, first_seq: u64, spare: bool) -> std.bytes.Bytes {
+priv fn encode_header(gen: Gen, first_seq: u64, spare: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(HEADER_LEN)
     b.push_bytes(if spare { SPARE_MAGIC } else { FILE_MAGIC })
-    b.push_u64_le(gen)
+    b.push_u64_le(gen.n)
     b.push_u64_le(first_seq)
     b.push_u32_le(std.hash.crc32(b))
     b
 }
 
 /// `first_seq` of a valid file header, or `.None`.
-priv fn decode_header(d: [u8], gen: u64) -> Option<u64> {
+priv fn decode_header(d: [u8], gen: Gen) -> Option<u64> {
     if d.len() < HEADER_LEN { return .None }
     if !d[0..8].eq(FILE_MAGIC) && !d[0..8].eq(SPARE_MAGIC) { return .None }
-    if std.bytes.load_u64_le(d, 8) != gen { return .None }
+    if std.bytes.load_u64_le(d, 8) != gen.n { return .None }
     if std.bytes.load_u32_le(d, 24) != std.hash.crc32(d[0..24]) { return .None }
     .Some(std.bytes.load_u64_le(d, 16))
 }
 
-priv fn head_crc(head: [u8], gen: u64, at: u64) -> u32 {
+priv fn head_crc(head: [u8], gen: Gen, at: FileOff) -> u32 {
     let place = std.bytes.Bytes.with_capacity(16)
-    place.push_u64_le(gen)
-    place.push_u64_le(at)
+    place.push_u64_le(gen.n)
+    place.push_u64_le(at.n)
     std.hash.crc32_from(std.hash.crc32(head), place)
 }
 
@@ -65,7 +73,7 @@ pub struct Frame {
 }
 
 /// Encodes a batch, whatever its `base_seq` says.
-pub fn Frame.of(signal: olly.core.Signal, rows: olly.core.RowBuf) -> Frame {
+pub fn Frame.of(signal: olly.core.Signal, rows: olly.core.RowBuf) -> Frame requires rows.len() > 0 {
     let payload: Vec<u8> = [signal.index().to_u8()]
     put_batch(mut payload, rows)
     let crc = std.hash.crc32(payload)
@@ -75,13 +83,13 @@ pub fn Frame.of(signal: olly.core.Signal, rows: olly.core.RowBuf) -> Frame {
 /// Bytes that the entry takes in a file.
 pub fn Frame.entry_len(f: Frame) -> u64 { ENTRY_HEAD + f.payload.len() }
 
-/// Appends the entry with payload `f` to `out`. `at` is the file offset where the entry will start.
-priv fn encode_entry(mut out: std.bytes.Bytes, gen: u64, at: u64, sync_at: u64, base_seq: u64, f: Frame) {
+/// Appends the entry with payload `f` to `out`. `at` is the place in the file where the entry will start.
+priv fn encode_entry(mut out: std.bytes.Bytes, gen: Gen, at: FileOff, sync_at: FileOff, base_seq: u64, f: Frame) requires sync_at.n <= at.n && f.payload.len() <= MAX_ENTRY_BYTES {
     let start = out.len()
     out.push_u32_le(ENTRY_MAGIC)
     out.push_u32_le(f.payload.len().to_u32())
     out.push_u32_le(f.crc)
-    out.push_u64_le(sync_at)
+    out.push_u64_le(sync_at.n)
     out.push_u64_le(base_seq)
     out.push_u32_le(head_crc(out.view_range(start, start + HEAD_CRC_AT), gen, at))
     out.push_bytes(f.payload)
@@ -100,19 +108,20 @@ pub struct Entry {
 priv struct Head {
     len: u64
     crc: u32
-    sync_at: u64
+    sync_at: FileOff
     base_seq: u64
 }
 
 /// The entry head at `at`, when its checksum holds and its payload fits in the file.
-priv fn decode_head(d: [u8], gen: u64, at: u64) -> Option<Head> {
+priv fn decode_head(d: [u8], gen: Gen, place: FileOff) -> Option<Head> {
+    let at = place.n
     if at > d.len() || d.len() - at < ENTRY_HEAD { return .None }
     if std.bytes.load_u32_le(d, at) != ENTRY_MAGIC { return .None }
-    if std.bytes.load_u32_le(d, at + HEAD_CRC_AT) != head_crc(d[at..at + HEAD_CRC_AT], gen, at) { return .None }
+    if std.bytes.load_u32_le(d, at + HEAD_CRC_AT) != head_crc(d[at..at + HEAD_CRC_AT], gen, place) { return .None }
     let h = Head {
         len: std.bytes.load_u32_le(d, at + 4).to_u64()
         crc: std.bytes.load_u32_le(d, at + 8)
-        sync_at: std.bytes.load_u64_le(d, at + 12)
+        sync_at: FileOff { n: std.bytes.load_u64_le(d, at + 12) }
         base_seq: std.bytes.load_u64_le(d, at + 20)
     }
     if h.len == 0 || h.len > d.len() - at - ENTRY_HEAD { return .None }
@@ -120,8 +129,8 @@ priv fn decode_head(d: [u8], gen: u64, at: u64) -> Option<Head> {
 }
 
 /// The verified entry at `at`, or `.None`.
-priv fn decode_entry(d: [u8], at: u64, h: Head) -> Option<Entry> {
-    let from = at + ENTRY_HEAD
+priv fn decode_entry(d: [u8], at: FileOff, h: Head) -> Option<Entry> {
+    let from = at.n + ENTRY_HEAD
     let payload: [u8] = d[from..from + h.len]
     if std.hash.crc32(payload) != h.crc { return .None }
     decode_payload(payload, h.base_seq)

@@ -100,7 +100,7 @@ priv fn report_columns(s: olly.seg.Segment) needs { std.sys.Fs, std.sys.Stdio, s
         let seen: Set<u64> = Set.new()
         for i in 0..g.cols.len() {
             // A shared chunk counts for the first column that has it.
-            if g.chunks[i].stored_len == 0 || !seen.insert(g.chunks[i].offset()) { continue }
+            if g.chunks[i].stored_len == 0 || !seen.insert(g.chunks[i].offset().n) { continue }
             per[g.cols[i].to_u64()] += g.chunks[i].stored_len.to_u64()
             total += g.chunks[i].stored_len.to_u64()
         }

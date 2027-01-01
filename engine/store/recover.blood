@@ -46,8 +46,8 @@ priv fn core_new(
     cfg: olly.engine.Config, wal_dir: str, seg_dir: str, move files: Shared<OpenFiles>, move wal: olly.wal.Wal, next_seq: u64,
     move frozen: Vec<MemGen>, move segs: Vec<LiveSeg>, move retired: Vec<Retired>, move batch_bytes: Shared<Atomic<u64>>, integrity_errors: u64,
 ) -> Core {
-    let active = memgen_new(wal.gen)
-    active.wal_bytes = wal.len
+    let active = memgen_new(wal.gen.n)
+    active.wal_bytes = wal.len.n
     let wal_bytes = active.wal_bytes
     let seg_bytes: u64 = 0
     for g in frozen.view_linear() { wal_bytes += g.wal_bytes }
@@ -94,14 +94,18 @@ priv fn recover(mut b: Boot, wal_dir: str, seg_dir: str) -> olly.wal.Wal needs {
     remove_replaced(mut b, seg_dir)?
     let last = last_used(wal_dir, gens)?
     for i in 0..gens.len() { recover_wal(mut b, wal_dir, gens[i], i >= last)? }
-    olly.wal.Wal.create(wal_dir, b.max_gen + 1, b.next_seq)?
+    olly.wal.Wal.create(wal_dir, olly.wal.Gen { n: b.max_gen + 1 }, b.next_seq)?
 }
 
 /// Index of the last WAL file that is not an unused spare. Only this one can have a torn tail: every
 /// older file was synced before its successor came into use.
 priv fn last_used(wal_dir: str, gens: Vec<u64>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = gens.len()
-    while n > 1 && olly.wal.is_unused_spare(std.path.join(wal_dir, olly.wal.file_name(gens[n - 1])), gens[n - 1])? { n -= 1 }
+    while n > 1 {
+        let gen = olly.wal.Gen { n: gens[n - 1] }
+        if !olly.wal.is_unused_spare(std.path.join(wal_dir, olly.wal.file_name(gen)), gen)? { break }
+        n -= 1
+    }
     n - std.num.min(n, 1)
 }
 
@@ -114,7 +118,7 @@ priv fn list_wals(mut b: Boot, wal_dir: str) -> Vec<u64> needs { std.sys.Fs } fa
     for e in std.sys.Fs.list(wal_dir)? {
         // Damaged files that were set aside still reserve their generation.
         let base = strip_corrupt(e.name)
-        let .Some(gen) = olly.wal.parse_name(base) else { continue }
+        let .Some(olly.wal.Gen { n: gen }) = olly.wal.parse_name(base) else { continue }
         if gen > MAX_GEN { continue }
         b.max_gen = std.num.max(b.max_gen, gen)
         if base.len() == e.name.len() { gens.push(gen) }
@@ -229,9 +233,10 @@ priv fn open_segment(path: str, signal: olly.core.Signal, gen: u64, part: u32) -
 
 /// Replays one WAL file into a frozen generation.
 priv fn recover_wal(mut b: Boot, wal_dir: str, gen: u64, newest: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = std.path.join(wal_dir, olly.wal.file_name(gen))
-    let r = olly.wal.replay(path, gen, newest)?
-    if r.ending == olly.wal.Ending.Torn && r.good_len < olly.wal.HEADER_LEN {
+    let wal_gen = olly.wal.Gen { n: gen }
+    let path = std.path.join(wal_dir, olly.wal.file_name(wal_gen))
+    let r = olly.wal.replay(path, wal_gen, newest)?
+    if r.ending == olly.wal.Ending.Torn && r.good_end.n < olly.wal.HEADER_LEN {
         // The process died while it made this file, so it never held a row. It has to go before the next
         // WAL file exists: a file without a header that is not the newest counts as damaged.
         std.sys.Fs.remove(path)?
@@ -241,8 +246,8 @@ priv fn recover_wal(mut b: Boot, wal_dir: str, gen: u64, newest: bool) needs { s
     let size = std.sys.Fs.stat(path)?.len
     if r.ending == olly.wal.Ending.Torn {
         // The next WAL file makes this one "not the newest", so its tail must be clean before that.
-        olly.wal.truncate_file(path, r.good_len)?
-        size = r.good_len
+        olly.wal.truncate_file(path, r.good_end)?
+        size = r.good_end.n
     }
     b.next_seq = std.num.max(b.next_seq, r.next_seq)
     b.integrity_errors += r.bad

@@ -129,7 +129,7 @@ priv fn emit_from(mut e: Enc1, source: u32, col: u32, enc: Enc, present: u64, lo
 /// `emit` into the footer.
 priv fn emit_inline(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u64) {
     let value = e.raw.clone()
-    add_chunk(mut e.group, col, Chunk { enc, present: present.to_u32(), lo, hi, raw_len: value.len().to_u32(), value, absent: [], stored_len: 0, off: 0, sum: 0 })
+    add_chunk(mut e.group, col, Chunk { enc, present: present.to_u32(), lo, hi, raw_len: value.len().to_u32(), value, absent: [], stored_len: 0, off: FileOff { n: 0 }, sum: 0 })
 }
 
 /// Appends the ints of `xs` to `e.raw` and emits the chunk. Values of more than one byte are written as byte planes, unless they are
@@ -173,7 +173,7 @@ priv fn add_stored(mut e: Enc1, col: u32, enc: Enc, present: u64, lo: u64, hi: u
     add_chunk(mut e.group, col, Chunk {
         enc, present: present.to_u32(), lo, hi, value: [], absent: []
         stored_len: (e.buf.len() - mark).to_u32(), table_len: table.to_u32(), raw_len: clamp_len(e.raw.len())
-        off: mark, sum
+        off: FileOff { n: mark }, sum
     })
 }
 
@@ -184,7 +184,7 @@ priv fn emit_const(mut e: Enc1, col: u32, value: Vec<u8>, lo: u64, hi: u64) {
     let rows = e.group.rows.to_u32()
     add_chunk(mut e.group, col, Chunk {
         enc: Enc.Const, present: rows, lo, hi, value: value.clone(), absent: []
-        stored_len: 0, raw_len: 0, off: 0, sum: 0
+        stored_len: 0, raw_len: 0, off: FileOff { n: 0 }, sum: 0
     })
 }
 
@@ -367,7 +367,7 @@ priv fn keep_smaller(mut e: Enc1) {
         let at = e.group.chunks[a].off
         e.alt.clear()
         e.alt.push_bytes(e.buf.view_range(end - b_len, end))
-        e.buf.truncate(at)
+        e.buf.truncate(at.n)
         e.buf.push_bytes(e.alt)
         e.group.chunks[b].off = at
         e.group.chunks.swap(a, b)
@@ -387,9 +387,9 @@ priv fn share_chunk(mut e: Enc1) {
     let at = e.group.chunks[last].off
     for k in 0..last {
         if e.group.chunks[k].sum != e.group.chunks[last].sum || e.group.chunks[k].stored_len.to_u64() != len { continue }
-            let from = e.group.chunks[k].off
-        if !e.buf.view_range(from, from + len).eq(e.buf.view_range(at, at + len)) { continue }
-        e.buf.truncate(at)
+        let from = e.group.chunks[k].off
+        if !e.buf.view_range(from.n, from.n + len).eq(e.buf.view_range(at.n, at.n + len)) { continue }
+        e.buf.truncate(at.n)
         e.group.chunks[last].off = from
         return
     }
@@ -806,7 +806,7 @@ priv fn gather_ids(bufs: [Shared<olly.core.RowBuf>], pieces: Vec<Piece>, col: u3
             let dst = out.slice_mut(0, rows * n)
             for i in 0..p.rows.len() {
                 let from = p.rows[i].to_u64() * n
-                let to = p.ranks[i].to_u64() * n
+                let to = p.ranks[i].n.to_u64() * n
                 std.bytes.store_u64_le_slice(mut dst, to, std.bytes.load_u64_le(ids, from))
                 if n == 16 { std.bytes.store_u64_le_slice(mut dst, to + 8, std.bytes.load_u64_le(ids, from + 8)) }
             }
@@ -1025,9 +1025,9 @@ priv fn number_runs(mut e: Enc1, bufs: [Shared<olly.core.RowBuf>], pieces: Vec<P
                     if fine { put_run_key(b.service.get(r), b.name.get(r), if b.num1.len() == 0 { 0 } else { b.num1[r] }, mut e.alt) }
                     let run = olly.core.intern(mut e.dict, if fine { e.alt.view_of() } else { b.service.get(r) }).to_u32()
                     if kinds > 0 { map[k] = run }
-                    e.tids[p.ranks[i].to_u64()] = run
+                    e.tids[p.ranks[i].n.to_u64()] = run
                 } else {
-                    e.tids[p.ranks[i].to_u64()] = map[k]
+                    e.tids[p.ranks[i].n.to_u64()] = map[k]
                 }
             }
         }
@@ -1199,11 +1199,11 @@ priv fn write_file(
     m.trace = index_lists(traces, at, mut buf)
     m.body = index_lists(words, at, mut buf)
     put_templates(at, templates.index, mut m, mut buf)
-    m.counts = finish_counts(counter, at + buf.len())
+    m.counts = finish_counts(counter, at.n + buf.len())
     put_footer(at, encode_footer(m), mut buf)
     std.sys.Fs.write_all(fd, buf)?
     std.sys.Fs.sync(fd, .Stable)?
-    WriteStats { rows: m.rows, row_groups: m.groups.len(), file_bytes: at + buf.len(), min_ts: m.min_ts, max_ts: m.max_ts }
+    WriteStats { rows: m.rows, row_groups: m.groups.len(), file_bytes: at.n + buf.len(), min_ts: m.min_ts, max_ts: m.max_ts }
 }
 
 /// The row groups of a file so far.
@@ -1215,7 +1215,7 @@ priv struct GroupsOut {
     failed: Option<std.sys.IoError> = .None
     /// What is in the file: the footer entries, the bytes, and what goes to the indexes.
     groups: Vec<RowGroup> = []
-    at: u64 = 0
+    at: FileOff = FileOff { n: 0 }
     traces: Vec<Vec<u32>> = []
     words: Vec<Vec<u32>> = []
     templates: TemplateIndexer
@@ -1229,9 +1229,9 @@ priv fn hand_over(out: Mutex<GroupsOut>, tmp: str, fd: std.os.Fd, i: u64, move g
     loop {
         let ready = out.with { mut o =>
             let k = o.groups.len()
-            if o.writing || o.failed.is_some() || k == o.waiting.len() || o.waiting[k].is_none() { return Option<(GroupOut, u64)>.None }
+            if o.writing || o.failed.is_some() || k == o.waiting.len() || o.waiting[k].is_none() { return Option<(GroupOut, FileOff)>.None }
             o.writing = true
-            let .Some(x) = std.mem.take(mut o.waiting[k]) else { return Option<(GroupOut, u64)>.None }
+            let .Some(x) = std.mem.take(mut o.waiting[k]) else { return Option<(GroupOut, FileOff)>.None }
             .Some((x, o.at))
         }
         // The worker that gets a row group is the only one to write until it says that it is done.
@@ -1240,7 +1240,7 @@ priv fn hand_over(out: Mutex<GroupsOut>, tmp: str, fd: std.os.Fd, i: u64, move g
         out.with { mut o =>
             o.writing = false
             if wrote is .Err(e) { o.failed = .Some(e.clone()) }
-            o.at += first.bytes.len()
+            o.at.n += first.bytes.len()
             o.traces.push(std.mem.take(mut first.trace))
             o.words.push(std.mem.take(mut first.body.keys))
             add_templates(mut o.templates, first.body.templates, first.body.rows)
@@ -1251,11 +1251,11 @@ priv fn hand_over(out: Mutex<GroupsOut>, tmp: str, fd: std.os.Fd, i: u64, move g
     }
 }
 
-/// Writes the chunks of a row group at file offset `at`.
-priv fn write_row_group(tmp: str, fd: std.os.Fd, at: u64, mut g: GroupOut) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Writes the chunks of a row group, which go to `at`.
+priv fn write_row_group(tmp: str, fd: std.os.Fd, at: FileOff, mut g: GroupOut) needs { std.sys.Fs } fails { std.sys.IoError } {
     for c in mut g.group.chunks {
         if c.raw_len.to_u64() > MAX_CHUNK_BYTES { fail std.sys.IoError { kind: .Invalid, path: tmp.clone() } }
-        if c.stored_len > 0 { c.off += at }
+        if c.stored_len > 0 { c.off.n += at.n }
     }
     std.sys.Fs.write_all(fd, g.bytes)?
 }
@@ -1302,22 +1302,22 @@ priv fn new_meta(signal: olly.core.Signal, gen: u64, refs: [RowRef]) -> Meta {
     }
 }
 
-/// Appends the template index to `out`, which goes to file offset `base`.
-priv fn put_templates(base: u64, t: TemplateIndex, mut m: Meta, mut out: Vec<u8>) {
+/// Appends the template index to `out`, which goes to `base` in the file.
+priv fn put_templates(base: FileOff, t: TemplateIndex, mut m: Meta, mut out: Vec<u8>) {
     if t.uses.len() == 0 { return }
     let cuts: Vec<Cut> = []
     let raw = encode_templates(t, mut cuts)
     let from = out.len()
     let _ = pack(mut packer_new(), raw, cuts, mut out)
-    m.templates = Blob { off: base + from, len: out.len() - from, raw_len: raw.len(), sum: std.hash.xxh64(out.view_range(from, out.len()), 0) }
+    m.templates = Blob { off: FileOff { n: base.n + from }, len: out.len() - from, raw_len: raw.len(), sum: std.hash.xxh64(out.view_range(from, out.len()), 0) }
 }
 
-/// Appends a footer and the trailer to `out`, which goes to file offset `base`.
-priv fn put_footer(base: u64, footer: [u8], mut out: Vec<u8>) {
+/// Appends a footer and the trailer to `out`, which goes to `base` in the file.
+priv fn put_footer(base: FileOff, footer: [u8], mut out: Vec<u8>) {
     let mark = out.len()
     let _ = pack(mut packer_new(), footer, [], mut out)
     let t: Vec<u8> = []
-    t.push_u64_le(base + mark)
+    t.push_u64_le(base.n + mark)
     t.push_u32_le((out.len() - mark).to_u32())
     t.push_u32_le(footer.len().to_u32())
     t.push_u64_le(std.hash.xxh64(out.view_range(mark, out.len()), 0))

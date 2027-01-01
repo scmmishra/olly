@@ -10,7 +10,7 @@ namespace olly.seg
 priv struct Joiner {
     meta: Meta
     /// Bytes written.
-    at: u64
+    at: FileOff
     templates: TemplateIndexer
     counter: Counter
     buf: std.bytes.Bytes
@@ -40,27 +40,28 @@ pub fn join_segments(path: str, signal: olly.core.Signal, gen: u64, segs: [Share
     let working: Atomic<u64> = Atomic.new(0u64)
     worker_begin(gate, working)
     defer worker_end(gate, working)
-    let j = Joiner { meta: joined_meta(signal, gen, segs), at: 0, templates: template_indexer_new(), counter: counter_new(), buf: std.bytes.Bytes.new() }
+    let j = Joiner { meta: joined_meta(signal, gen, segs), at: FileOff { n: 0 }, templates: template_indexer_new(), counter: counter_new(), buf: std.bytes.Bytes.new() }
     j.meta.replaces = replaces.clone()
     for s in segs { join_shared(s, fd, mut j)? }
     let out: Vec<u8> = []
     for body in [false, true] {
-        let index = merge_indexes(segs, body, j.at, mut out) { mut piece =>
+        let base = j.at
+        let index = merge_indexes(segs, body, base, mut out) { mut piece =>
             std.sys.Fs.write_all(fd, piece)?
-            j.at += piece.len()
+            j.at.n += piece.len()
             piece.clear()
         }?
         if body { j.meta.body = index } else { j.meta.trace = index }
         std.sys.Fs.write_all(fd, out)?
-        j.at += out.len()
+        j.at.n += out.len()
         out.clear()
     }
     put_templates(j.at, j.templates.index, mut j.meta, mut out)
-    j.meta.counts = finish_counts(j.counter, j.at + out.len())
+    j.meta.counts = finish_counts(j.counter, j.at.n + out.len())
     put_footer(j.at, encode_footer(j.meta), mut out)
     std.sys.Fs.write_all(fd, out)?
     std.sys.Fs.sync(fd, .Stable)?
-    WriteStats { rows: j.meta.rows, row_groups: j.meta.groups.len(), file_bytes: j.at + out.len(), min_ts: j.meta.min_ts, max_ts: j.meta.max_ts }
+    WriteStats { rows: j.meta.rows, row_groups: j.meta.groups.len(), file_bytes: j.at.n + out.len(), min_ts: j.meta.min_ts, max_ts: j.meta.max_ts }
 }
 
 /// The footer of the joined segment without its row groups and indexes.
@@ -103,23 +104,23 @@ priv fn join_one(s: Segment, fd: std.os.Fd, mut j: Joiner) needs { std.sys.Fs, s
     let base = j.at
     // Chunks lie back to back from the start of the file.
     let end: u64 = 0
-    for g in s.meta.groups { for c in g.chunks { end = std.num.max(end, c.off + c.stored_len.to_u64()) } }
+    for g in s.meta.groups { for c in g.chunks { end = std.num.max(end, c.off.n + c.stored_len.to_u64()) } }
     let from: u64 = 0
     while from < end {
         let n = std.num.min(end - from, COPY_BYTES)
         j.buf.clear()
-        read_file(s, from, n, mut j.buf)?
+        read_file(s, FileOff { n: from }, n, mut j.buf)?
         std.sys.Fs.write_all(fd, j.buf)?
         from += n
     }
-    j.at += end
+    j.at.n += end
     let ids: Vec<u32> = [j.meta.attr_col(a.key, a.ty) ?? NOWHERE for a in s.meta.attrs]
     for group in s.meta.groups {
         let g = group.clone()
         // Both segments have their columns in the same order, so the new ids ascend as well.
         for col in mut g.cols { col = joined_col(ids, col) }
         for c in mut g.chunks {
-            if c.stored_len > 0 { c.off += base }
+            if c.stored_len > 0 { c.off.n += base.n }
             if c.source != NO_SOURCE { c.source = joined_col(ids, c.source) }
         }
         j.meta.groups.push(g)

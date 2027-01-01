@@ -251,8 +251,18 @@ priv fn put_varint(mut out: Vec<u8>, x: u64) {
 
 // ---- reading ----
 
+/// A place in a buffer in memory, in bytes from its start.
+@derive(Copy, Eq)
+priv struct BufOff {
+    n: u64
+}
+
+/// The place of bytes that are not in memory yet.
+priv const UNREAD: BufOff = BufOff { n: std.u64.MAX }
+
 @derive(Copy)
 priv struct Part {
+    /// Place among the raw bytes of the chunk.
     raw_at: u64
     raw_len: u64
     /// Offset among the stored bytes of the parts.
@@ -260,8 +270,8 @@ priv struct Part {
     len: u64
     padded: bool
     block: u32
-    /// Place of its raw bytes: in `Lazy.raw`, or for a part that is stored as it is, in the stored bytes. NO_PLACE until it is needed.
-    pos: u64 = NO_PLACE
+    /// Place of its raw bytes: in `Lazy.raw`, or for a part that is stored as it is, in the stored bytes. UNREAD until it is needed.
+    pos: BufOff = UNREAD
 }
 
 @inline
@@ -274,17 +284,17 @@ priv struct Block {
     len: u64
     sum: u32
     checked: bool = false
-    /// Place of its bytes in the buffer, NO_PLACE when they are not read yet.
-    pos: u64 = NO_PLACE
+    /// Place of its bytes in the buffer.
+    pos: BufOff = UNREAD
 }
 
 /// A range of the file whose bytes are in memory.
 @derive(Copy)
 priv struct Held {
-    off: u64
+    off: FileOff
     len: u64
     /// Place in `Lazy.held`.
-    at: u64
+    at: BufOff
 }
 
 /// What reading has cost so far, for measurements.
@@ -332,20 +342,20 @@ priv fn lazy_new() -> Lazy {
 }
 
 /// Starts to read the chunk at `stored[from..to]`.
-priv fn lazy_start(mut z: Lazy, from: u64, to: u64, raw_len: u64) fails { SegError } {
+priv fn lazy_start(mut z: Lazy, from: BufOff, to: BufOff, raw_len: u64) fails { SegError } {
     z.from_held = false
-    lazy_open(mut z, from, to, to - from, raw_len)?
+    lazy_open(mut z, from, to, to.n - from.n, raw_len)?
 }
 
 /// Starts to read a chunk of `len` bytes. Those at `from..to` of the buffer are its first ones, with at least the table. `lazy_want` names
 /// the blocks that are missing.
-priv fn lazy_open(mut z: Lazy, from: u64, to: u64, len: u64, raw_len: u64) fails { SegError } {
+priv fn lazy_open(mut z: Lazy, from: BufOff, to: BufOff, len: u64, raw_len: u64) fails { SegError } {
     z.parts.clear()
     z.blocks.clear()
     z.raw.clear()
     z.last = 0
     z.raw_len = 0
-    let d = if z.from_held { z.held.view_range(from, to) } else { z.stored.view_range(from, to) }
+    let d = if z.from_held { z.held.view_range(from.n, to.n) } else { z.stored.view_range(from.n, to.n) }
     let at: u64 = 0
     let n = take_varint(d, mut at)?
     if n > d.len() { fail bad("more parts than bytes") }
@@ -369,7 +379,7 @@ priv fn lazy_open(mut z: Lazy, from: u64, to: u64, len: u64, raw_len: u64) fails
     let sums = take(d, mut at, z.blocks.len() * 4)?
     for k in 0..z.blocks.len() {
         z.blocks[k].sum = std.bytes.load_u32_le(sums, k * 4)
-        if at + z.blocks[k].at + z.blocks[k].len <= d.len() { z.blocks[k].pos = from + at + z.blocks[k].at }
+        if at + z.blocks[k].at + z.blocks[k].len <= d.len() { z.blocks[k].pos = BufOff { n: from.n + at + z.blocks[k].at } }
     }
     if raw_at != raw_len || stored_at != len - at { fail bad("chunk length mismatch") }
     z.raw_len = raw_len
@@ -384,7 +394,7 @@ priv fn lazy_bytes(mut z: Lazy, d: [u8]) {
     z.raw.push_bytes(d)
     z.raw_len = d.len()
     // A padded part is never taken for a plain one.
-    if d.len() > 0 { z.parts.push(Part { raw_at: 0, raw_len: d.len(), at: 0, len: 0, padded: true, block: 0, pos: 0 }) }
+    if d.len() > 0 { z.parts.push(Part { raw_at: 0, raw_len: d.len(), at: 0, len: 0, padded: true, block: 0, pos: BufOff { n: 0 } }) }
 }
 
 priv fn take_varint(d: [u8], mut at: u64) -> u64 fails { SegError } {
@@ -401,18 +411,27 @@ priv fn take_varint(d: [u8], mut at: u64) -> u64 fails { SegError } {
 priv fn part_bytes(mut z: Lazy, p: Part) -> [u8] from { z } fails { SegError } {
     let k = p.block.to_u64()
     let b = z.blocks[k]
-    if b.pos == NO_PLACE { fail bad("a part was not read") }
+    if b.pos == UNREAD { fail bad("a part was not read") }
     if !b.checked {
         let t0 = std.perf.now_ns()
-        let sum = block_sum(if z.from_held { z.held.view_range(b.pos, b.pos + b.len) } else { z.stored.view_range(b.pos, b.pos + b.len) })
+        let sum = block_sum(loaded(z, b.pos, b.len))
         if sum != b.sum { fail bad("chunk checksum mismatch") }
         z.blocks[k].checked = true
         z.cost.hashed_bytes += b.len
         z.cost.hash_ns += std.perf.now_ns() - t0
     }
-    let at = b.pos + p.at - b.at
-    if z.from_held { z.held.view_range(at, at + p.len) } else { z.stored.view_range(at, at + p.len) }
+    loaded(z, place_in(b, p), p.len)
 }
+
+/// The `len` bytes at `at` of the buffer that holds the stored bytes of this chunk.
+@inline
+priv fn loaded(z: Lazy, at: BufOff, len: u64) -> [u8] from { z } {
+    if z.from_held { z.held.view_range(at.n, at.n + len) } else { z.stored.view_range(at.n, at.n + len) }
+}
+
+/// Where the stored bytes of part `p` are, which is in block `b`.
+@inline
+priv fn place_in(b: Block, p: Part) -> BufOff { BufOff { n: b.pos.n + p.at - b.at } }
 
 /// Expands all parts and returns the raw bytes.
 priv fn lazy_all(mut z: Lazy) -> [u8] from { z } fails { SegError } { lazy_get(mut z, 0, z.raw_len)? }
@@ -446,7 +465,7 @@ priv fn expand_wide(mut z: Lazy) needs { std.tasks.Tasks } fails { SegError } {
     }
     // Now no part is plain for a reader: all lie in `raw`.
     for p in mut z.parts {
-        p.pos = p.raw_at
+        p.pos = BufOff { n: p.raw_at }
         p.len = 0
     }
 }
@@ -462,8 +481,8 @@ priv fn expand_some(parts: [Part], blocks: [Block], stored: [u8], most: u64) -> 
         if size >= most { break }
         size += p.raw_len
         let b = blocks[p.block.to_u64()]
-        let at = b.pos + p.at - b.at
-        expand_part(p, stored[at..at + p.len], mut zs, mut frame, mut padded, mut out)?
+        let at = place_in(b, p)
+        expand_part(p, stored[at.n..at.n + p.len], mut zs, mut frame, mut padded, mut out)?
     }
     out
 }
@@ -496,15 +515,15 @@ priv fn lazy_get(mut z: Lazy, from: u64, len: u64) -> [u8] from { z } fails { Se
     if from > z.raw_len || len > z.raw_len - from { fail bad("chunk is too short") }
     if len == 0 { return z.raw.view_range(0, 0) }
     let p = z.parts[z.last]
-    if from >= p.raw_at && from + len <= p.raw_at + p.raw_len && p.pos != NO_PLACE { return raw_slice(z, p, from, len) }
+    if from >= p.raw_at && from + len <= p.raw_at + p.raw_len && p.pos != UNREAD { return raw_slice(z, p, from, len) }
     lazy_find(mut z, from, len)?
 }
 
 /// `len` raw bytes from `from` on. Part `p`, and after it parts that lie side by side with it, hold them.
 @inline
 priv fn raw_slice(z: Lazy, p: Part, from: u64, len: u64) -> [u8] from { z } {
-    let at = p.pos + from - p.raw_at
-    if !is_plain(p) { z.raw.view_range(at, at + len) } else if z.from_held { z.held.view_range(at, at + len) } else { z.stored.view_range(at, at + len) }
+    let at = BufOff { n: p.pos.n + from - p.raw_at }
+    if is_plain(p) { loaded(z, at, len) } else { z.raw.view_range(at.n, at.n + len) }
 }
 
 /// The part with raw byte `at`.
@@ -530,7 +549,7 @@ priv fn lazy_find(mut z: Lazy, from: u64, len: u64) -> [u8] from { z } fails { S
         place_part(mut z, k)?
         if k > first {
             let a = z.parts[k - 1]
-            joined = joined && is_plain(a) == is_plain(z.parts[k]) && a.pos + a.raw_len == z.parts[k].pos
+            joined = joined && is_plain(a) == is_plain(z.parts[k]) && a.pos.n + a.raw_len == z.parts[k].pos.n
         }
         k += 1
     }
@@ -550,17 +569,16 @@ priv fn lazy_find(mut z: Lazy, from: u64, len: u64) -> [u8] from { z } fails { S
 /// Makes sure that the raw bytes of part `i` are in memory.
 priv fn place_part(mut z: Lazy, i: u64) fails { SegError } {
     let p = z.parts[i]
-    if p.pos != NO_PLACE { return }
+    if p.pos != UNREAD { return }
     if is_plain(p) {
         let _ = part_bytes(mut z, p)?
         let b = z.blocks[p.block.to_u64()]
-        z.parts[i].pos = b.pos + p.at - b.at
+        z.parts[i].pos = place_in(b, p)
         return
     }
-    let at = z.raw.len()
+    let at = BufOff { n: z.raw.len() }
     let _ = part_bytes(mut z, p)?
-    let b = z.blocks[p.block.to_u64()]
-    let from = b.pos + p.at - b.at
+    let from = place_in(z.blocks[p.block.to_u64()], p).n
     let src = if z.from_held { z.held.view_range(from, from + p.len) } else { z.stored.view_range(from, from + p.len) }
     let t0 = std.perf.now_ns()
     expand_part(p, src, mut z.zs, mut z.frame, mut z.padded, mut z.raw)?
@@ -578,7 +596,7 @@ priv fn lazy_want(z: Lazy, want: [(u64, u64)]) -> Vec<(u64, u64)> {
         let k = part_at(z, from)
         while k < z.parts.len() && z.parts[k].raw_at < to {
             let b = z.parts[k].block.to_u64()
-            need[b] = z.blocks[b].pos == NO_PLACE
+            need[b] = z.blocks[b].pos == UNREAD
             k += 1
         }
     }

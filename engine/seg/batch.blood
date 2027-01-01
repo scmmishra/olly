@@ -35,8 +35,8 @@ priv struct BatchCol {
     shared: u32
 }
 
-/// Summarises the rows, which are at least one.
-pub fn NewBatch.of(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> NewBatch {
+/// Summarises the rows.
+pub fn NewBatch.of(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> NewBatch requires rows.len() > 0 {
     let n = rows.len()
     let g = RowGroup { rows: n, min_ts: rows.min_ts, max_ts: rows.max_ts, cols: [], chunks: [], runs: [k.rows for k in rows.kinds], mixed: true }
     if g.runs.len() == 0 { g.runs.push(n.to_u32()) }
@@ -101,11 +101,11 @@ pub fn Segment.is_batch(s: Segment) -> bool { s.batch is .Some(_) }
 // ---- summaries ----
 
 priv fn batch_chunk(present: u64, lo: u64, hi: u64, raw_len: u64) -> Chunk {
-    Chunk { enc: Enc.Batch, present: present.to_u32(), lo, hi, value: [], absent: [], stored_len: 0, raw_len: clamp_len(raw_len), off: 0, sum: 0 }
+    Chunk { enc: Enc.Batch, present: present.to_u32(), lo, hi, value: [], absent: [], stored_len: 0, raw_len: clamp_len(raw_len), off: FileOff { n: 0 }, sum: 0 }
 }
 
 priv fn const_chunk(rows: u64, value: Vec<u8>, lo: u64, hi: u64) -> Chunk {
-    Chunk { enc: Enc.Const, present: rows.to_u32(), lo, hi, value: value.clone(), absent: [], stored_len: 0, raw_len: 0, off: 0, sum: 0 }
+    Chunk { enc: Enc.Const, present: rows.to_u32(), lo, hi, value: value.clone(), absent: [], stored_len: 0, raw_len: 0, off: FileOff { n: 0 }, sum: 0 }
 }
 
 priv fn add_core_chunks(b: olly.core.RowBuf, mut g: RowGroup) {
@@ -504,7 +504,7 @@ priv fn batch_search(b: olly.core.RowBuf, find: (olly.core.StrList, mut Vec<u64>
 }
 
 /// `RankWalk.take` for a batch, where every rank is the row of that number.
-priv fn take_batch(b: olly.core.RowBuf, mut w: RankWalk, runs: [u64], rows: [u64], most: u64, mut ranks: Vec<u32>, mut out: Vec<u32>) {
+priv fn take_batch(b: olly.core.RowBuf, mut w: RankWalk, runs: [u64], rows: [u64], most: u64, mut ranks: Vec<Rank>, mut out: Vec<u32>) {
     let (lo, hi) = w.range
     w.left = (std.num.max(w.left.0, lo), std.num.min(w.left.1, hi))
     let n: u64 = 0
@@ -513,7 +513,7 @@ priv fn take_batch(b: olly.core.RowBuf, mut w: RankWalk, runs: [u64], rows: [u64
         if w.desc { w.left.1 = r } else { w.left.0 = r + 1 }
         if runs.len() > 0 && !bit(runs, if b.kinds.len() == 0 { 0 } else { b.kind_of[r].to_u64() }) { continue }
         if rows.len() > 0 && !bit(rows, r) { continue }
-        ranks.push(r.to_u32())
+        ranks.push(Rank { n: r.to_u32() })
         out.push(r.to_u32())
         n += 1
     }
@@ -528,7 +528,7 @@ pub fn Segment.to_rows(s: Segment, rg: u64, mut sc: Scratch) -> olly.core.RowBuf
     let row_of: Vec<u32> = if need_order(s, rg, mut sc)? { sc.row_of.clone() } else { Vec.from_fn(n) { i => i.to_u32() } }
     let b = olly.core.RowBuf.new()
     let seqs: Vec<u64> = []
-    s.read_times(rg, Vec.from_fn(n) { i => i.to_u32() }, mut sc, mut b.ts, mut seqs)?
+    s.read_times(rg, Vec.from_fn(n) { i => Rank { n: i.to_u32() } }, mut sc, mut b.ts, mut seqs)?
     b.min_ts = b.ts[0]
     b.max_ts = b.ts[n - 1]
     let (lo, hi) = min_max(seqs)

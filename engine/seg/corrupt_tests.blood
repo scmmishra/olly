@@ -104,7 +104,7 @@ priv fn mutate(mut d: Vec<u8>, mut t: std.Tape) {
 /// Replaces the footer of a segment file and gives it valid checksums.
 priv fn with_footer(file: Vec<u8>, footer: Vec<u8>) -> Vec<u8> {
     let out = file[0..std.bytes.load_u64_le(file, file.len() - TRAILER_LEN)].to_vec()
-    put_footer(0, footer, mut out)
+    put_footer(FileOff { n: 0 }, footer, mut out)
     out
 }
 

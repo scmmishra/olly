@@ -149,7 +149,7 @@ priv fn merge_segments(core: Core, m: Merge) -> u64 needs { std.sys.Fs, std.task
     let gen: u64 = 0
     for s in m.inputs.view_linear() {
         // The flush that wrote it is about to delete this file.
-        if std.sys.Fs.exists(std.path.join(core.wal_dir, olly.wal.file_name(s.gen)))? { return 0 }
+        if std.sys.Fs.exists(std.path.join(core.wal_dir, olly.wal.file_name(olly.wal.Gen { n: s.gen })))? { return 0 }
         gen = std.num.max(gen, s.gen)
     }
     let tmp = std.path.join(core.seg_dir, "${m.signal.name()}-merge$TMP_SUFFIX")

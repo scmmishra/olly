@@ -313,7 +313,7 @@ priv fn rotate(core: Core, mut w: Writer) needs { std.sys.Fs } fails { std.sys.I
     old.close()
     w.must_rotate = false
     core.view.with { mut v =>
-        let next = memgen_new(gen)
+        let next = memgen_new(gen.n)
         next.wal_bytes = olly.wal.HEADER_LEN
         let old = std.mem.replace(mut v.active, move next)
         v.frozen.push_linear(move old)
@@ -329,7 +329,7 @@ priv fn next_wal(core: Core, mut w: Writer) -> olly.wal.Wal needs { std.sys.Fs }
         s.close()
         core.view.with { mut v => v.wal_bytes -= olly.wal.HEADER_LEN }
     }
-    let gen = w.wal.gen + 1
+    let gen = olly.wal.Gen { n: w.wal.gen.n + 1 }
     let r = try olly.wal.Wal.create(core.wal_dir, gen, w.next_seq)
     match move r {
         .Ok(next) => {
@@ -350,11 +350,11 @@ priv const SPARE_SEQS: u64 = 16_777_216
 /// Makes the spare WAL file when the active generation has rows and there is none. Only the holder of
 /// `maint` calls this.
 priv fn prepare_spare(core: Core) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let plan: Option<(u64, u64)> = core.writer.with { mut w =>
+    let plan: Option<(olly.wal.Gen, u64)> = core.writer.with { mut w =>
         let idle = core.view.with { v => v.active.rows == 0 }
         if idle || w.spare.is_some() || w.must_rotate || w.next_seq > std.u64.MAX - SPARE_SEQS { return .None }
         w.preparing = true
-        .Some((w.wal.gen + 1, w.next_seq + SPARE_SEQS))
+        .Some((olly.wal.Gen { n: w.wal.gen.n + 1 }, w.next_seq + SPARE_SEQS))
     }
     let .Some((gen, first_seq)) = plan else { return }
     let r = try olly.wal.Wal.create_spare(core.wal_dir, gen, first_seq)
@@ -380,7 +380,7 @@ priv fn prepare_spare(core: Core) needs { std.sys.Fs } fails { std.sys.IoError }
 }
 
 /// Removes what a failed `Wal.create` left behind. True when it is certain that no newer file remains.
-priv fn remove_new_wal(core: Core, gen: u64) -> bool needs { std.sys.Fs } {
+priv fn remove_new_wal(core: Core, gen: olly.wal.Gen) -> bool needs { std.sys.Fs } {
     let path = std.path.join(core.wal_dir, olly.wal.file_name(gen))
     let r = try std.sys.Fs.remove(path)
     if r is .Err(e) && !(e.kind is .NotFound) { return false }

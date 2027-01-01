@@ -3,15 +3,15 @@ namespace olly.wal
 /// An open WAL file of one generation. Writes go to the end of the file.
 /// Not a `linear struct`, so that shared state can hold it; `fd` still forces a `close`.
 pub struct Wal {
-    pub gen: u64
+    pub gen: Gen
     pub path: str
     /// What the file header says: rows of older generations have smaller sequence numbers.
     pub first_seq: u64
     fd: std.os.Fd
     /// File length covered by the last good sync. Everything after it may still be lost.
-    pub synced: u64
+    pub synced: FileOff
     /// File length including entries that are written but not synced.
-    pub len: u64
+    pub len: FileOff
     /// Set by a failed write or sync: the bytes after `synced` are unknown until `rollback`.
     broken: bool
     scratch: std.bytes.Bytes
@@ -20,17 +20,17 @@ pub struct Wal {
 /// Encoding buffers above this size are given back after a write.
 priv const KEEP_SCRATCH: u64 = 16_777_216
 
-pub fn file_name(gen: u64) -> str {
+pub fn file_name(gen: Gen) -> str {
     let b = std.bytes.Bytes.with_capacity(20)
-    b.push_hex(gen, 16, .Lower)
+    b.push_hex(gen.n, 16, .Lower)
     b.push_str(".wal")
     b.into_str_lossy()
 }
 
 /// Generation of a WAL file name made by `file_name`, or `.None` for any other name.
-pub fn parse_name(name: str) -> Option<u64> {
+pub fn parse_name(name: str) -> Option<Gen> {
     if name.len() != 20 || !name.ends_with(".wal") { return .None }
-    parse_hex(name, 0, 16)
+    .Some(Gen { n: parse_hex(name, 0, 16)? })
 }
 
 /// Reads the lowercase hex digits `name[from..to]`.
@@ -54,17 +54,17 @@ pub fn parse_hex(name: [u8], from: u64, to: u64) -> Option<u64> {
 
 /// Creates (or empties) the WAL file of `gen` in `dir`. The file and its name are durable on return.
 /// The file before it must not have a torn tail.
-pub fn Wal.create(dir: str, gen: u64, first_seq: u64) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Wal.create(dir: str, gen: Gen, first_seq: u64) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
     create(dir, gen, first_seq, false)?
 }
 
 /// Like `create`, for a file made ahead of time: the file before it may still take entries.
 /// `first_seq` must be at least the next unused sequence number at the time this file gets its first entry.
-pub fn Wal.create_spare(dir: str, gen: u64, first_seq: u64) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Wal.create_spare(dir: str, gen: Gen, first_seq: u64) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
     create(dir, gen, first_seq, true)?
 }
 
-priv fn create(dir: str, gen: u64, first_seq: u64, spare: bool) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn create(dir: str, gen: Gen, first_seq: u64, spare: bool) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, file_name(gen))
     let fd = std.sys.Fs.open(path, .Append)?
     let r = try write_header(dir, fd, encode_header(gen, first_seq, spare))
@@ -72,7 +72,7 @@ priv fn create(dir: str, gen: u64, first_seq: u64, spare: bool) -> Wal needs { s
         std.sys.Fs.close_quiet(move fd)
         fail e.with_path(path)
     }
-    Wal { gen, path, first_seq, fd, synced: HEADER_LEN, len: HEADER_LEN, broken: false, scratch: std.bytes.Bytes.new() }
+    Wal { gen, path, first_seq, fd, synced: FileOff { n: HEADER_LEN }, len: FileOff { n: HEADER_LEN }, broken: false, scratch: std.bytes.Bytes.new() }
 }
 
 priv fn write_header(dir: str, fd: std.os.Fd, header: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -84,7 +84,7 @@ priv fn write_header(dir: str, fd: std.os.Fd, header: std.bytes.Bytes) needs { s
 
 /// True when the file may have been made while the file before it still took entries, and holds no good
 /// entry: an unused spare, or a file whose header is incomplete because the process died.
-pub fn is_unused_spare(path: str, gen: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn is_unused_spare(path: str, gen: Gen) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let d = std.sys.Fs.read(path)?
     if decode_header(d, gen).is_some() && !d[0..8].eq(SPARE_MAGIC) { return false }
     !has_entry(d, gen)
@@ -97,7 +97,7 @@ pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Adds one entry to the next `write`.
 pub fn Wal.append(mut w: Wal, base_seq: u64, f: Frame) {
-    let at = w.len + w.scratch.len()
+    let at = FileOff { n: w.len.n + w.scratch.len() }
     encode_entry(mut w.scratch, w.gen, at, w.synced, base_seq, f)
 }
 
@@ -114,7 +114,7 @@ pub fn Wal.write(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
         w.broken = true
         fail e.with_path(w.path)
     }
-    w.len += n
+    w.len.n += n
 }
 
 priv fn Wal.drop_scratch(mut w: Wal) {
@@ -147,8 +147,8 @@ pub fn Wal.rollback(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
     w.broken = false
 }
 
-priv fn truncate_synced(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.truncate(fd, len)?
+priv fn truncate_synced(fd: std.os.Fd, end: FileOff) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(fd, end.n)?
     std.sys.Fs.sync(fd, .Stable)?
 }
 
@@ -157,9 +157,9 @@ pub fn Wal.close(move w: Wal) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-/// Durably cuts the WAL file at `path` to `len` bytes. Recovery uses it to drop a torn tail.
-pub fn truncate_file(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Durably cuts the WAL file at `path` at `end`. Recovery uses it to drop a torn tail.
+pub fn truncate_file(path: str, end: FileOff) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
-    truncate_synced(fd, len)?
+    truncate_synced(fd, end)?
 }

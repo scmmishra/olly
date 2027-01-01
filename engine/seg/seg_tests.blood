@@ -191,7 +191,7 @@ priv fn read_columns(s: Segment, rg: u64) -> Vec<olly.core.Record> needs { std.s
     let seq: Vec<u64> = []
     let same: Vec<i64> = []
     let row_of = rank_rows(s, rg)?
-    s.read_times(rg, Vec.from_fn(rows) { i => i.to_u32() }, mut sc, mut same, mut seq)?
+    s.read_times(rg, Vec.from_fn(rows) { i => Rank { n: i.to_u32() } }, mut sc, mut same, mut seq)?
     for i in 0..rows {
         out[i].ts = ts[i]
         assert same[i] == ts[row_of[i].to_u64()]

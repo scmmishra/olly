@@ -39,7 +39,7 @@ test "a key index gives back the row groups of every key" (seed: u64, mut t: std
         let groups = [1u64, 2, 31, 64, 65, 256, 300][t.pick(7)]
         let lists = draw_lists(groups, [3u64, 200, 2000 / groups + 40][t.pick(3)], mut t)
         let blob: Vec<u8> = []
-        let x = index_lists(lists, 0, mut blob)
+        let x = index_lists(lists, FileOff { n: 0 }, mut blob)
         assert x.len() == blob.len()
         let wrong: u64 = 0
         for l in lists {
@@ -63,7 +63,7 @@ test "pairs take about two bytes and sets less" {
             l
         }
         let blob: Vec<u8> = []
-        let x = index_lists(lists, 0, mut blob)
+        let x = index_lists(lists, FileOff { n: 0 }, mut blob)
         assert blob.len() < 26 * 40_000 * 9 / 4 && x.ends.len() == 1024
         for e in 1..x.ends.len() { assert x.ends[e] - x.ends[e - 1] < 6000 }
     }
@@ -73,7 +73,7 @@ test "a damaged bucket is reported and never traps" (seed: u64, mut t: std.Tape)
     provide { std.tasks.PoolTasks } {
         let groups = 1 + t.pick(40)
         let blob: Vec<u8> = []
-        let x = index_lists(draw_lists(groups, 30, mut t), 0, mut blob)
+        let x = index_lists(draw_lists(groups, 30, mut t), FileOff { n: 0 }, mut blob)
         if x.ends.len() == 0 { return }
         assert x.ends.len() == 1
         for _ in 0..60 {
@@ -119,10 +119,10 @@ test "merged indexes equal the index of all row groups" (seed: u64, mut t: std.T
             segs.push_linear(Shared.new(Segment.open("/$k.seg")?))
         }
         let blob: Vec<u8> = []
-        let merged: Option<KeyIndex> = try (merge_indexes(segs.view_linear(), false, 0, mut blob) { mut _ => () })
+        let merged: Option<KeyIndex> = try (merge_indexes(segs.view_linear(), false, FileOff { n: 0 }, mut blob) { mut _ => () })
         let .Some(x) = merged else { fail bad("not merged") }
         let whole: Vec<u8> = []
-        let y = index_lists(want, 0, mut whole)
+        let y = index_lists(want, FileOff { n: 0 }, mut whole)
         assert x.len() == blob.len()
         let wrong: u64 = 0
         for l in want { for key in l { if finds(x, blob, want.len(), key)? != finds(y, whole, want.len(), key)? || finds(x, blob, want.len(), key)?.0.len() == 0 { wrong += 1 } } }

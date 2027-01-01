@@ -117,7 +117,7 @@ test "a merge gives up when an input is gone or its WAL file is still there" {
             flush_all(core)?
         }
         let gen = core.view.with { v => v.segs[1].gen }
-        let wal = std.path.join(core.wal_dir, olly.wal.file_name(gen))
+        let wal = std.path.join(core.wal_dir, olly.wal.file_name(olly.wal.Gen { n: gen }))
         std.sys.Fs.write(wal, [1])?
         assert compact(core)? == 0
         std.sys.Fs.remove(wal)?

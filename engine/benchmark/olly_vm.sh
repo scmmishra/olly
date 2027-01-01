@@ -23,7 +23,7 @@
 #   OLLY_WORK   folder for the clone, data and results default $HOME/olly-bench
 #   OLLY_REPO   repository to clone                    default https://github.com/scmmishra/olly.git
 #   OLLY_REF    branch, tag or commit to benchmark     default main
-#   BLOOD_VERSION  Blood release to install            default 0.0.28
+#   BLOOD_VERSION  Blood release to install            default 0.0.30
 #   MACHINE     description of the machine for the report
 #   RUN_ARGS    more arguments for bench/run.py, for example "--states hot"
 #
@@ -43,7 +43,7 @@ LOAD_INTERVAL=${LOAD_INTERVAL:-20}
 OLLY_WORK=${OLLY_WORK:-$HOME/olly-bench}
 OLLY_REPO=${OLLY_REPO:-https://github.com/scmmishra/olly.git}
 OLLY_REF=${OLLY_REF:-main}
-export BLOOD_VERSION=${BLOOD_VERSION:-0.0.28}
+export BLOOD_VERSION=${BLOOD_VERSION:-0.0.30}
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'olly_vm: %s\n' "$*" >&2; exit 1; }

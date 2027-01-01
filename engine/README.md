@@ -4,7 +4,7 @@ Olly Engine stores logs and traces on one machine and answers queries over them.
 
 It accepts OTLP/HTTP and NDJSON. It serves queries, trace lookups and a live stream of new rows over HTTP. A Blood program can also embed it as a library.
 
-It is written in Blood. The code was built with Blood 0.0.28.
+It is written in Blood. The code was built with Blood 0.0.30.
 
 ## Build
 

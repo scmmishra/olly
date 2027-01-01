@@ -86,7 +86,7 @@ priv fn parse_top_key(mut p: std.json.Pull, key: str, mut q: olly.core.Query) fa
 }
 
 // ---- typed readers. `what` names the value in the error message. ----
-// Bind an interpolated `what` to a local first: compiler 0.0.28 refuses it as a direct argument (`BorrowedReturn`).
+// Bind an interpolated `what` to a local first: compiler 0.0.30 refuses it as a direct argument (`BorrowedReturn`).
 
 priv fn want_str(mut p: std.json.Pull, what: str) -> str fails { BadQuery, std.json.Bad } {
     if !(p.peek_kind()? is .Str) { fail BadQuery { msg: "$what must be a string" } }

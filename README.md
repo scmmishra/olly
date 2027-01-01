@@ -12,7 +12,7 @@ The [engine](engine) works today. The app is a [mock](mocks) for now.
 
 ## Run it
 
-You need Blood 0.0.28.
+You need Blood 0.0.30.
 
 ```sh
 cd engine

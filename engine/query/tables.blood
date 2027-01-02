@@ -48,6 +48,21 @@ pub fn KeyTable.reset(mut t: KeyTable) {
     t.slots.clear()
 }
 
+/// True when `key` is already in the table.
+@overflow(wrap)
+pub fn KeyTable.contains(t: KeyTable, key: [u8]) -> bool {
+    if t.ends.len() == 0 { return false }
+    let h = std.hash.wyhash(key, t.seed)
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    loop {
+        let e = t.slots[at]
+        if e == NO_ENTRY { return false }
+        if t.hashes[e.to_u64()] == h && t.key(e.to_u64()).eq(key) { return true }
+        at = (at + 1) & mask
+    }
+}
+
 /// Number of `key`, adding it when it is new.
 pub fn KeyTable.add(mut t: KeyTable, key: [u8]) -> u64 { t.add_hashed(key, std.hash.wyhash(key, t.seed)) }
 

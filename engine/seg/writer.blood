@@ -86,6 +86,7 @@ priv struct GroupOut {
     trace: Vec<u32>
     body: BodyPart
     counts: CountPart
+    durs: DurPart
 }
 
 priv fn no_group() -> RowGroup { RowGroup { rows: 0, min_ts: 0, max_ts: 0, cols: [], chunks: [], runs: [] } }
@@ -1085,13 +1086,14 @@ priv fn absent_runs(g: RowGroup, rows: [u32]) -> Vec<u8> {
 }
 
 /// Encodes one row group. `sorted` are its rows in (ts, seq) order.
-priv fn encode_group(mut e: Enc1, plan: FilePlan, sorted: [RowRef], bufs: [Shared<olly.core.RowBuf>], shuffle: u64) -> GroupOut {
+priv fn encode_group(mut e: Enc1, signal: olly.core.Signal, plan: FilePlan, sorted: [RowRef], bufs: [Shared<olly.core.RowBuf>], shuffle: u64) -> GroupOut {
     let rows = sorted.len()
     e.group = RowGroup { rows, min_ts: sorted[0].ts, max_ts: sorted[rows - 1].ts, cols: [], chunks: [], runs: [] }
     e.sources.clear()
     e.buf.clear()
     let g = got_new()
     let pieces = cut_pieces(sorted, mut e.piece_of, bufs.len())
+    let durs = if signal is .Traces { gather_dur_part(bufs, pieces) } else { no_dur_part() }
     put_time_cols(mut e, sorted)
     let trace = put_trace_col(mut e, gather_ids(bufs, pieces, C_TRACE, rows), mut g)
     let spans = gather_ids(bufs, pieces, C_SPAN, rows)
@@ -1118,7 +1120,7 @@ priv fn encode_group(mut e: Enc1, plan: FilePlan, sorted: [RowRef], bufs: [Share
     e.group.word_vars = body.word_vars
     put_attr_cols(mut e, mut g, plan, list_columns(plan, pieces), bufs, pieces)
     sort_columns(mut e.group)
-    GroupOut { group: std.mem.replace(mut e.group, no_group()), bytes: std.mem.take(mut e.buf), trace, body, counts }
+    GroupOut { group: std.mem.replace(mut e.group, no_group()), bytes: std.mem.take(mut e.buf), trace, body, counts, durs }
 }
 
 // ---- file ----
@@ -1169,7 +1171,7 @@ priv fn write_file(
     let next: Atomic<u64> = Atomic.new(0u64)
     let cores = std.tasks.Tasks.width()
     let working: Atomic<u64> = Atomic.new(0u64)
-    let out = Mutex.new(GroupsOut { waiting: Vec.from_fn(ranges.len()) { _ => .None }, templates: template_indexer_new(), counter: counter_new() })
+    let out = Mutex.new(GroupsOut { waiting: Vec.from_fn(ranges.len()) { _ => .None }, templates: template_indexer_new(), counter: counter_new(), durs: dur_builder_new() })
     while next.load(.SeqCst) < ranges.len() {
         let workers: Vec<u64> = Vec.from_fn(std.num.min(workers_to_start(gate, cores), ranges.len() - next.load(.SeqCst))) { i => i }
         // All count from here on, so that the first one does not take itself for the only one left.
@@ -1182,7 +1184,7 @@ priv fn write_file(
                 if at < ranges.len() && round_ends(gate, working, cores, ranges.len() - at) { break }
                 let i = next.fetch_add(1, .SeqCst)
                 if i >= ranges.len() { break }
-                if !hand_over(out, tmp, fd, i, encode_group(mut e, plan, refs[ranges[i].0..ranges[i].1], bufs, opts.shuffle)) {
+                if !hand_over(out, tmp, fd, i, encode_group(mut e, signal, plan, refs[ranges[i].0..ranges[i].1], bufs, opts.shuffle)) {
                     next.store(ranges.len(), .SeqCst)
                     break
                 }
@@ -1190,7 +1192,7 @@ priv fn write_file(
             worker_end(gate, working)
         }
     }
-    let GroupsOut { failed, groups, at, traces, words, templates, counter, .. } = out.into_inner()
+    let GroupsOut { failed, groups, at, traces, words, templates, counter, durs, .. } = out.into_inner()
     if failed is .Some(err) { fail err.clone() }
     m.groups = groups
     let buf: Vec<u8> = []
@@ -1199,6 +1201,7 @@ priv fn write_file(
     m.trace = index_lists(traces, at, mut buf)
     m.body = index_lists(words, at, mut buf)
     put_templates(at, templates.index, mut m, mut buf)
+    if signal is .Traces { put_durs(at, finish_durs(move durs), at.n + buf.len(), mut m, mut buf) }
     m.counts = finish_counts(counter, at.n + buf.len())
     put_footer(at, encode_footer(m), mut buf)
     std.sys.Fs.write_all(fd, buf)?
@@ -1220,6 +1223,7 @@ priv struct GroupsOut {
     words: Vec<Vec<u32>> = []
     templates: TemplateIndexer
     counter: Counter
+    durs: DurBuilder
 }
 
 /// Writes row group `i` to the file, or leaves it to the worker that encodes the ones before it. So the file holds the row groups in order, and
@@ -1245,6 +1249,7 @@ priv fn hand_over(out: Mutex<GroupsOut>, tmp: str, fd: std.os.Fd, i: u64, move g
             o.words.push(std.mem.take(mut first.body.keys))
             add_templates(mut o.templates, first.body.templates, first.body.rows)
             add_part(mut o.counter, first.counts)
+            add_dur_part(mut o.durs, std.mem.replace(mut first.durs, no_dur_part()))
             o.groups.push(std.mem.replace(mut first.group, no_group()))
         }
         continue
@@ -1298,7 +1303,7 @@ priv fn new_meta(signal: olly.core.Signal, gen: u64, refs: [RowRef]) -> Meta {
     Meta {
         signal, gen, rows: refs.len(), min_ts: refs[0].ts, max_ts: refs[refs.len() - 1].ts
         min_seq: lo, max_seq: hi, attrs: [], groups: []
-        trace: no_index(), body: no_index(), templates: NO_BLOB, counts: CountTable.new()
+        trace: no_index(), body: no_index(), templates: NO_BLOB, durs: NO_BLOB, counts: CountTable.new()
     }
 }
 

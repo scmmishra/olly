@@ -7,6 +7,7 @@ priv fn read_outcome(path: str, want: Vec<olly.core.Record>) -> Option<bool> nee
     let got: Vec<olly.core.Record> = try { read_all(s)? } catch { _ => return .None }
     let found: bool = try { index_finds_all(s, want, 50)? && index_reads(s, s.meta.trace)? && index_reads(s, s.meta.body)? } catch { _ => return .None }
     let _ = s.load_templates() catch { _ => return .None }
+    let _ = s.load_durs() catch { _ => return .None }
     .Some(same_all(got, want) && found)
 }
 
@@ -31,6 +32,43 @@ priv fn small_file() -> (Vec<u8>, Vec<olly.core.Record>) needs { std.sys.Fs, std
     let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 40)]
     let _ = write_batches("/c.seg", olly.core.Signal.Logs, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 50 })?
     (std.sys.Fs.read("/c.seg")?, expected(bufs, std.i64.MIN, std.i64.MAX))
+}
+
+priv fn small_trace_file() -> (Vec<u8>, Vec<olly.core.Record>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let recs: Vec<olly.core.Record> = Vec.from_fn(180) { i =>
+        let r = rec(i, 1000 + (i * 7 % 91).to_i64())
+        r.dur = (i * 13).to_i64()
+        r.num2 = (i % 3).to_u8()
+        r
+    }
+    let bufs: Vec<olly.core.RowBuf> = [buf_of(recs, 40)]
+    let _ = write_batches("/ct.seg", olly.core.Signal.Traces, 1, bufs, std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 50 })?
+    (std.sys.Fs.read("/ct.seg")?, expected(bufs, std.i64.MIN, std.i64.MAX))
+}
+
+test "a flipped bit in a trace segment with duration table is always reported" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (good, want) = small_trace_file()?
+        assert read_outcome("/ct.seg", want) == .Some(true)
+        let st = Segment.open("/ct.seg")?
+        let has_durs = st.meta.durs.len > 0
+        Segment.close(move st)
+        assert has_durs
+        let errors: u64 = 0
+        let wrong: u64 = 0
+        let at: u64 = 0
+        while at < good.len() {
+            let b = good.clone()
+            b[at] ^= 1u8 << (at % 8).to_u8()
+            std.sys.Fs.write("/xt.seg", b)?
+            match read_outcome("/xt.seg", want) {
+                .None => errors += 1
+                .Some(same) => wrong += if same { 0 } else { 1 }
+            }
+            at += 97
+        }
+        assert wrong == 0 && errors == (good.len() + 96) / 97
+    }
 }
 
 /// Flips one bit every `step` bytes. Counts (errors, wrong results).

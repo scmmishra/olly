@@ -342,3 +342,93 @@ test "counts without a filter read no column" {
         assert failed is .Err(.Integrity(_)) || failed is .Err(.Io(_))
     }
 }
+
+test "duration summaries skip row groups for large groups and keep small quantiles exact" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let recs: Vec<olly.core.Record> = []
+        for i in 0..9000 {
+            let svc = if i % 2 == 0 { "big-a" } else { "big-b" }
+            recs.push(olly.core.Record { ts: 1000 + i.to_i64(), seq: i + 1, dur: (100 + std.hash.mix64(i) % 100_000).to_i64(), num1: 1, num2: 0, service: svc, name: "op" })
+        }
+        let w = World { segs: Vec.new_linear() }
+        defer close_world(move w)
+        w.segs.push_linear(write_seg(dir, "tr.seg", olly.core.Signal.Traces, [batch_of(recs)], 1000)?)
+        let q = olly.core.Query {
+            signal: .Traces, group_by: [.Field(.Service)]
+            aggs: [olly.core.Agg { func: .Avg, field: .Some(.Dur) }, olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.99 }]
+        }
+        let pats = olly.api.Patterns.compile([])?
+        assert agrees(q, recs, w, std.i64.MIN)
+        let (res, st) = run_groups_stats(q, pats, w.segs, Ctl {})?
+        assert st.scanned == 0 && res.groups.len() == 2
+        // Add a small service (<= 4096 rows): only its row groups are scanned, and its p99 is exact.
+        let mixed: Vec<olly.core.Record> = recs.clone()
+        let small_durs: Vec<i64> = []
+        for i in 0..50 {
+            let d = (1000 + i * 37).to_i64()
+            small_durs.push(d)
+            mixed.push(olly.core.Record { ts: 20_000 + i.to_i64(), seq: 9001 + i, dur: d, num1: 1, num2: 0, service: "tiny", name: "op" })
+        }
+        let wm = World { segs: Vec.new_linear() }
+        defer close_world(move wm)
+        wm.segs.push_linear(write_seg(dir, "mix.seg", olly.core.Signal.Traces, [batch_of(mixed)], 500)?)
+        let (mres, mst) = run_groups_stats(q, pats, wm.segs, Ctl {})?
+        assert mst.scanned > 0 && mst.scanned < 5 && mres.groups.len() == 3
+        small_durs.sort_by { a, b => a.cmp(b) }
+        let want_p99 = small_durs[olly.core.rank_of(0.99, small_durs.len()) - 1].to_f64()
+        let checked = false
+        for g in mres.groups {
+            if g.key[0] is .Some(.Str(svc)) && svc == "tiny" {
+                assert g.vals[1] == .Some(want_p99)
+                checked = true
+            }
+        }
+        assert checked
+    }
+}
+
+test "stream-direct body count does not read C_BODY_IDS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let n: u64 = 12_000
+        let recs: Vec<olly.core.Record> = Vec.from_fn(n) { i =>
+            olly.core.Record {
+                ts: 1000 + i.to_i64(), seq: i + 1
+                body: if i % 2 == 0 { "alpha tag_${std.hash.mix64(i) % 50} ok" } else { "beta ${std.hash.mix64(i)}!" }
+            }
+        }
+        let path = dir.join("sb.seg")?
+        let w = World { segs: Vec.new_linear() }
+        defer close_world(move w)
+        // 6 row groups (> FEW_GROUPS) so planning uses the template index and count_streams.
+        w.segs.push_linear(write_seg(dir, "sb.seg", olly.core.Signal.Logs, [batch_of(recs)], 2000)?)
+        let q = olly.core.Query { filter: body_contains("tag_42", true), aggs: [olly.core.Agg { func: .Count }] }
+        let pats = olly.api.Patterns.compile([])?
+        let want = run_groups(q, pats, w.segs, Ctl {})?.groups[0].vals[0]
+        assert agrees(q, recs, w, std.i64.MIN)
+        // Corrupt C_BODY_IDS bytes on disk after opening so any read of it fails checksum.
+        let raw = std.sys.Fs.read(path)?
+        let (off, slen) = w.segs[0].with { s =>
+            let .Some(c) = s.chunk(0, olly.seg.C_BODY_IDS) else { return (0u64, 0u64) }
+            (c.offset().n, c.stored_len.to_u64())
+        }
+        assert slen > 0
+        for i in off..off + slen { raw[i] ^= 0xFF }
+        overwrite(path, raw)?
+        // Confirm read_template_ids now fails.
+        let id_err = w.segs[0].with { s =>
+            let sc = olly.seg.Scratch.new()
+            let ids: Vec<u32> = []
+            let failed = false
+            s.read_template_ids(0, mut sc, mut ids) catch { _ => failed = true }
+            failed
+        }
+        assert id_err
+        // Stream-direct count still succeeds with the exact same answer.
+        let got = run_groups(q, pats, w.segs, Ctl {})?.groups[0].vals[0]
+        assert got == want
+    }
+}

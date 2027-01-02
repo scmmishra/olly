@@ -114,7 +114,11 @@ priv fn report_columns(s: olly.seg.Segment) needs { std.sys.Fs, std.sys.Stdio, s
     say("  body index: ${per_row(s, s.meta.body.len())} B/row")?
     say("  count table, in the footer: ${s.meta.counts.keys.len()} run keys, ${s.meta.counts.rows.len()} cells, ${per_row(s, s.meta.counts.bytes())} B/row in memory")?
     say("  template index: ${per_row(s, s.meta.templates.len)} B/row, ${text.templates.len()} templates")?
-    say("  footer: ${per_row(s, s.file_bytes - total - s.meta.trace.len() - s.meta.body.len() - s.meta.templates.len)} B/row")?
+    if s.meta.durs.len > 0 {
+        let durs = s.load_durs()?
+        say("  dur table: ${per_row(s, s.meta.durs.len)} B/row, ${durs.len()} keys")?
+    }
+    say("  footer: ${per_row(s, s.file_bytes - total - s.meta.trace.len() - s.meta.body.len() - s.meta.templates.len - s.meta.durs.len)} B/row")?
 }
 
 /// Prints the median time of `run` in microseconds.

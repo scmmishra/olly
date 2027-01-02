@@ -28,8 +28,8 @@ namespace olly.seg
 //   FORM_DECIMAL   ints(n), at least one byte wide. Values are decimal numbers without a leading zero.
 //   FORM_HEX       longest / 2 planes of n bytes: every first byte, then every second, ...
 //                  Every value has `longest` lowercase hex digits.
-//   FORM_WORDS     k: u16, filter, list(k) of at most MAX_WORD bytes each, then n index bytes, and for k > 256 the n
-//                  high bytes of the indexes
+//   FORM_WORDS     k: u16, filter, list(k) of at most MAX_WORD bytes each, ints(k) of per-word counts (sum == n),
+//                  then n index bytes, and for k > 256 the n high bytes of the indexes
 //   FORM_FIXED     `longest` planes of n bytes: every first byte, then every second, ...
 //   FORM_PREFIXED  len: u8 and the prefix, then as FORM_DECIMAL. Every value is the prefix and a number.
 // A filter is b: u8 and 2^b bytes, or only b = NO_FILTER when it would not pay. It is a Bloom filter with one probe over every
@@ -49,11 +49,15 @@ priv const FORM_PREFIXED: u8 = 5
 /// The letters a to f.
 priv const HEX_LETTERS: u64 = 0x3F
 
+/// Strong index of a variable stream inside a row group's `C_BODY_VARS` chunk.
+@derive(Copy, Eq, Show)
+priv struct StreamId {
+    pub n: u32
+}
+
 /// A stream with at most MAX_WORDS distinct values that repeat MIN_REPEATS times on average is stored as words.
 priv const MAX_WORDS: u64 = 4096
 priv const MIN_REPEATS: u64 = 4
-/// Different values after which a stream is given up when less than half of its values so far came again.
-priv const TRY_WORDS: u64 = 1024
 /// Bounds what a small damaged chunk can expand to.
 priv const MAX_WORD: u64 = 512
 /// Longer values of one length are kept as text, where zstd can find a repeated one as a whole.
@@ -313,11 +317,14 @@ priv fn put_stream(mut out: Vec<u8>, vars: olly.core.StrList, order: [u32], span
         put_decimals(mut out, nums, mut cuts)
         return kind_of(FORM_DECIMAL, longest, 0)
     }
-    if longest <= MAX_WORD && find_words(vars, order, mut words, mut nums) {
+    let word_counts: Vec<u64> = []
+    if longest <= MAX_WORD && find_words(vars, order, mut words, mut nums, mut word_counts) {
         out.push_u16_le(words.list.len().to_u16())
         put_filter(mut out, words.list, Vec.from_fn(words.list.len()) { e => e.to_u32() })
         let lens: Vec<u64> = []
         put_list(mut out, words.list, mut lens, mut cuts)
+        cuts.push(Cut { at: out.len(), unit: 0 })
+        put_ints(mut out, word_counts, mut cuts)
         for k in 0..word_planes(words.list.len()) {
             cuts.push(Cut { at: out.len(), unit: FRAME_ROWS })
             for x in nums { out.push_byte((x >> (k * 8)).to_u8()) }
@@ -493,18 +500,20 @@ priv fn fixed_len(vars: olly.core.StrList, order: [u32]) -> u64 {
     len
 }
 
-/// Collects the distinct values in `words` and the index of each variable in `at`. False when the
-/// stream does not suit FORM_WORDS.
-priv fn find_words(vars: olly.core.StrList, order: [u32], mut words: olly.core.Interner, mut at: Vec<u64>) -> bool {
+/// Collects the distinct values in `words`, the index of each variable in `at`, and per-word counts in
+/// `counts`. False when the stream does not suit FORM_WORDS.
+priv fn find_words(vars: olly.core.StrList, order: [u32], mut words: olly.core.Interner, mut at: Vec<u64>, mut counts: Vec<u64>) -> bool ensures { r => !r || counts.len() == words.list.len() } {
     let most = std.num.min(MAX_WORDS, order.len() / MIN_REPEATS)
+    if most == 0 { return false }
     olly.core.interner_reset(mut words, std.num.min(most, 256) + 1)
     at.clear()
+    counts.clear()
     for v in order {
         let x = vars.entry(v.to_u64())
-        at.push(olly.core.intern(mut words, x))
-        let n = words.list.len()
-        // A stream that starts with so many different values will not repeat enough.
-        if n > most || (n == TRY_WORDS && at.len() < TRY_WORDS * 2) { return false }
+        let id = olly.core.intern(mut words, x)
+        at.push(id)
+        if id == counts.len() { counts.push(1) } else { counts[id] += 1 }
+        if words.list.len() > most { return false }
     }
     true
 }
@@ -710,18 +719,209 @@ priv fn stream_ranges(p: Slots, wanted: [bool]) -> Vec<(u64, u64)> {
     out
 }
 
-/// Marks in `out` the texts that have a variable which `find` marks. `find` gets the variables of one stream, or
-/// the different words of a stream of words, and sets the bits of those that match. `open` has an entry per
-/// template. Only the streams of open templates whose kind can hold `needle` are decoded.
-/// `p` is the head, and `wanted` comes from `streams_with`.
-priv fn search_vars(mut z: Lazy, ids: [u32], open: [bool], needle: [u8], p: Slots, wanted: [bool], find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
+/// Phase 1a byte ranges for stream headers and the first block (up to `BLOCK_BYTES`) so most filters load in one read.
+priv fn stream_head_ranges(p: Slots, wanted: [bool]) -> Vec<(u64, u64)> fails { SegError } {
+    let out: Vec<(u64, u64)> = []
+    for s in 0..wanted.len() {
+        if !wanted[s] { continue }
+        let form = form_of(p.kind[s])
+        let need: u64 = if form == FORM_WORDS { 3 } else if form == FORM_TEXT || form == FORM_PREFIXED { 1 } else { 0 }
+        if need == 0 { continue }
+        if p.at[s + 1] - p.at[s] < need { fail bad("chunk is too short") }
+        out.push((p.at[s], std.num.min(p.at[s] + BLOCK_BYTES, p.at[s + 1])))
+    }
+    out
+}
+
+/// Phase 1b byte ranges for filter/prefix bytes of wanted streams (after `stream_head_ranges` is loaded).
+priv fn stream_filter_ranges(mut z: Lazy, p: Slots, wanted: [bool]) -> Vec<(u64, u64)> fails { SegError } {
+    let out: Vec<(u64, u64)> = []
+    for s in 0..wanted.len() {
+        if !wanted[s] { continue }
+        let at = p.at[s]
+        let end = p.at[s + 1]
+        match form_of(p.kind[s]) {
+            FORM_TEXT => {
+                let flen = filter_len(lazy_u8(mut z, mut at)?)?
+                if flen > end - at { fail bad("chunk is too short") }
+                if flen > 0 { out.push((at, at + flen)) }
+            }
+            FORM_WORDS => {
+                let _ = word_count(mut z, mut at)?
+                let flen = filter_len(lazy_u8(mut z, mut at)?)?
+                if flen > end - at { fail bad("chunk is too short") }
+                if flen > 0 { out.push((at, at + flen)) }
+            }
+            FORM_PREFIXED => {
+                let plen = lazy_u8(mut z, mut at)?.to_u64()
+                if plen > end - at { fail bad("chunk is too short") }
+                if plen > 0 { out.push((at, at + plen)) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Drops streams from `wanted` whose Bloom filter rejects `needle` (after `stream_filter_ranges` is loaded).
+priv fn apply_stream_filters(mut z: Lazy, p: Slots, needle: [u8], mut wanted: Vec<bool>) fails { SegError } {
+    for s in 0..wanted.len() {
+        if !wanted[s] { continue }
+        match form_of(p.kind[s]) {
+            FORM_TEXT => {
+                let at = p.at[s]
+                if !filter_passes(mut z, mut at, needle)? { wanted[s] = false }
+            }
+            FORM_WORDS => {
+                let at = p.at[s]
+                let _ = word_count(mut z, mut at)?
+                if !filter_passes(mut z, mut at, needle)? { wanted[s] = false }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Marks every wanted stream that is referenced by a non-open template or by an open template with > 1 wanted slots.
+priv fn mark_indirect_streams(p: Slots, open: [bool], wanted: [bool]) -> Vec<bool> {
+    let indirect: Vec<bool> = Vec.filled(wanted.len(), false)
+    for e in 0..open.len() {
+        let w_count: u64 = 0
+        for k in p.first[e]..p.first[e + 1] {
+            if wanted[p.stream[k.to_u64()].to_u64()] { w_count += 1 }
+        }
+        if w_count == 0 { continue }
+        if !open[e] || w_count > 1 {
+            for k in p.first[e]..p.first[e + 1] {
+                let s = p.stream[k.to_u64()].to_u64()
+                if wanted[s] { indirect[s] = true }
+            }
+        }
+    }
+    indirect
+}
+
+/// Counts rows in `open` templates that match at least one indirect hit stream.
+@inline(never)
+@overflow(wrap)
+priv fn count_indirect_rows(p: Slots, ids: [u32], open: [bool], hits: Vec<Vec<u64>>) -> u64 fails { SegError } {
+    let next: Vec<u64> = Vec.filled(p.count.len(), 0u64)
+    let slots: Vec<u32> = []
+    let first: Vec<u32> = [0]
+    for e in 0..open.len() {
+        for k in p.first[e]..p.first[e + 1] {
+            let s = p.stream[k.to_u64()].to_u64()
+            if hits[s].len() > 0 { slots.push(s.to_u32()) }
+        }
+        first.push(slots.len().to_u32())
+    }
+    let end = open.len()
+    let total: u64 = 0
+    for i in 0..ids.len() {
+        let e = ids[i].to_u64()
+        if e > end { fail bad("template id out of range") }
+        if e == end { continue }
+        let from = first[e]
+        let to = first[e + 1]
+        if from == to { continue }
+        let hit = false
+        for k in from..to {
+            let s = slots[k.to_u64()].to_u64()
+            let v = next[s]
+            next[s] = v + 1
+            if v >= p.count[s] { fail bad("variable count does not match the templates") }
+            hit = hit || bit(hits[s], v)
+        }
+        if hit && open[e] { total += 1 }
+    }
+    total
+}
+
+/// Searches a `FORM_WORDS` dictionary zero-copy. Returns `(k, counts_at)` with `good` cleared on 0 hits.
+priv fn search_words_head(
+    mut z: Lazy, from: u64, n: u64, needle: [u8]
+    mut offs: Vec<u32>, mut lens: Vec<u64>
+    find_in: ([u8], [u32], mut Vec<u64>) -> (), mut good: Vec<u64>,
+) -> (u64, u64) fails { SegError } {
+    let at = from
+    let k = word_count(mut z, mut at)?
+    good.clear()
+    if !filter_passes(mut z, mut at, needle)? { return (k, 0) }
+    if k == 0 {
+        if n != 0 { fail bad("word counts do not match variable count") }
+        return (0, 0)
+    }
+    let l = pick_list(mut z, at, k)?
+    int_run(mut z, l.lens, 0, k, mut lens)?
+    offs.clear()
+    offs.reserve(k + 1)
+    offs.push(0)
+    let total: u64 = 0
+    for x in lens {
+        let len = entry_len(x)?
+        if len > MAX_WORD { fail bad("word is too long") }
+        if len > 0xFFFF_FFFF - total { fail bad("string data is too long") }
+        total += len
+        offs.push(total.to_u32())
+    }
+    let data = lazy_get(mut z, l.bytes, total)?
+    find_in(data, offs, mut good)
+    if good.all({ w => w == 0 }) {
+        good.clear()
+        return (k, 0)
+    }
+    (k, l.bytes + total)
+}
+
+/// Sums per-word counts for matching words in `good`, validating `sum(counts) == n`.
+priv fn sum_word_counts(mut z: Lazy, counts_at: u64, k: u64, n: u64, good: [u64], mut lens: Vec<u64>) -> u64 fails { SegError } {
+    let at = counts_at
+    let cp = pick_ints(mut z, mut at, k)?
+    int_run(mut z, cp, 0, k, mut lens)?
+    let total: u64 = 0
+    let matched: u64 = 0
+    for e in 0..k {
+        let c = lens[e]
+        if c > n - total { fail bad("word counts exceed variable count") }
+        total += c
+        if bit(good, e) { matched += c }
+    }
+    if total != n { fail bad("word counts do not match variable count") }
+    matched
+}
+
+/// Expands word match bits `good` over the `n` index planes at `ids_at`.
+priv fn expand_word_hits(mut z: Lazy, ids_at: u64, k: u64, n: u64, good: [u64], mut out: Vec<u64>) fails { SegError } {
+    let wide = word_planes(k) == 2
+    let d = lazy_get(mut z, ids_at, n * word_planes(k))?
+    let some = false
+    olly.core.fill_all(mut out, words_for(n), 0u64)
+    for i in 0..n {
+        let e = d[i].to_u64() | (if wide { d[n + i].to_u64() << 8 } else { 0 })
+        if e >= k { fail bad("word index out of range") }
+        if bit(good, e) {
+            set_bit(mut out, i)
+            some = true
+        }
+    }
+    if !some { out.clear() }
+}
+
+/// Marks in `out` the texts that have a variable which `find_in` marks. `has_any` probes raw `FORM_TEXT` bytes
+/// before decoding lengths. `open` has an entry per template. Only streams of open templates whose kind can hold
+/// `needle` are decoded. `p` is the head, and `wanted` comes from `filter_streams`.
+priv fn search_vars(
+    mut z: Lazy, ids: [u32], open: [bool], needle: [u8], p: Slots, wanted: [bool]
+    mut by_stream: olly.core.StrList, mut text_offs: Vec<u32>, mut text_lens: Vec<u64>
+    has_any: ([u8]) -> bool, find_in: ([u8], [u32], mut Vec<u64>) -> (), mut out: Vec<u64>,
+) fails { SegError } {
     let count = p.count.len()
     let hits: Vec<Vec<u64>> = Vec.from_fn(count) { _ => [] }
     let digits = needle.any({ c => is_digit(c) })
     let some = false
     for s in 0..count {
         if !wanted[s] { continue }
-        find_in_stream(mut z, p, s, needle, digits, find, mut hits[s])?
+        find_in_stream(mut z, p, StreamId { n: s.to_u32() }, needle, digits, mut by_stream, mut text_offs, mut text_lens, has_any, find_in, mut hits[s])?
         some = some || hits[s].len() > 0
     }
     if !some { return }
@@ -738,10 +938,35 @@ priv fn search_vars(mut z: Lazy, ids: [u32], open: [bool], needle: [u8], p: Slot
     mark_texts(p, ids, slots, first, hits, mut out)?
 }
 
-/// How many variables of stream `s` match, see `search_vars`.
-priv fn count_in_stream(mut z: Lazy, p: Slots, s: u64, needle: [u8], find: (olly.core.StrList, mut Vec<u64>) -> ()) -> u64 fails { SegError } {
-    let hits: Vec<u64> = []
-    find_in_stream(mut z, p, s, needle, needle.any({ c => is_digit(c) }), find, mut hits)?
+/// Counts matching variables in a `FORM_WORDS` stream using only word list + word counts (no index planes).
+priv fn count_in_words(
+    mut z: Lazy, from: u64, n: u64, needle: [u8]
+    mut offs: Vec<u32>, mut lens: Vec<u64>, mut good: Vec<u64>
+    find_in: ([u8], [u32], mut Vec<u64>) -> (),
+) -> u64 fails { SegError } {
+    let (k, counts_at) = search_words_head(mut z, from, n, needle, mut offs, mut lens, find_in, mut good)?
+    if good.len() == 0 { return 0 }
+    sum_word_counts(mut z, counts_at, k, n, good, mut lens)?
+}
+
+/// Raw range for a `FORM_WORDS` stream excluding its trailing `n * word_planes(k)` index planes.
+priv fn words_head_range(mut z: Lazy, p: Slots, sid: StreamId) -> (u64, u64) fails { SegError } {
+    let s = sid.n.to_u64()
+    let at = p.at[s]
+    let k = word_count(mut z, mut at)?
+    let idx_bytes = p.count[s] * word_planes(k)
+    if p.at[s + 1] - p.at[s] < idx_bytes { fail bad("chunk is too short") }
+    (p.at[s], p.at[s + 1] - idx_bytes)
+}
+
+/// How many variables of stream `sid` match, see `search_vars`.
+priv fn count_in_stream(
+    mut z: Lazy, p: Slots, sid: StreamId, needle: [u8], digits: bool
+    mut by_stream: olly.core.StrList, mut text_offs: Vec<u32>, mut text_lens: Vec<u64>, mut hits: Vec<u64>
+    has_any: ([u8]) -> bool, find_in: ([u8], [u32], mut Vec<u64>) -> (),
+) -> u64 fails { SegError } {
+    hits.clear()
+    find_in_stream(mut z, p, sid, needle, digits, mut by_stream, mut text_offs, mut text_lens, has_any, find_in, mut hits)?
     let n: u64 = 0
     for w in hits { n += w.popcount() }
     n
@@ -772,12 +997,17 @@ priv fn mark_texts(p: Slots, ids: [u32], slots: [u32], first: [u32], hits: Vec<V
     }
 }
 
-/// Fills `out` with the matching variables of stream `s`. Leaves it empty without a match. `digits` says whether
+/// Fills `out` with the matching variables of stream `sid`. Leaves it empty without a match. `digits` says whether
 /// the needle holds a digit.
-priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, needle: [u8], digits: bool, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
+priv fn find_in_stream(
+    mut z: Lazy, p: Slots, sid: StreamId, needle: [u8], digits: bool
+    mut vals: olly.core.StrList, mut text_offs: Vec<u32>, mut text_lens: Vec<u64>
+    has_any: ([u8]) -> bool, find_in: ([u8], [u32], mut Vec<u64>) -> (), mut out: Vec<u64>,
+) fails { SegError } {
+    let s = sid.n.to_u64()
     let n = p.count[s]
     let form = form_of(p.kind[s])
-    let vals = olly.core.StrList.new()
+    olly.core.list_clear(mut vals)
     if form == FORM_PREFIXED {
         // A needle inside the prefix is in every value, and one without a digit is nowhere else. The mark keeps
         // the prefix from being taken for a whole value.
@@ -786,7 +1016,7 @@ priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, needle: [u8], digits: bool
         olly.core.list_push(mut vals, lazy_get(mut z, at, len)?)
         vals.data.push_byte(olly.core.VAR_MARK)
         vals.offs[1] += 1
-        find(vals, mut out)
+        find_in(vals.data, vals.offs, mut out)
         let all = out.any({ w => w != 0 })
         out.clear()
         if all { fill_ones(mut out, n) }
@@ -794,40 +1024,65 @@ priv fn find_in_stream(mut z: Lazy, p: Slots, s: u64, needle: [u8], digits: bool
         olly.core.list_clear(mut vals)
     }
     if form == FORM_WORDS {
-        find_in_words(mut z, p.at[s], n, needle, find, mut out)?
+        find_in_words(mut z, p.at[s], n, needle, mut text_offs, mut text_lens, find_in, mut out)?
         return
     }
-    if form == FORM_TEXT && !filter_passes(mut z, mut p.at[s].clone(), needle)? { return }
+    if form == FORM_TEXT {
+        find_in_text(mut z, p.at[s], p.at[s + 1], n, needle, mut text_offs, mut text_lens, has_any, find_in, mut out)?
+        return
+    }
     let at: u64 = 0
     get_stream(lazy_get(mut z, p.at[s], p.at[s + 1] - p.at[s])?, mut at, n, p.kind[s], mut vals)?
-    find(vals, mut out)
+    find_in(vals.data, vals.offs, mut out)
+    if out.all({ w => w == 0 }) { out.clear() }
+}
+
+/// Zero-copy `FORM_TEXT` search: probes raw entry bytes inside `z` before decoding lengths.
+priv fn find_in_text(
+    mut z: Lazy, from: u64, end: u64, n: u64, needle: [u8]
+    mut offs: Vec<u32>, mut lens: Vec<u64>
+    has_any: ([u8]) -> bool, find_in: ([u8], [u32], mut Vec<u64>) -> (), mut out: Vec<u64>,
+) fails { SegError } {
+    let at = from
+    if !filter_passes(mut z, mut at, needle)? { return }
+    if n > end - at { fail bad("more variables than bytes") }
+    let l = pick_list(mut z, at, n)?
+    if l.bytes > end { fail bad("chunk is too short") }
+    let text_len = end - l.bytes
+    let hit = {
+        let data = lazy_get(mut z, l.bytes, text_len)?
+        has_any(data)
+    }
+    if !hit { return }
+    int_run(mut z, l.lens, 0, n, mut lens)?
+    offs.clear()
+    offs.reserve(n + 1)
+    offs.push(0)
+    let pos: u64 = 0
+    for x in lens {
+        let len = entry_len(x)?
+        if len > text_len - pos { fail bad("string data is too long") }
+        pos += len
+        offs.push(pos.to_u32())
+    }
+    if pos != text_len { fail bad("stream length mismatch") }
+    let data = lazy_get(mut z, l.bytes, text_len)?
+    find_in(data, offs, mut out)
     if out.all({ w => w == 0 }) { out.clear() }
 }
 
 /// The part of `find_in_stream` for the stream of words at raw offset `from`.
-priv fn find_in_words(mut z: Lazy, from: u64, n: u64, needle: [u8], find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) fails { SegError } {
-    let at = from
-    let k = word_count(mut z, mut at)?
-    if !filter_passes(mut z, mut at, needle)? { return }
-    let l = pick_list(mut z, at, k)?
-    let words = olly.core.StrList.new()
-    list_all(mut z, l, mut words)?
+priv fn find_in_words(
+    mut z: Lazy, from: u64, n: u64, needle: [u8]
+    mut offs: Vec<u32>, mut lens: Vec<u64>
+    find_in: ([u8], [u32], mut Vec<u64>) -> (), mut out: Vec<u64>,
+) fails { SegError } {
     let good: Vec<u64> = []
-    find(words, mut good)
-    if good.all({ w => w == 0 }) { return }
-    let wide = word_planes(k) == 2
-    let d = lazy_get(mut z, list_end(mut z, l)?, n * word_planes(k))?
-    let some = false
-    olly.core.fill_all(mut out, words_for(n), 0u64)
-    for i in 0..n {
-        let e = d[i].to_u64() | (if wide { d[n + i].to_u64() << 8 } else { 0 })
-        if e >= k { fail bad("word index out of range") }
-        if bit(good, e) {
-            set_bit(mut out, i)
-            some = true
-        }
-    }
-    if !some { out.clear() }
+    let (k, counts_at) = search_words_head(mut z, from, n, needle, mut offs, mut lens, find_in, mut good)?
+    if good.len() == 0 { return }
+    let ids_at = counts_at
+    let _ = pick_ints(mut z, mut ids_at, k)?
+    expand_word_hits(mut z, ids_at, k, n, good, mut out)?
 }
 
 /// Reads the number of words of a stream of words.
@@ -887,6 +1142,14 @@ priv fn check_list_size(bytes: u64) fails { SegError } {
 priv fn get_words_form(d: [u8], mut at: u64, n: u64, mut out: olly.core.StrList) fails { SegError } {
     let words = olly.core.StrList.new()
     get_word_list(d, mut at, mut words)?
+    let counts: Vec<u64> = []
+    get_ints(d, mut at, words.len(), 0, mut counts)?
+    let total: u64 = 0
+    for c in counts {
+        if c > n - total { fail bad("word counts exceed variable count") }
+        total += c
+    }
+    if total != n { fail bad("word counts do not match variable count") }
     let planes = word_planes(words.len())
     let ids = take(d, mut at, n * planes)?
     let longest: u64 = 0

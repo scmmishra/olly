@@ -51,3 +51,49 @@ test "filters do not allocate per row" {
         }
     }
 }
+
+@budget(max_heap_allocs: 60)
+priv fn add_dur_table_again(j: GroupJob, d: olly.seg.DurTable, mut w: GroupScan, mut t: Partial) needs { Stop } fails { olly.core.QueryError } {
+    add_dur_table(j, d, mut w, mut t)?
+}
+
+test "add_dur_table does not allocate per row after warm-up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let n: u64 = 10_000
+        let recs: Vec<olly.core.Record> = Vec.from_fn(n) { i =>
+            let x = std.hash.mix64(i)
+            olly.core.Record {
+                ts: 1000 + i.to_i64(), seq: i + 1, dur: (100 + x % 50_000).to_i64()
+                num1: (x % 3).to_u8(), num2: (x % 2).to_u8()
+                service: "svc-${x % 5}", name: "op-${x % 4}"
+            }
+        }
+        let w_world = World { segs: Vec.new_linear() }
+        defer close_world(move w_world)
+        w_world.segs.push_linear(write_seg(dir, "d.seg", olly.core.Signal.Traces, [batch_of(recs)], 2000)?)
+        let q = olly.core.Query {
+            signal: .Traces, group_by: [.Field(.Service)]
+            aggs: [olly.core.Agg { func: .Avg, field: .Some(.Dur) }, olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.99 }]
+        }
+        let pats = olly.api.Patterns.compile([])?
+        let plan = agg_plan(q)
+        let f = arrange(q.filter)
+        let g = guard_of(q, Ctl {})
+        let small_groups = key_table(plan.seed)
+        let room = std.sync.Atomic.new(16_777_216i64)
+        let job = GroupJob {
+            q, f, pats, segs: w_world.segs, tables: [], dur_tables: [0], dur_room: room
+            small_groups, small_f: .None, units: [], g, plan, grid: .None
+        }
+        let scan = GroupScan { s: new_scan(), numbers: Numbering {}, texts: key_table(plan.seed), known: KnownKeys { texts: key_table(plan.seed) } }
+        scan.codes.push([])
+        let partial = new_partial(plan)
+        let dt = w_world.segs[0].with { s => s.load_durs() catch { _ => olly.seg.DurTable.new() } }
+        assert dt.len() > 0
+        add_dur_table(job, dt, mut scan, mut partial)?
+        add_dur_table_again(job, dt, mut scan, mut partial)?
+        assert partial.keys.len() == 5
+    }
+}

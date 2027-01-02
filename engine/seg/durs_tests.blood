@@ -1,0 +1,155 @@
+namespace olly.seg
+
+priv fn trace_rec(i: u64, ts: i64, service: str, name: str, num1: u8, num2: u8, dur: i64) -> olly.core.Record {
+    olly.core.Record { ts, seq: i + 1, dur, num1, num2, service: service.clone(), name: name.clone() }
+}
+
+priv fn dur_key_of(service: str, name: str, num1: u8, num2: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_dur_key(service, name, num1, num2, mut out)
+    out
+}
+
+priv fn lookup_dur(t: DurTable, key: [u8]) -> Option<u64> {
+    for i in 0..t.keys.len() {
+        if t.keys.entry(i).eq(key) { return .Some(i) }
+    }
+    .None
+}
+
+test "duration tables round-trip and merge across joined trace segments" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let services: [str; 5] = ["", "api", "pay-svc", "café", "db"]
+        let names: [str; 5] = ["", "GET /x", "POST", "span-α", "work"]
+        let shuffle = if t.bool() { 7u64 } else { 0u64 }
+        let n_a = 120 + t.pick(80)
+        let n_b = 120 + t.pick(80)
+        let recs_a: Vec<olly.core.Record> = []
+        let recs_b: Vec<olly.core.Record> = []
+        let want_num: Map<Vec<u8>, DurNum> = Map.new()
+        for i in 0..n_a + n_b {
+            let svc = services[t.pick(services.len())]
+            let name = names[t.pick(names.len())]
+            let num1 = t.pick(4).to_u8()
+            let num2 = t.pick(3).to_u8()
+            let dur: i64 = match t.pick(12) {
+                0 => 0
+                1 => std.i64.MIN
+                2 => std.i64.MAX
+                3 => -(t.pick(1_000_000).to_i64() + 1)
+                _ => t.pick(10_000_000).to_i64()
+            }
+            let r = trace_rec(i, 1000 + i.to_i64(), svc, name, num1, num2, dur)
+            let k = dur_key_of(svc, name, num1, num2)
+            let cur = want_num.get(k) ?? DurNum {}
+            cur.add(dur)
+            want_num.insert(k, cur)
+            if i < n_a { recs_a.push(r) } else { recs_b.push(r) }
+        }
+        let _ = write_batches("/da.seg", olly.core.Signal.Traces, 1, [buf_of(recs_a, 0)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 50, shuffle })?
+        let _ = write_batches("/db.seg", olly.core.Signal.Traces, 2, [buf_of(recs_b, n_a)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 40, shuffle })?
+        let pair: Vec<Shared<Segment>> = Vec.new_linear()
+        defer pair.drain_with { move s => Shared.release_with(move s) { move x => Segment.close(move x) } }
+        let sa = Segment.open("/da.seg")?
+        assert sa.meta.durs.len > 0
+        pair.push_linear(Shared.new(move sa))
+        let sb = Segment.open("/db.seg")?
+        assert sb.meta.durs.len > 0
+        pair.push_linear(Shared.new(move sb))
+        let _ = join_segments("/dj.seg", olly.core.Signal.Traces, 3, pair.view_linear(), Gate.new(), [])?
+        let sj = Segment.open("/dj.seg")?
+        defer Segment.close(move sj)
+        let durs = sj.load_durs()?
+        assert durs.len() == want_num.len()
+        for i in 1..durs.len() { assert std.bytes.cmp(durs.keys.entry(i - 1), durs.keys.entry(i)) is .Less }
+        let seen: u64 = 0
+        for i in 0..durs.len() {
+            let key = durs.keys.entry(i)
+            let (svc, name, num1, num2) = split_dur_key(key)
+            let rebuilt = dur_key_of(std.text.from_utf8_lossy(svc), std.text.from_utf8_lossy(name), num1, num2)
+            assert rebuilt.view_of().eq(key)
+            let w = want_num.get(key.to_vec())?
+            let got = durs.nums[i]
+            assert got.n == w.n && got.lo == w.lo && got.hi == w.hi
+            let sk = durs.sketches[i]
+            assert sk.n == w.n && sk.quantile(0.0) == w.lo.to_f64() && sk.quantile(1.0) == w.hi.to_f64()
+            seen += got.n
+        }
+        assert seen == n_a + n_b
+        assert lookup_dur(durs, []).is_none()
+    }
+}
+
+test "duration tables are omitted past MAX_DUR_KEYS and DUR_SHARE" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Past MAX_DUR_KEYS.
+        let many: Vec<olly.core.Record> = Vec.from_fn(MAX_DUR_KEYS + 10) { i =>
+            trace_rec(i, 1000 + i.to_i64(), "svc-$i", "op", 1, 0, (i * 10).to_i64())
+        }
+        let _ = write_batches("/d_many.seg", olly.core.Signal.Traces, 1, [buf_of(many, 0)], std.i64.MIN, std.i64.MAX, WriteOptions {})?
+        let s_many = Segment.open("/d_many.seg")?
+        defer Segment.close(move s_many)
+        assert s_many.meta.durs.len == 0
+        // Compressed size exceeds max(budget_bytes / DUR_SHARE, DUR_MIN).
+        let wide: Vec<olly.core.Record> = Vec.from_fn(1600) { i =>
+            let tag = std.enc.hex_str(le8(std.hash.mix64(i)))
+            trace_rec(i, 1000 + i.to_i64(), "service-$tag", "operation-$tag", (i % 4).to_u8(), (i % 3).to_u8(), (1u64 << (i % 50)).to_i64())
+        }
+        let _ = write_batches("/d_wide.seg", olly.core.Signal.Traces, 1, [buf_of(wide, 0)], std.i64.MIN, std.i64.MAX, WriteOptions {})?
+        let s_wide = Segment.open("/d_wide.seg")?
+        defer Segment.close(move s_wide)
+        let builder = dur_builder_new()
+        let part = no_dur_part()
+        for i in 0..1600 {
+            olly.core.list_push(mut part.keys, dur_key_of("service-${std.enc.hex_str(le8(std.hash.mix64(i)))}", "op-${std.enc.hex_str(le8(std.hash.mix64(i + 9)))}", 1, 0))
+            part.nums.push(DurNum { n: 1, sum: 1.0, lo: 1, hi: 1 })
+            let sk = olly.core.Sketch.new()
+            sk.add((1u64 << (i % 40)).to_f64())
+            part.sketches.push(sk)
+        }
+        add_dur_part(mut builder, move part)
+        let dt = finish_durs(move builder)
+        assert dt.len() == 1600
+        let out: Vec<u8> = []
+        let dummy = Meta {
+            signal: .Traces, gen: 1, rows: 1600, min_ts: 0, max_ts: 1, min_seq: 0, max_seq: 1, attrs: [], groups: []
+            trace: no_index(), body: no_index(), templates: NO_BLOB, durs: NO_BLOB, counts: CountTable.new()
+        }
+        put_durs(FileOff { n: 0 }, dt, 100, mut dummy, mut out)
+        assert s_wide.meta.durs.len == 0 && dummy.durs.len == 0 && out.len() == 0
+        // Logs never get a duration table.
+        let _ = write_batches("/d_logs.seg", olly.core.Signal.Logs, 1, [buf_of(many[..20].to_vec(), 0)], std.i64.MIN, std.i64.MAX, WriteOptions {})?
+        let s_logs = Segment.open("/d_logs.seg")?
+        defer Segment.close(move s_logs)
+        assert s_logs.meta.durs.len == 0
+    }
+}
+
+test "damaged duration tables never trap" (seed: u64, mut t: std.Tape) {
+    let dt = DurTable.new()
+    for i in 0..8 {
+        olly.core.list_push(mut dt.keys, dur_key_of("svc-$i", "op", (i % 2).to_u8(), 0))
+        let num = DurNum {}
+        let sk = olly.core.Sketch.new()
+        for j in 0..5 {
+            let v: i64 = (j.to_i64() - 2) * 100 + i.to_i64()
+            num.add(v)
+            sk.add(v.to_f64())
+        }
+        dt.nums.push(num)
+        dt.sketches.push(sk)
+    }
+    let raw = encode_durs(dt, mut [])
+    let ok = decode_durs(raw, 40)?
+    assert ok.len() == 8
+    for _ in 0..60 {
+        let d = raw.clone()
+        mutate(mut d, mut t)
+        let _ = try decode_durs(d, 40)
+    }
+    // Truncated & trailing bytes.
+    assert (try decode_durs(raw[..raw.len() - 1], 40)) is .Err(_)
+    let extra = raw.clone()
+    extra.push(0)
+    assert (try decode_durs(extra, 40)) is .Err(_)
+}

@@ -318,10 +318,18 @@ test "a fetch reads little of a large chunk" {
         s.read_template_ids(0, mut sc, mut ids)?
         let found: Vec<u64> = Vec.filled(words_for(12_000), 0u64)
         let needle = std.bytes.of_str(recs[7000].body)[3..20].to_vec()
-        s.search_vars(0, ids, Vec.filled(templates.len(), true), needle, mut sc, { list, mut hits =>
-            olly.core.fill_all(mut hits, words_for(list.len()), 0u64)
-            for i in 0..list.len() { if olly.core.find_sub(list.entry(i), needle, false) < list.entry(i).len() { set_bit(mut hits, i) } }
-        }, mut found)?
+        s.search_vars(
+            0, ids, Vec.filled(templates.len(), true), needle, mut sc
+            { data => std.bytes.find(data, 0, data.len(), needle) < data.len() }
+            { data, offs, mut hits =>
+                olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+                for i in 0..offs.len() - 1 {
+                    let entry = data[offs[i].to_u64()..offs[i + 1].to_u64()]
+                    if olly.core.find_sub(entry, needle, false) < entry.len() { set_bit(mut hits, i) }
+                }
+            }
+            mut found
+        )?
         for i in 0..12_000 { assert bit(found, i) == (i == 7000) }
     }
 }

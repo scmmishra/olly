@@ -530,17 +530,29 @@ priv fn body_hits(f: olly.core.Filter, pats: olly.api.Patterns, seg: olly.seg.Se
 priv fn search_rows(seg: olly.seg.Segment, rg: u64, text: [u8], ci: bool, whole: bool, open: Vec<bool>, mut s: Scan, mut out: Vec<u64>) needs { std.sys.Fs } fails { olly.core.QueryError } {
     if !open.any({ x => x }) { return }
     let find = finder(text, ci)
-    seg.search_vars(rg, s.body.ids, open, text, mut s.sc, { list, mut hits => find_vars(find, whole, list, mut hits) }, mut out) catch {
+    seg.search_vars(
+        rg, s.body.ids, open, text, mut s.sc
+        { data => find_next(find, data, 0) < data.len() }
+        { data, offs, mut hits => find_vars_slice(find, whole, data, offs, mut hits) }
+        mut out
+    ) catch {
         std.sys.IoError { path, kind } => fail io_error(path, kind)
         olly.seg.SegError { msg } => fail damaged(msg)
     }
 }
 
-/// The bodies of template `e` of `templates`, see `Segment.count_whole`, that the search `f` finds.
-priv fn count_whole(f: olly.core.Filter, seg: olly.seg.Segment, rg: u64, templates: u64, e: u64, mut s: Scan) -> u64 needs { std.sys.Fs } fails { olly.core.QueryError } {
+/// Counts rows in `cls` templates classified `SEARCH` directly from variable streams without loading `C_BODY_IDS`,
+/// returning `.NeedIds` when a candidate stream is shared with a non-`SEARCH` or multi-slot template.
+priv fn count_streams(f: olly.core.Filter, seg: olly.seg.Segment, rg: u64, cls: [u8], mut s: Scan) -> olly.seg.StreamCount needs { std.sys.Fs } fails { olly.core.QueryError } {
     let n = prepare(f)
+    let open: Vec<bool> = Vec.from_fn(cls.len() - 1) { e => cls[e] == SEARCH }
+    if !open.any({ x => x }) { return .Exact(0) }
     let find = finder(n.text, n.ci)
-    seg.count_whole(rg, templates, e, n.text, mut s.sc) { list, mut hits => find_vars(find, n.whole, list, mut hits) } catch {
+    seg.count_streams(
+        rg, open, n.text, mut s.sc
+        { data => find_next(find, data, 0) < data.len() }
+        { data, offs, mut hits => find_vars_slice(find, n.whole, data, offs, mut hits) }
+    ) catch {
         std.sys.IoError { path, kind } => fail io_error(path, kind)
         olly.seg.SegError { msg } => fail damaged(msg)
     }

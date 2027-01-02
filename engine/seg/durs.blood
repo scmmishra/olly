@@ -1,0 +1,323 @@
+namespace olly.seg
+
+// Core duration summary table for `Signal.Traces` segments.
+//
+// Groups spans by core fields `(service, name, num1, num2)` and stores `(count, sum, min, max, Sketch)`
+// per key so duration aggregations can answer directly from one compressed blob without scanning `C_DUR`.
+//
+// Layout (raw bytes, stored in parts via parts.blood):
+//   n: u32, list(n) keys, ints(n) counts, n * 8 sum f64 LE, ints(n) biased lo, ints(n) biased hi,
+//   ints(n) zeros, then per key: pos len: u32 [base: u32, ints(len)], neg len: u32 [base: u32, ints(len)].
+//
+// A key is: service, KEY_MARK, name, KEY_MARK, num1, num2. Keys ascend strictly by bytes.
+
+/// Strong index into a `DurTable`.
+@derive(Copy, Eq, Show)
+pub struct DurKeyIdx {
+    pub n: u64
+}
+
+/// Exact count, sum, minimum and maximum of integer durations for one key.
+@derive(Copy)
+pub struct DurNum {
+    pub n: u64 = 0
+    pub sum: f64 = 0.0
+    pub lo: i64 = std.i64.MAX
+    pub hi: i64 = std.i64.MIN
+}
+
+@inline
+pub fn DurNum.add(mut a: DurNum, x: i64) ensures { _ => a.n > 0 && a.lo <= a.hi } {
+    a.n += 1
+    a.sum += x.to_f64()
+    if x < a.lo { a.lo = x }
+    if x > a.hi { a.hi = x }
+}
+
+@inline
+pub fn DurNum.merge(mut a: DurNum, b: DurNum) ensures { _ => a.n >= b.n && (a.n == 0 || a.lo <= a.hi) } {
+    if b.n == 0 { return }
+    if a.n == 0 {
+        a = b
+        return
+    }
+    a.n += b.n
+    a.sum += b.sum
+    if b.lo < a.lo { a.lo = b.lo }
+    if b.hi > a.hi { a.hi = b.hi }
+}
+
+/// Replaces `out` with the encoded duration key `(service, name, num1, num2)`.
+priv fn put_dur_key(service: [u8], name: [u8], num1: u8, num2: u8, mut out: Vec<u8>) ensures { _ => out.len() == service.len() + name.len() + 4 } {
+    out.clear()
+    out.push_bytes(service)
+    out.push_byte(KEY_MARK)
+    out.push_bytes(name)
+    out.push_byte(KEY_MARK)
+    out.push_byte(num1)
+    out.push_byte(num2)
+}
+
+/// Extracts `(service, name, num1, num2)` from a validated duration key.
+pub fn split_dur_key(key: [u8]) -> ([u8], [u8], u8, u8) from { key } requires key.len() >= 4 && key[key.len() - 3] == KEY_MARK {
+    let text = key[..key.len() - 3]
+    let a = std.bytes.find_byte(text, 0, text.len(), KEY_MARK)
+    (text[..a], text[a + 1..], key[key.len() - 2], key[key.len() - 1])
+}
+
+/// Per-segment duration summary table for `Signal.Traces`.
+pub struct DurTable {
+    pub keys: olly.core.StrList
+    pub nums: Vec<DurNum> = []
+    pub sketches: Vec<olly.core.Sketch> = []
+}
+
+pub fn DurTable.new() -> DurTable {
+    DurTable { keys: olly.core.StrList.new() }
+}
+
+pub fn DurTable.len(t: DurTable) -> u64 { t.keys.len() }
+
+pub fn DurTable.bytes(t: DurTable) -> u64 {
+    let n = t.keys.bytes() + t.nums.len() * std.mem.size_of<DurNum>()
+    for s in t.sketches { n += s.bytes() }
+    n
+}
+
+pub const MAX_DUR_KEYS: u64 = 2048
+/// Compressed `DurTable` may take at most `1 / DUR_SHARE` of segment bytes before it, or `DUR_MIN` bytes.
+priv const DUR_SHARE: u64 = 50
+priv const DUR_MIN: u64 = 16_384
+priv const MAX_SKETCH_BUCKETS: u64 = 131_072
+
+// ---- building ----
+
+/// Duration summaries collected from one row group.
+priv struct DurPart {
+    keys: olly.core.StrList
+    nums: Vec<DurNum> = []
+    sketches: Vec<olly.core.Sketch> = []
+    overflow: bool = false
+}
+
+priv fn no_dur_part() -> DurPart { DurPart { keys: olly.core.StrList.new() } }
+
+/// Summarizes durations directly from source `RowBuf`s, independent of `shuffle` or run capping.
+priv fn gather_dur_part(bufs: [Shared<olly.core.RowBuf>], pieces: [Piece]) -> DurPart {
+    let intern = olly.core.interner_new()
+    let nums: Vec<DurNum> = []
+    let sketches: Vec<olly.core.Sketch> = []
+    let key: Vec<u8> = []
+    let overflow = false
+    for p in pieces {
+        if overflow { break }
+        bufs[p.buf].with { b =>
+            for r_u32 in p.rows {
+                let r = r_u32.to_u64()
+                let num1: u8 = if b.num1.len() == 0 { 0 } else { b.num1[r] }
+                let num2: u8 = if b.num2.len() == 0 { 0 } else { b.num2[r] }
+                put_dur_key(b.service.get(r), b.name.get(r), num1, num2, mut key)
+                let id = olly.core.intern(mut intern, key)
+                if id >= MAX_DUR_KEYS {
+                    overflow = true
+                    return
+                }
+                if id == nums.len() {
+                    nums.push(DurNum {})
+                    sketches.push(olly.core.Sketch.new())
+                }
+                let d = if b.dur.len() == 0 { 0i64 } else { b.dur[r] }
+                nums[id].add(d)
+                sketches[id].add(d.to_f64())
+            }
+        }
+    }
+    if overflow { return DurPart { keys: olly.core.StrList.new(), overflow: true } }
+    DurPart { keys: intern.list, nums, sketches, overflow: false }
+}
+
+/// Accumulates `DurPart`s (segment write) or `DurTable`s (segment join).
+priv struct DurBuilder {
+    known: olly.core.Interner
+    nums: Vec<DurNum> = []
+    sketches: Vec<olly.core.Sketch> = []
+    /// False once any input lacked a duration table or total keys exceeded `MAX_DUR_KEYS`.
+    whole: bool = true
+}
+
+priv fn dur_builder_new() -> DurBuilder {
+    DurBuilder { known: olly.core.interner_new() }
+}
+
+priv fn add_dur_part(mut b: DurBuilder, move p: DurPart) {
+    if !b.whole { return }
+    if p.overflow {
+        b.whole = false
+        return
+    }
+    for k in 0..p.keys.len() {
+        let id = olly.core.intern(mut b.known, p.keys.entry(k))
+        if id >= MAX_DUR_KEYS {
+            b.whole = false
+            return
+        }
+        if id == b.nums.len() {
+            b.nums.push(DurNum {})
+            b.sketches.push(olly.core.Sketch.new())
+        }
+        b.nums[id].merge(p.nums[k])
+        b.sketches[id].merge(p.sketches[k])
+    }
+}
+
+priv fn add_dur_table(mut b: DurBuilder, t: DurTable) {
+    if !b.whole { return }
+    if t.keys.len() == 0 {
+        b.whole = false
+        return
+    }
+    for k in 0..t.keys.len() {
+        let id = olly.core.intern(mut b.known, t.keys.entry(k))
+        if id >= MAX_DUR_KEYS {
+            b.whole = false
+            return
+        }
+        if id == b.nums.len() {
+            b.nums.push(DurNum {})
+            b.sketches.push(olly.core.Sketch.new())
+        }
+        b.nums[id].merge(t.nums[k])
+        b.sketches[id].merge(t.sketches[k])
+    }
+}
+
+priv fn finish_durs(move b: DurBuilder) -> DurTable {
+    if !b.whole || b.known.list.len() == 0 { return DurTable.new() }
+    let n = b.known.list.len()
+    let order: Vec<u64> = Vec.from_fn(n) { i => i }
+    order.sort_by { x, y => std.bytes.cmp(b.known.list.entry(x), b.known.list.entry(y)) }
+    let out = DurTable.new()
+    out.nums.reserve(n)
+    out.sketches.reserve(n)
+    for i in order {
+        olly.core.list_push(mut out.keys, b.known.list.entry(i))
+        out.nums.push(b.nums[i])
+        out.sketches.push(std.mem.replace(mut b.sketches[i], olly.core.Sketch.new()))
+    }
+    out
+}
+
+// ---- encoding & decoding ----
+
+priv fn put_buckets(mut out: Vec<u8>, b: olly.core.Buckets, mut cuts: Vec<Cut>) {
+    out.push_u32_le(b.counts.len().to_u32())
+    if b.counts.len() == 0 { return }
+    out.push_u32_le(b.base.to_u32())
+    put_ints(mut out, b.counts, mut cuts)
+}
+
+priv fn encode_durs(t: DurTable, mut cuts: Vec<Cut>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = t.keys.len()
+    out.push_u32_le(n.to_u32())
+    if n == 0 { return out }
+    put_list(mut out, t.keys, mut [], mut cuts)
+    put_ints(mut out, [x.n for x in t.nums], mut cuts)
+    for x in t.nums { out.push_u64_le(std.f64.to_bits(x.sum)) }
+    put_ints(mut out, [bias(x.lo) for x in t.nums], mut cuts)
+    put_ints(mut out, [bias(x.hi) for x in t.nums], mut cuts)
+    put_ints(mut out, [s.zeros for s in t.sketches], mut cuts)
+    for k in 0..n {
+        put_buckets(mut out, t.sketches[k].pos, mut cuts)
+        put_buckets(mut out, t.sketches[k].neg, mut cuts)
+    }
+    out
+}
+
+priv fn take_buckets(d: [u8], mut at: u64, limit: u64) -> (olly.core.Buckets, u64) fails { SegError } {
+    let len = take_u32(d, mut at)?
+    if len == 0 { return (olly.core.Buckets {}, 0) }
+    if len > MAX_SKETCH_BUCKETS { fail bad("too many sketch buckets") }
+    let base = take_u32(d, mut at)?
+    if base > olly.core.INF_BUCKET + 1 || len > olly.core.INF_BUCKET + 1 - base { fail bad("sketch bucket out of range") }
+    let counts: Vec<u64> = []
+    get_ints(d, mut at, len, 0, mut counts)?
+    let sum: u64 = 0
+    for c in counts {
+        if c > limit - sum { fail bad("sketch bucket sum exceeds key count") }
+        sum += c
+    }
+    (olly.core.Buckets { base, counts }, sum)
+}
+
+priv fn decode_durs(d: [u8], rows: u64) -> DurTable fails { SegError } {
+    let at: u64 = 0
+    let n = take_u32(d, mut at)?
+    if n == 0 {
+        done(d, at)?
+        return DurTable.new()
+    }
+    if n > rows || n > MAX_DUR_KEYS { fail bad("too many dur keys") }
+    let t = DurTable.new()
+    get_list(d, mut at, n, mut t.keys)?
+    for k in 0..n {
+        let key = t.keys.entry(k)
+        let len = key.len()
+        if len < 4 || key[len - 3] != KEY_MARK { fail bad("bad dur key") }
+        let text = key[..len - 3]
+        let mark = std.bytes.find_byte(text, 0, text.len(), KEY_MARK)
+        if mark == text.len() || !text[..mark].is_valid_utf8() || !text[mark + 1..].is_valid_utf8() { fail bad("bad dur key") }
+        if k > 0 && !(std.bytes.cmp(key, t.keys.entry(k - 1)) is .Greater) { fail bad("dur keys are out of order") }
+    }
+    let counts: Vec<u64> = []
+    get_ints(d, mut at, n, 0, mut counts)?
+    let sum_rows: u64 = 0
+    for c in counts {
+        if c == 0 || c > rows - sum_rows { fail bad("dur key counts do not match rows") }
+        sum_rows += c
+    }
+    if sum_rows != rows { fail bad("dur key counts do not match rows") }
+    let sums: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let s = std.f64.from_bits(take_u64(d, mut at)?)
+        if s.is_nan() { fail bad("dur sum is NaN") }
+        sums.push(s)
+    }
+    let los: Vec<u64> = []
+    let his: Vec<u64> = []
+    let zeros: Vec<u64> = []
+    get_ints(d, mut at, n, 0, mut los)?
+    get_ints(d, mut at, n, 0, mut his)?
+    get_ints(d, mut at, n, 0, mut zeros)?
+    t.nums.reserve(n)
+    t.sketches.reserve(n)
+    for k in 0..n {
+        let lo = (los[k] ^ SIGN).to_i64()
+        let hi = (his[k] ^ SIGN).to_i64()
+        if lo > hi { fail bad("dur min exceeds max") }
+        if zeros[k] > counts[k] { fail bad("dur zero count exceeds key count") }
+        let (pos, pos_sum) = take_buckets(d, mut at, counts[k] - zeros[k])?
+        let (neg, neg_sum) = take_buckets(d, mut at, counts[k] - zeros[k] - pos_sum)?
+        if zeros[k] + pos_sum + neg_sum != counts[k] { fail bad("dur sketch count does not match key count") }
+        t.nums.push(DurNum { n: counts[k], sum: sums[k], lo, hi })
+        t.sketches.push(olly.core.Sketch { n: counts[k], zeros: zeros[k], lo: lo.to_f64(), hi: hi.to_f64(), pos, neg })
+    }
+    done(d, at)?
+    t
+}
+
+/// Appends the duration summary table to `out` (which lands at `base` in the file), or drops it if it
+/// exceeds its size budget.
+priv fn put_durs(base: FileOff, t: DurTable, budget_bytes: u64, mut m: Meta, mut out: Vec<u8>) {
+    if t.keys.len() == 0 { return }
+    let cuts: Vec<Cut> = []
+    let raw = encode_durs(t, mut cuts)
+    let from = out.len()
+    let _ = pack(mut packer_new(), raw, cuts, mut out)
+    let stored = out.len() - from
+    if stored > std.num.max(budget_bytes / DUR_SHARE, DUR_MIN) {
+        out.truncate(from)
+        return
+    }
+    m.durs = Blob { off: FileOff { n: base.n + from }, len: stored, raw_len: raw.len(), sum: std.hash.xxh64(out.view_range(from, out.len()), 0) }
+}

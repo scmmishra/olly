@@ -352,3 +352,160 @@ test "differential: body searches and counts on joined segments" (seed: u64) {
         assert bad == 0
     }
 }
+
+priv fn dur_filter(mut r: std.rand.Rng) -> olly.core.Filter {
+    let k = r.below(10)
+    if k == 0 {
+        let svcs: [str; 3] = ["big-svc", "svc-1", "svc-2"]
+        cmp(.Service, .Eq, .Str(svcs[r.below(3)].clone()))
+    } else if k == 1 {
+        let ops: [olly.core.Op; 4] = [.Eq, .Ne, .Ge, .Lt]
+        let o = ops[r.below(4)]
+        cmp(.Num1, o, .Int(r.below(4).to_i64()))
+    } else if k == 2 {
+        let ops: [olly.core.Op; 4] = [.Eq, .Ne, .Ge, .Lt]
+        let o = ops[r.below(4)]
+        cmp(.Num2, o, .Int(r.below(3).to_i64()))
+    } else if k == 3 {
+        .Contains { field: .Service, needle: "svc", ci: true }
+    } else if k == 4 {
+        .Regex { field: .Name, re: 0 }
+    } else if k == 5 {
+        .Exists(if r.below(2) == 0 { olly.core.Field.Service } else { .Name })
+    } else if k == 6 {
+        .Not(Box.new(dur_filter(mut r)))
+    } else if k == 7 {
+        let a = dur_filter(mut r)
+        let b = dur_filter(mut r)
+        .Or([a, b])
+    } else if k == 8 {
+        let a = dur_filter(mut r)
+        let b = dur_filter(mut r)
+        .And([a, b])
+    } else {
+        olly.core.Filter.True
+    }
+}
+
+test "differential: DurTable trace duration aggregations" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let recs: Vec<olly.core.Record> = []
+        let n_big: u64 = if seed % 2 == 0 { 4300 } else { 300 }
+        for i in 0..n_big {
+            recs.push(olly.core.Record {
+                ts: 1000 + i.to_i64() * 100, seq: i + 1
+                dur: match r.below(10) { 0 => 0, 1 => -(r.below(500).to_i64() + 1), _ => r.below(100_000).to_i64() }
+                num1: r.below(4).to_u8(), num2: r.below(3).to_u8()
+                service: if i % 19 == 0 { "" } else { "big-svc" }
+                name: if i % 23 == 0 { "" } else { ["GET", "POST", "op-2"][r.below(3)].clone() }
+            })
+        }
+        for i in 0..1200 {
+            let idx = n_big + i
+            recs.push(olly.core.Record {
+                ts: 1000 + idx.to_i64() * 100, seq: idx + 1
+                dur: (r.below(50_000).to_i64() - 1000)
+                num1: r.below(4).to_u8(), num2: r.below(3).to_u8()
+                service: ["", "svc-1", "svc-2", "svc-3"][r.below(4)].clone()
+                name: ["", "GET", "POST", "op-2"][r.below(4)].clone()
+            })
+        }
+        let total = recs.len()
+        let w = World { segs: Vec.new_linear() }
+        defer close_world(move w)
+        let p1 = total / 3
+        let p2 = total * 2 / 3
+        let p3 = total - 200
+        w.segs.push_linear(write_seg(dir, "da.seg", olly.core.Signal.Traces, [batch_of(recs[..p1])], 500)?)
+        w.segs.push_linear(write_seg(dir, "db.seg", olly.core.Signal.Traces, [batch_of(recs[p1..p2])], 400)?)
+        join_files(dir, mut w, 2, olly.core.Signal.Traces)?
+        w.segs.push_linear(write_seg(dir, "dc.seg", olly.core.Signal.Traces, [batch_of(recs[p2..p3])], 300)?)
+        w.segs.push_linear(batch_seg(olly.core.Signal.Traces, batch_of(recs[p3..])))
+        let bad: u64 = 0
+        for _ in 0..30 {
+            let lo = std.i64.MIN
+            let hi = std.i64.MAX
+            if r.below(3) == 0 {
+                let a = recs[r.below(total)].ts
+                let b = recs[r.below(total)].ts
+                lo = std.num.min(a, b)
+                hi = std.num.max(a, b) + 1
+            }
+            let q = olly.core.Query {
+                signal: .Traces, start: lo, end: hi, filter: dur_filter(mut r), patterns: ["^G|^o"]
+                aggs: [olly.core.Agg { func: .Count }, olly.core.Agg { func: .Count, field: .Some(.Dur) }]
+            }
+            for f in [olly.core.Field.Service, .Name, .Num1, .Num2] {
+                if r.below(2) == 0 { q.group_by.push(.Field(f)) }
+            }
+            match r.below(4) {
+                0 => {
+                    q.aggs.push(olly.core.Agg { func: .Sum, field: .Some(.Dur) })
+                    q.aggs.push(olly.core.Agg { func: .Avg, field: .Some(.Dur) })
+                }
+                1 => {
+                    q.aggs.push(olly.core.Agg { func: .Min, field: .Some(.Dur) })
+                    q.aggs.push(olly.core.Agg { func: .Max, field: .Some(.Dur) })
+                }
+                2 => q.aggs.push(olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: [0.0f64, 0.5, 0.99, 1.0][r.below(4)] })
+                _ => {
+                    q.aggs.push(olly.core.Agg { func: .Avg, field: .Some(.Dur) })
+                    q.aggs.push(olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.95 })
+                }
+            }
+            let cutoff = if r.below(4) == 0 { recs[r.below(total)].ts } else { std.i64.MIN }
+            if !agrees(q, recs, w, cutoff) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}
+
+test "differential: count_streams body counts" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stop.Never } {
+        let dir = std.r#test.TempDir.with_prefix("ollyq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = std.rand.seeded(seed)
+        let n: u64 = 9000
+        let recs: Vec<olly.core.Record> = Vec.from_fn(n) { i =>
+            let body = match i % 6 {
+                0 => "svc tag-${std.hash.mix64(i) % 200} ok"
+                1 => "note ${i}-${std.hash.mix64(i)}!"
+                2 => "pid user${i % 150} end"
+                3 => "pair a${i % 10} b${i % 12}"
+                4 => "svc tag-${std.hash.mix64(i) % 50} static"
+                _ => "${random_text(mut r, 3)} ${i}#${".".repeat(i % 7)}"
+            }
+            olly.core.Record { ts: 1000 + i.to_i64(), seq: i + 1, body }
+        }
+        let w = World { segs: Vec.new_linear() }
+        defer close_world(move w)
+        // 6 row groups (> FEW_GROUPS) in the segment plus one in-memory batch.
+        w.segs.push_linear(write_seg(dir, "cs.seg", olly.core.Signal.Logs, [batch_of(recs[..8400])], 1400)?)
+        w.segs.push_linear(batch_seg(olly.core.Signal.Logs, batch_of(recs[8400..])))
+        let bad: u64 = 0
+        let needles: [str; 8] = ["tag-42", "user17", "a3", "b9", "static", "note ", "zzz-none", "user"]
+        for i in 0..30 {
+            let needle = needles[r.below(needles.len())].clone()
+            let ci = r.below(2) == 0
+            let f = if i % 3 == 0 && !needle.contains(" ") {
+                body_token(needle)
+            } else {
+                body_contains(needle, ci)
+            }
+            let lo = std.i64.MIN
+            let hi = std.i64.MAX
+            if r.below(4) == 0 {
+                let a = recs[r.below(n)].ts
+                let b = recs[r.below(n)].ts
+                lo = std.num.min(a, b)
+                hi = std.num.max(a, b) + 1
+            }
+            let q = olly.core.Query { start: lo, end: hi, filter: f, aggs: [olly.core.Agg { func: .Count }] }
+            if !agrees(q, recs, w, std.i64.MIN) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}

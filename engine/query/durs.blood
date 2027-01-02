@@ -1,0 +1,206 @@
+namespace olly.query
+
+// Duration aggregations answered from `olly.seg.DurTable` on `Signal.Traces` segments.
+//
+// Applies when the query filters and groups only on core span fields `(service, name, num1, num2)`
+// (no time bucket, no `IdEq`) and aggregates only `count(*)` and `count/sum/avg/min/max/quantile` over `C_DUR`.
+//
+// When a quantile aggregate is requested, a pre-pass sums counts per output group across all `DurTable`
+// segments. Any group with total <= `EXACT_VALUES` is marked "small": its rows in those segments are
+// scanned via a targeted `small_f` filter so quantiles remain exact, while all larger groups merge the
+// precomputed `olly.core.Sketch` directly without reading `C_DUR`.
+
+priv const DUR_CACHE_BYTES: u64 = 16_777_216
+priv const MAX_SMALL_KEYS: u64 = 64
+
+@derive(Copy)
+priv enum DurRoute {
+    UseTable
+    FallbackAll
+}
+
+priv struct DurPlan {
+    route: DurRoute = .FallbackAll
+    tables: Vec<u64> = []
+    scans: Vec<u64> = []
+    small_groups: KeyTable
+    small_f: Option<olly.core.Filter> = .None
+    room: std.sync.Atomic<i64>
+}
+
+priv fn is_dur_field(f: olly.core.Field) -> bool { f is .Service | .Name | .Num1 | .Num2 }
+
+priv fn on_dur_fields(f: olly.core.Filter) -> bool {
+    match f {
+        .True => true
+        .And(parts) | .Or(parts) => {
+            for p in parts { if !on_dur_fields(p) { return false } }
+            true
+        }
+        .Not(inner) => on_dur_fields(inner.view())
+        .IdEq { .. } => false
+        _ => is_dur_field(leaf_field(f))
+    }
+}
+
+/// True when `DurTable` can answer this aggregation query.
+priv fn on_durs(q: olly.core.Query, plan: AggPlan) -> bool {
+    if !(q.signal is .Traces) { return false }
+    for k in q.group_by {
+        match k {
+            .Field(f) => if !is_dur_field(f) { return false }
+            .Bucket(_) => return false
+        }
+    }
+    if !on_dur_fields(q.filter) { return false }
+    let has_dur = false
+    for w in plan.wants {
+        if w.kind == S_ROWS { continue }
+        if !(w.field is .Dur) || !(w.kind == S_PRESENT || w.kind == S_NUMBERS || w.kind == S_VALUES) { return false }
+        if w.kind == S_NUMBERS || w.kind == S_VALUES { has_dur = true }
+    }
+    has_dur
+}
+
+priv fn dur_room(segs: [std.sync.Shared<olly.seg.Segment>], srcs: [u64]) -> std.sync.Atomic<i64> {
+    let room = DUR_CACHE_BYTES.to_i64()
+    for src in srcs { room -= segs[src].with({ s => s.durs_kept() }).to_i64() }
+    std.sync.Atomic.new(room)
+}
+
+priv fn dur_group_key(group_by: [olly.core.GroupKey], service: [u8], name: [u8], num1: u8, num2: u8, mut out: Vec<u8>) {
+    out.clear()
+    for k in group_by {
+        if k is .Field(f) {
+            match f {
+                .Num1 => put_int(mut out, num1.to_i64())
+                .Num2 => put_int(mut out, num2.to_i64())
+                .Service => if service.len() == 0 { out.push(E_NONE) } else { put_str(mut out, service) }
+                _ => if name.len() == 0 { out.push(E_NONE) } else { put_str(mut out, name) }
+            }
+        }
+    }
+}
+
+priv fn eq_str_or_missing(field: olly.core.Field, s: [u8]) -> olly.core.Filter {
+    if s.len() == 0 {
+        olly.core.Filter.Not(Box.new(olly.core.Filter.Exists(field)))
+    } else {
+        olly.core.Filter.Cmp { field, op: .Eq, value: .Str(std.text.from_utf8_lossy(s)) }
+    }
+}
+
+priv fn key_to_filter(key: [u8]) -> olly.core.Filter {
+    let (service, name, num1, num2) = olly.seg.split_dur_key(key)
+    olly.core.Filter.And([
+        eq_str_or_missing(.Service, service)
+        eq_str_or_missing(.Name, name)
+        olly.core.Filter.Cmp { field: .Num1, op: .Eq, value: .Int(num1.to_i64()) }
+        olly.core.Filter.Cmp { field: .Num2, op: .Eq, value: .Int(num2.to_i64()) }
+    ])
+}
+
+/// Plans `DurTable` reads vs row-group scans for `srcs`.
+priv fn plan_durs(p: Planner, plan: AggPlan, srcs: [u64]) -> DurPlan needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
+    let out = DurPlan { small_groups: key_table(plan.seed), room: dur_room(p.segs, srcs) }
+    for src in srcs {
+        let usable = p.segs[src].with { s => covers(p.t, s.meta.min_ts, s.meta.max_ts) && s.meta.durs.len > 0 }
+        if usable { out.tables.push(src) } else { out.scans.push(src) }
+    }
+    if out.tables.len() == 0 { return out }
+    let needs_values = plan.wants.any({ w => w.kind == S_VALUES })
+    if !needs_values {
+        out.route = .UseTable
+        return out
+    }
+    // Pre-pass: sum row counts per output group across all DurTable segments to find exact-quantile groups.
+    let groups = key_table(plan.seed)
+    let totals: Vec<u64> = []
+    let key_buf: Vec<u8> = []
+    let seen_keys = key_table(plan.seed)
+    let key_group: Vec<u64> = []
+    let io_err: Option<std.sys.IoError> = .None
+    let seg_err: Option<olly.seg.SegError> = .None
+    let needs_filter = !(p.f is .True)
+    for src in out.tables {
+        p.segs[src].with { s =>
+            s.with_durs(out.room) { d =>
+                for k in 0..d.keys.len() {
+                    let raw = d.keys.entry(k)
+                    let (service, name, num1, num2) = olly.seg.split_dur_key(raw)
+                    if needs_filter {
+                        let r = olly.core.Record {
+                            ts: 0, num1, num2, service: std.text.from_utf8_lossy(service), name: std.text.from_utf8_lossy(name)
+                        }
+                        if !olly.core.row_matches(p.q.keys, p.f, r, { re, sv => p.pats.matches(re, sv) }) { continue }
+                    }
+                    dur_group_key(p.q.group_by, service, name, num1, num2, mut key_buf)
+                    let g = groups.add(key_buf)
+                    if g == totals.len() { totals.push(0) }
+                    totals[g] += d.nums[k].n
+                    let sk = seen_keys.add(raw)
+                    if sk == key_group.len() { key_group.push(g) }
+                }
+            } catch {
+                std.sys.IoError { path, kind } => io_err = .Some(std.sys.IoError { path, kind })
+                olly.seg.SegError { msg } => seg_err = .Some(olly.seg.SegError { msg })
+            }
+        }
+        if io_err is .Some(e) { fail io_error(e.path, e.kind) }
+        if seg_err is .Some(e) { fail damaged(e.msg) }
+    }
+    let has_small = false
+    for g in 0..groups.len() {
+        if totals[g] <= EXACT_VALUES {
+            let _ = out.small_groups.add(groups.key(g))
+            has_small = true
+        }
+    }
+    if !has_small {
+        out.route = .UseTable
+        return out
+    }
+    let key_filters: Vec<olly.core.Filter> = []
+    for k in 0..seen_keys.len() {
+        if totals[key_group[k]] <= EXACT_VALUES {
+            if key_filters.len() >= MAX_SMALL_KEYS { return out }
+            key_filters.push(key_to_filter(seen_keys.key(k)))
+        }
+    }
+    if key_filters.len() > 0 {
+        let pick = if key_filters.len() == 1 { key_filters[0].clone() } else { olly.core.Filter.Or(key_filters) }
+        out.small_f = .Some(arrange(olly.core.Filter.And([p.q.filter.clone(), pick])))
+    }
+    out.route = .UseTable
+    out
+}
+
+/// Merges one segment's `DurTable` into `t`, skipping any group that belongs to `j.small_groups`.
+priv fn add_dur_table(j: GroupJob, d: olly.seg.DurTable, mut w: GroupScan, mut t: Partial) needs { Stop } fails { olly.core.QueryError } {
+    let needs_filter = !(j.f is .True)
+    for k in 0..d.keys.len() {
+        let raw = d.keys.entry(k)
+        let (service, name, num1, num2) = olly.seg.split_dur_key(raw)
+        if needs_filter {
+            let r = olly.core.Record {
+                ts: 0, num1, num2, service: std.text.from_utf8_lossy(service), name: std.text.from_utf8_lossy(name)
+            }
+            if !olly.core.row_matches(j.q.keys, j.f, r, { re, sv => j.pats.matches(re, sv) }) { continue }
+        }
+        dur_group_key(j.q.group_by, service, name, num1, num2, mut w.key)
+        if j.small_groups.contains(w.key) { continue }
+        let g = add_group_key(j.g, mut t, w.key)?
+        fit_states(j.plan, mut t)
+        let num = d.nums[k]
+        for s in 0..j.plan.wants.len() {
+            match j.plan.wants[s].kind {
+                S_ROWS | S_PRESENT => t.states[s].counts[g] += num.n
+                S_NUMBERS => merge_num(mut t.states[s].nums[g], Num { n: num.n, sum: num.sum, lo: num.lo.to_f64(), hi: num.hi.to_f64() })
+                S_VALUES => t.states[s].quants.merge_sketch(g, d.sketches[k])
+                _ => ()
+            }
+        }
+    }
+    check_limits(j.g)?
+    report(j.g, mut t)?
+}

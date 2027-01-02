@@ -53,7 +53,7 @@ pub fn NewBatch.of(signal: olly.core.Signal, move rows: olly.core.RowBuf) -> New
     g.word_vars = part.word_vars
     let meta = Meta {
         signal, gen: 0, rows: n, min_ts: rows.min_ts, max_ts: rows.max_ts, min_seq: 0, max_seq: n - 1, attrs, groups: [move g]
-        trace: no_index(), body: no_index(), templates: NO_BLOB, counts
+        trace: no_index(), body: no_index(), templates: NO_BLOB, durs: NO_BLOB, counts
     }
     NewBatch { rows, meta, cols, trace, body: part.keys }
 }
@@ -86,7 +86,7 @@ priv fn numbered(move b: NewBatch, base_seq: u64, move tally: Option<(Shared<Ato
     rows.base_seq = base_seq
     meta.min_seq = base_seq
     meta.max_seq += base_seq
-    Segment { path: "", file_bytes: 0, id: 0, meta, fd: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64), batch: .Some(BatchPart { rows: Shared.new(move rows), cols, trace, body, tally: move tally }) }
+    Segment { path: "", file_bytes: 0, id: 0, meta, fd: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64), kept_durs: Mutex.new(Option<DurTable>.None), kept_durs_bytes: Atomic.new(0u64), batch: .Some(BatchPart { rows: Shared.new(move rows), cols, trace, body, tally: move tally }) }
 }
 
 /// A handle to the rows of a batch, or `.None` for a segment file.
@@ -487,10 +487,10 @@ priv fn batch_kind_str(b: olly.core.RowBuf, col: u32, mut out: StrCol) {
     batch_names(olly.core.Strs { ids, list }, mut out)
 }
 
-/// Sets the rows that have a variable which `find` marks.
-priv fn batch_search(b: olly.core.RowBuf, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) {
+/// Sets the rows that have a variable which `find_in` marks.
+priv fn batch_search(b: olly.core.RowBuf, find_in: ([u8], [u32], mut Vec<u64>) -> (), mut out: Vec<u64>) {
     let hits: Vec<u64> = []
-    find(b.vars, mut hits)
+    find_in(b.vars.data, b.vars.offs, mut hits)
     let row: u64 = 0
     for w in 0..hits.len() {
         let left = hits[w]

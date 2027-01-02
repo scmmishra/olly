@@ -545,10 +545,22 @@ priv fn rows_with(b: Vec<u8>, ids: [u32], open: [bool], needle: [u8], ci: bool) 
     let out: Vec<u64> = Vec.filled(words_for(ids.len()), 0u64)
     let p = slots_new()
     lazy_slots(mut z, 0, open.len(), mut p)?
-    search_vars(mut z, ids, open, needle, p, streams_with(p, open, needle), { list, mut hits =>
-        olly.core.fill_all(mut hits, words_for(list.len()), 0u64)
-        for i in 0..list.len() { if olly.core.find_sub(list.entry(i), needle, ci) < list.entry(i).len() { set_bit(mut hits, i) } }
-    }, mut out)?
+    let by_stream = olly.core.StrList.new()
+    let text_offs: Vec<u32> = []
+    let text_lens: Vec<u64> = []
+    let wanted = streams_with(p, open, needle)
+    search_vars(
+        mut z, ids, open, needle, p, wanted, mut by_stream, mut text_offs, mut text_lens
+        { data => olly.core.find_sub(data, needle, ci) < data.len() }
+        { data, offs, mut hits =>
+            olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+            for i in 0..offs.len() - 1 {
+                let entry = data[offs[i].to_u64()..offs[i + 1].to_u64()]
+                if olly.core.find_sub(entry, needle, ci) < entry.len() { set_bit(mut hits, i) }
+            }
+        }
+        mut out
+    )?
     out
 }
 
@@ -665,6 +677,137 @@ test "a small chunk can not claim a large result" {
     assert (try get_stream([0, 0, 0, 0, 0, 0, 0, 0, 0], mut at, 1, kind_of(FORM_FIXED, 9, 0), mut out)) is .Err(_)
     at = 0
     assert (try get_stream([0, 0, 0], mut at, 1, kind_of(FORM_WORDS, 1, 0), mut out)) is .Err(_)
+}
+
+test "medium-cardinality streams keep FORM_WORDS and count_in_words matches" {
+    let n: u64 = 12_000
+    let vars = olly.core.StrList.new()
+    for i in 0..n { olly.core.list_push(mut vars, "item-${std.hash.mix64(i) % 2400}") }
+    let order: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    let out: Vec<u8> = []
+    let kind = put_stream(mut out, vars, order, true, mut [], mut olly.core.interner_new(), mut [])
+    assert form_of(kind) == FORM_WORDS
+    let at: u64 = 0
+    let decoded = olly.core.StrList.new()
+    get_stream(out, mut at, n, kind, mut decoded)?
+    assert at == out.len() && decoded.offs == vars.offs && decoded.data == vars.data
+    let stored: Vec<u8> = []
+    let _ = pack(mut packer_new(), out, [], mut stored)
+    let z = lazy_new()
+    z.stored = std.bytes.Bytes.from_vec(move stored)
+    lazy_start(mut z, BufOff { n: 0 }, BufOff { n: z.stored.len() }, out.len())?
+    for needle in ["item-42", "item-9999", "item-1", "missing"] {
+        let nb = std.bytes.of_str(needle)
+        let want: u64 = 0
+        for i in 0..n { if olly.core.find_sub(vars.entry(i), nb, true) < vars.entry(i).len() { want += 1 } }
+        let got = count_in_words(mut z, 0, n, nb, mut [], mut [], mut []) { data, offs, mut hits =>
+            olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+            for i in 0..offs.len() - 1 {
+                let entry = data[offs[i].to_u64()..offs[i + 1].to_u64()]
+                if olly.core.find_sub(entry, nb, true) < entry.len() { set_bit(mut hits, i) }
+            }
+        }?
+        assert got == want
+    }
+}
+
+test "damaged FORM_WORDS word counts and FORM_TEXT never trap" (seed: u64, mut t: std.Tape) {
+    let vars = olly.core.StrList.new()
+    for i in 0..400 { olly.core.list_push(mut vars, "w${i % 10}") }
+    let order: Vec<u32> = Vec.from_fn(400) { i => i.to_u32() }
+    let raw: Vec<u8> = []
+    let kind = put_stream(mut raw, vars, order, true, mut [], mut olly.core.interner_new(), mut [])
+    assert form_of(kind) == FORM_WORDS
+    for _ in 0..40 {
+        let d = raw.clone()
+        mutate(mut d, mut t)
+        let at: u64 = 0
+        let _ = try get_stream(d, mut at, 400, kind, mut olly.core.StrList.new())
+        let z = lazy_new()
+        lazy_bytes(mut z, d)
+        let _ = try count_in_words(mut z, 0, 400, "w1", mut [], mut [], mut []) { data, offs, mut hits =>
+            olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+            for i in 0..offs.len() - 1 {
+                if olly.core.find_sub(data[offs[i].to_u64()..offs[i + 1].to_u64()], "w1", true) < offs[i + 1].to_u64() - offs[i].to_u64() { set_bit(mut hits, i) }
+            }
+        }
+    }
+    let text_vars = olly.core.StrList.new()
+    for i in 0..200 { olly.core.list_push(mut text_vars, "unique-$i-${std.hash.mix64(i)}") }
+    let traw: Vec<u8> = []
+    let tkind = put_stream(mut traw, text_vars, Vec.from_fn(200) { i => i.to_u32() }, true, mut [], mut olly.core.interner_new(), mut [])
+    assert form_of(tkind) == FORM_TEXT
+    for _ in 0..40 {
+        let d = traw.clone()
+        mutate(mut d, mut t)
+        let z = lazy_new()
+        lazy_bytes(mut z, d)
+        let _ = try find_in_text(
+            mut z, 0, d.len(), 200, "unique", mut [], mut []
+            { data => olly.core.find_sub(data, "unique", false) < data.len() }
+            { _data, offs, mut hits => olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64) }
+            mut []
+        )
+    }
+}
+
+test "count_streams matches row counts across forms, multi-slot and multi-frame chunks" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rows: u64 = 2400
+        let recs: Vec<olly.core.Record> = Vec.from_fn(rows) { i =>
+            let body = match i % 4 {
+                0 => "single item-${std.hash.mix64(i) % 300} done"
+                1 => "pair a${i % 10} b${i % 12}"
+                2 => "raw ${std.enc.hex_str(le8(std.hash.mix64(i)))} unique-tail-${i % 997}!"
+                _ => "other msg-${std.hash.mix64(i) % 10}"
+            }
+            olly.core.Record { ts: i.to_i64(), seq: i + 1, body }
+        }
+        let _ = write_batches("/cs.seg", olly.core.Signal.Logs, 1, [buf_of(recs, 0)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: rows })?
+        let s = Segment.open("/cs.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        let templates = olly.core.StrList.new()
+        let ids: Vec<u32> = []
+        s.read_templates(0, mut sc, mut templates)?
+        s.read_template_ids(0, mut sc, mut ids)?
+        let vars = olly.core.StrList.new()
+        s.read_body_vars_of(0, templates, ids, mut sc, mut vars)?
+        let first: Vec<u32> = []
+        first_vars(templates, ids, vars.len(), mut first)?
+        for _ in 0..16 {
+            let open = Vec.from_fn(templates.len()) { _ => t.bool() }
+            let needle = std.bytes.of_str(["item-7", "unique-tail-1", "a3", "zzz", "msg-2", "12"][t.pick(6)])
+            let ci = t.bool()
+            let got = s.count_streams(
+                0, open, needle, mut sc
+                { data => olly.core.find_sub(data, needle, ci) < data.len() }
+                { data, offs, mut hits =>
+                    olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+                    for i in 0..offs.len() - 1 {
+                        let entry = data[offs[i].to_u64()..offs[i + 1].to_u64()]
+                        if olly.core.find_sub(entry, needle, ci) < entry.len() { set_bit(mut hits, i) }
+                    }
+                }
+            )?
+            match got {
+                .Exact(count) | .WithIds(count) => {
+                    let want: u64 = 0
+                    for i in 0..rows {
+                        let tid = ids[i].to_u64()
+                        if tid >= open.len() || !open[tid] { continue }
+                        let hit = false
+                        for v in first[i]..first[i + 1] {
+                            if olly.core.find_sub(vars.entry(v.to_u64()), needle, ci) < vars.entry(v.to_u64()).len() { hit = true }
+                        }
+                        if hit { want += 1 }
+                    }
+                    assert count == want
+                }
+                .NeedIds => assert false
+            }
+        }
+    }
 }
 
 // ---- columns that follow from another one ----

@@ -15,6 +15,9 @@ pub struct Segment {
     /// The template index, once a query has kept it, and the bytes it takes.
     priv kept: Mutex<Option<TemplateIndex>>
     priv kept_bytes: Atomic<u64>
+    /// The core duration summary table, once a query has kept it, and the bytes it takes.
+    priv kept_durs: Mutex<Option<DurTable>>
+    priv kept_durs_bytes: Atomic<u64>
 }
 
 /// Buffers for reading chunks. Keep one per task and reuse it.
@@ -22,6 +25,9 @@ pub struct Scratch {
     priv z: Lazy
     priv slots: Slots
     priv by_stream: olly.core.StrList
+    priv text_offs: Vec<u32>
+    priv text_lens: Vec<u64>
+    priv stream_hits: Vec<u64>
     /// The column that was last read as the source of a derived one. Several columns often share one.
     priv source: StrCol
     priv source_key: Option<SourceKey>
@@ -42,7 +48,8 @@ priv struct SourceKey {
 pub fn Scratch.new() -> Scratch {
     Scratch {
         z: lazy_new()
-        slots: slots_new(), by_stream: olly.core.StrList.new(), source: StrCol.new(), source_key: .None, row_of: [], order_key: .None
+        slots: slots_new(), by_stream: olly.core.StrList.new(), text_offs: [], text_lens: [], stream_hits: []
+        source: StrCol.new(), source_key: .None, row_of: [], order_key: .None
     }
 }
 
@@ -62,14 +69,15 @@ pub fn Segment.open(path: str) -> Segment needs { std.sys.Fs } fails { std.sys.I
             fail SegError { msg: "$path: $msg" }
         }
     }
-    Segment { path: path.clone(), file_bytes, id, meta, fd: .Some(move fd), batch: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64) }
+    Segment { path: path.clone(), file_bytes, id, meta, fd: .Some(move fd), batch: .None, kept: Mutex.new(Option<TemplateIndex>.None), kept_bytes: Atomic.new(0u64), kept_durs: Mutex.new(Option<DurTable>.None), kept_durs_bytes: Atomic.new(0u64) }
 }
 
 /// Closes the file. A segment inside a `Shared` ends with
 /// `Shared.release_with(move s) { move x => Segment.close(move x) }`.
 pub fn Segment.close(move s: Segment) needs { std.sys.Fs } {
-    let Segment { fd, batch, kept, .. } = move s
+    let Segment { fd, batch, kept, kept_durs, .. } = move s
     let _ = kept.into_inner()
+    let _ = kept_durs.into_inner()
     if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
     if move batch is .Some(b) {
         let BatchPart { rows, tally, .. } = move b
@@ -177,12 +185,16 @@ priv fn open_some(s: Segment, c: Chunk, most: u64, mut sc: Scratch) needs { std.
 
 /// Reads what the raw bytes `ranges` of the open chunk `c` need, with few reads.
 priv fn want(s: Segment, c: Chunk, ranges: [(u64, u64)], mut sc: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    want_lazy(s, c, ranges, mut sc.z)?
+}
+
+priv fn want_lazy(s: Segment, c: Chunk, ranges: [(u64, u64)], mut z: Lazy) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     // The stored bytes of the parts follow the table.
     let base = c.off.n + c.table_len.to_u64()
-    for (from, to) in lazy_want(sc.z, ranges) {
-        let at = sc.z.stored.len()
-        read_counted(s, FileOff { n: base + from }, to - from, mut sc.z.stored, mut sc.z.cost)?
-        for b in mut sc.z.blocks { if b.at >= from && b.at + b.len <= to && b.pos == UNREAD { b.pos = BufOff { n: at + b.at - from } } }
+    for (from, to) in lazy_want(z, ranges) {
+        let at = z.stored.len()
+        read_counted(s, FileOff { n: base + from }, to - from, mut z.stored, mut z.cost)?
+        for b in mut z.blocks { if b.at >= from && b.at + b.len <= to && b.pos == UNREAD { b.pos = BufOff { n: at + b.at - from } } }
     }
 }
 
@@ -642,36 +654,208 @@ pub fn Segment.read_body_vars_of(s: Segment, rg: u64, templates: olly.core.StrLi
     sc.by_stream = by_stream
 }
 
-/// Sets in `out` the rows that have a variable which `find` marks, among the variables that can hold the bytes
-/// `needle` in some letter case, in templates with `open` set. `open` has one entry per template. `find` gets
-/// lists of variables in no useful order and sets the bits of those that match. `ids` are the template ids.
+/// Result of `Segment.count_streams`: either an exact count without reading `C_BODY_IDS`,
+/// a hybrid single-pass count that read `C_BODY_IDS` once for indirect streams with hits,
+/// or a batch fallback asking the caller to run `select_rows`.
+@derive(Copy, Eq, Show)
+pub enum StreamCount {
+    Exact(u64)
+    WithIds(u64)
+    NeedIds
+}
+
+/// Runs two-phase header + filter reads on `wanted` streams, dropping any stream rejected by its Bloom filter.
+priv fn filter_streams(s: Segment, c: Chunk, needle: [u8], mut sc: Scratch, mut wanted: Vec<bool>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    if !wanted.any({ x => x }) { return }
+    let heads = stream_head_ranges(sc.slots, wanted)?
+    if heads.len() == 0 { return }
+    want(s, c, heads, mut sc)?
+    let filters = stream_filter_ranges(mut sc.z, sc.slots, wanted)?
+    if filters.len() > 0 { want(s, c, filters, mut sc)? }
+    apply_stream_filters(mut sc.z, sc.slots, needle, mut wanted)?
+}
+
+/// Sets in `out` the rows that have a variable which `find_in` marks, among the variables that can hold the bytes
+/// `needle` in some letter case, in templates with `open` set. `open` has one entry per template. `has_any`
+/// probes raw `FORM_TEXT` bytes before decoding lengths. `ids` are the template ids.
 /// Other rows may be set too when a variable of theirs matches.
-pub fn Segment.search_vars(s: Segment, rg: u64, ids: [u32], open: [bool], needle: [u8], mut sc: Scratch, find: (olly.core.StrList, mut Vec<u64>) -> (), mut out: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+pub fn Segment.search_vars(
+    s: Segment, rg: u64, ids: [u32], open: [bool], needle: [u8], mut sc: Scratch
+    has_any: ([u8]) -> bool, find_in: ([u8], [u32], mut Vec<u64>) -> (), mut out: Vec<u64>,
+) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
     let rows = rows_of(s, rg)?
     if s.batch is .Some(p) {
-        p.rows.with { b => batch_search(b, find, mut out) }
+        p.rows.with { b => batch_search(b, find_in, mut out) }
         return
     }
     let .Some(c) = s.chunk(rg, C_BODY_VARS) else { return }
     if c.enc != Enc.Vars || ids.len() != rows || out.len() != words_for(rows) { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
     open_vars(s, c, open.len(), mut sc)?
     let wanted = streams_with(sc.slots, open, needle)
+    filter_streams(s, c, needle, mut sc, mut wanted)?
+    if !wanted.any({ x => x }) { return }
     want(s, c, stream_ranges(sc.slots, wanted), mut sc)?
-    search_vars(mut sc.z, ids, open, needle, sc.slots, wanted, find, mut out)?
+    let by_stream = std.mem.replace(mut sc.by_stream, olly.core.StrList.new())
+    let text_offs = std.mem.take(mut sc.text_offs)
+    let text_lens = std.mem.take(mut sc.text_lens)
+    let r = try search_vars(mut sc.z, ids, open, needle, sc.slots, wanted, mut by_stream, mut text_offs, mut text_lens, has_any, find_in, mut out)
+    sc.by_stream = by_stream
+    sc.text_offs = text_offs
+    sc.text_lens = text_lens
+    r?
 }
 
-/// How many bodies that share no template (see `is_whole`) have a match of `find`. The arguments are those of `search_vars`. `template` is
-/// the number of theirs among the `templates` of the row group.
-pub fn Segment.count_whole(s: Segment, rg: u64, templates: u64, template: u64, needle: [u8], mut sc: Scratch, find: (olly.core.StrList, mut Vec<u64>) -> ()) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
-    let .Some(c) = s.chunk(rg, C_BODY_VARS) else { return 0 }
-    if c.enc != Enc.Vars || template >= templates { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
-    open_vars(s, c, templates, mut sc)?
-    if sc.slots.first[template] + 1 != sc.slots.first[template + 1] { fail damaged(s, rg, C_BODY_VARS, "variables do not match the templates") }
-    let wanted = streams_with(sc.slots, Vec.from_fn(templates) { e => e == template }, needle)
-    let stream = sc.slots.stream[sc.slots.first[template].to_u64()].to_u64()
-    if !wanted[stream] { return 0 }
-    want(s, c, stream_ranges(sc.slots, wanted), mut sc)?
-    count_in_stream(mut sc.z, sc.slots, stream, needle, find)?
+/// Counts rows in `open` templates matching `find_in` in a single pass over `C_BODY_VARS`.
+/// Direct streams never touch index planes or `C_BODY_IDS`; `C_BODY_IDS` is read at most once at
+/// the end if an indirect stream (shared with a non-open or multi-slot template) actually matched.
+pub fn Segment.count_streams(
+    s: Segment, rg: u64, open: [bool], needle: [u8], mut sc: Scratch
+    has_any: ([u8]) -> bool, find_in: ([u8], [u32], mut Vec<u64>) -> (),
+) -> StreamCount needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    if s.is_batch() { return .NeedIds }
+    let .Some(c) = s.chunk(rg, C_BODY_VARS) else { return .Exact(0) }
+    if c.enc != Enc.Vars { fail damaged(s, rg, C_BODY_VARS, "wrong encoding") }
+    open_vars(s, c, open.len(), mut sc)?
+    let wanted = streams_with(sc.slots, open, needle)
+    filter_streams(s, c, needle, mut sc, mut wanted)?
+    if !wanted.any({ x => x }) { return .Exact(0) }
+    let by_stream = std.mem.replace(mut sc.by_stream, olly.core.StrList.new())
+    let text_offs = std.mem.take(mut sc.text_offs)
+    let text_lens = std.mem.take(mut sc.text_lens)
+    let hits = std.mem.take(mut sc.stream_hits)
+    let digits = needle.any({ b => is_digit(b) })
+    let ind_hits: Vec<Vec<u64>> = []
+    let direct_total: u64 = 0
+    let indirect_some = false
+    let io_err: Option<std.sys.IoError> = .None
+    let seg_err: Option<SegError> = .None
+    count_streams_body(
+        s, c, open, needle, digits, mut sc.z, sc.slots, mut wanted
+        mut by_stream, mut text_offs, mut text_lens, mut hits, mut ind_hits
+        mut direct_total, mut indirect_some, has_any, find_in
+    ) catch {
+        std.sys.IoError { path, kind } => io_err = .Some(std.sys.IoError { path, kind })
+        SegError { msg } => seg_err = .Some(SegError { msg })
+    }
+    sc.by_stream = by_stream
+    sc.text_offs = text_offs
+    sc.text_lens = text_lens
+    sc.stream_hits = hits
+    if io_err is .Some(e) { fail e.clone() }
+    if seg_err is .Some(e) { fail e.clone() }
+    if !indirect_some { return .Exact(direct_total) }
+    // `read_template_ids` only overwrites `sc.z`, leaving `sc.slots` intact.
+    let ids: Vec<u32> = []
+    s.read_template_ids(rg, mut sc, mut ids)?
+    .WithIds(direct_total + count_indirect_rows(sc.slots, ids, open, ind_hits)?)
+}
+
+priv fn count_streams_body(
+    s: Segment, c: Chunk, open: [bool], needle: [u8], digits: bool
+    mut z: Lazy, slots: Slots, mut wanted: Vec<bool>
+    mut by_stream: olly.core.StrList, mut text_offs: Vec<u32>, mut text_lens: Vec<u64>, mut hits: Vec<u64>, mut ind_hits: Vec<Vec<u64>>
+    mut direct_total: u64, mut indirect_some: bool
+    has_any: ([u8]) -> bool, find_in: ([u8], [u32], mut Vec<u64>) -> (),
+) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let n_streams = wanted.len()
+    let prefixed_all: Vec<bool> = Vec.filled(n_streams, false)
+    // 1. Check already-loaded prefixes on FORM_PREFIXED streams before partitioning.
+    for i in 0..n_streams {
+        if !wanted[i] || form_of(slots.kind[i]) != FORM_PREFIXED { continue }
+        let at = slots.at[i]
+        let len = lazy_u8(mut z, mut at)?.to_u64()
+        olly.core.list_clear(mut by_stream)
+        olly.core.list_push(mut by_stream, lazy_get(mut z, at, len)?)
+        by_stream.data.push_byte(olly.core.VAR_MARK)
+        by_stream.offs[1] += 1
+        hits.clear()
+        find_in(by_stream.data, by_stream.offs, mut hits)
+        if hits.any({ w => w != 0 }) {
+            prefixed_all[i] = true
+        } else if !digits {
+            wanted[i] = false
+        }
+    }
+    // 2. Phase 1c: for FORM_WORDS streams, load only word list + counts (never index planes) and search zero-copy.
+    let word_ranges: Vec<(u64, u64)> = []
+    let word_ids: Vec<StreamId> = []
+    let word_k: Vec<u64> = []
+    let word_counts_at: Vec<u64> = []
+    let word_good: Vec<Vec<u64>> = []
+    for i in 0..n_streams {
+        if wanted[i] && form_of(slots.kind[i]) == FORM_WORDS {
+            let sid = StreamId { n: i.to_u32() }
+            word_ranges.push(words_head_range(mut z, slots, sid)?)
+            word_ids.push(sid)
+        }
+    }
+    if word_ranges.len() > 0 {
+        want_lazy(s, c, word_ranges, mut z)?
+        word_k = Vec.filled(n_streams, 0u64)
+        word_counts_at = Vec.filled(n_streams, 0u64)
+        word_good = Vec.from_fn(n_streams) { _ => [] }
+        for sid in word_ids {
+            let idx = sid.n.to_u64()
+            let (k, counts_at) = search_words_head(mut z, slots.at[idx], slots.count[idx], needle, mut text_offs, mut text_lens, find_in, mut word_good[idx])?
+            if word_good[idx].len() == 0 {
+                wanted[idx] = false
+            } else {
+                word_k[idx] = k
+                word_counts_at[idx] = counts_at
+            }
+        }
+    }
+    // 3. Nothing left to match.
+    if !wanted.any({ x => x }) { return }
+    // 4. Partition remaining wanted streams into direct vs indirect.
+    let indirect = mark_indirect_streams(slots, open, wanted)
+    let has_indirect = indirect.any({ x => x })
+    if has_indirect { ind_hits = Vec.from_fn(n_streams) { _ => [] } }
+    // 5. Resolve already-loaded direct streams without any extra reads.
+    for i in 0..n_streams {
+        if !wanted[i] || indirect[i] { continue }
+        if prefixed_all[i] {
+            direct_total += slots.count[i]
+            wanted[i] = false
+        } else if form_of(slots.kind[i]) == FORM_WORDS {
+            direct_total += sum_word_counts(mut z, word_counts_at[i], word_k[i], slots.count[i], word_good[i], mut text_lens)?
+            wanted[i] = false
+        }
+    }
+    // 6. Build ONE Phase 2 want_lazy request for all remaining streams.
+    let ranges: Vec<(u64, u64)> = []
+    for i in 0..n_streams {
+        if !wanted[i] { continue }
+        if prefixed_all[i] {
+            fill_ones(mut ind_hits[i], slots.count[i])
+            indirect_some = true
+            wanted[i] = false
+            continue
+        }
+        if form_of(slots.kind[i]) == FORM_WORDS {
+            let idx_bytes = slots.count[i] * word_planes(word_k[i])
+            ranges.push((slots.at[i + 1] - idx_bytes, slots.at[i + 1]))
+        } else {
+            ranges.push((slots.at[i], slots.at[i + 1]))
+        }
+    }
+    if ranges.len() > 0 { want_lazy(s, c, ranges, mut z)? }
+    // 7. Process remaining direct and indirect streams while z is open.
+    for i in 0..n_streams {
+        if !wanted[i] { continue }
+        let sid = StreamId { n: i.to_u32() }
+        if !indirect[i] {
+            direct_total += count_in_stream(mut z, slots, sid, needle, digits, mut by_stream, mut text_offs, mut text_lens, mut hits, has_any, find_in)?
+            continue
+        }
+        if form_of(slots.kind[i]) == FORM_WORDS {
+            let ids_at = slots.at[i + 1] - slots.count[i] * word_planes(word_k[i])
+            expand_word_hits(mut z, ids_at, word_k[i], slots.count[i], word_good[i], mut ind_hits[i])?
+        } else {
+            find_in_stream(mut z, slots, sid, needle, digits, mut by_stream, mut text_offs, mut text_lens, has_any, find_in, mut ind_hits[i])?
+        }
+        if ind_hits[i].len() > 0 { indirect_some = true }
+    }
 }
 
 /// True for the template of the bodies that share none with enough others. Its variable is the whole body, and no other
@@ -785,6 +969,45 @@ pub fn Segment.with_templates(s: Segment, room: Atomic<i64>, body: TemplateIndex
         if slot.is_none() {
             std.mem.swap(mut slot, mut loaded)
             s.kept_bytes.store(bytes, .Relaxed)
+        }
+    }
+}
+
+/// Loads the core duration summary table of the segment. Returns an empty table when absent.
+pub fn Segment.load_durs(s: Segment) -> DurTable needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    let b = s.meta.durs
+    if b.len == 0 { return DurTable.new() }
+    let z = lazy_new()
+    read_file(s, b.off, b.len, mut z.stored)?
+    if std.hash.xxh64(z.stored, 0) != b.sum { fail SegError { msg: "${s.path}: duration table checksum mismatch" } }
+    lazy_start(mut z, BufOff { n: 0 }, BufOff { n: b.len }, b.raw_len)?
+    if b.raw_len >= WIDE_BYTES { expand_wide(mut z)? }
+    decode_durs(lazy_all(mut z)?, s.meta.rows)?
+}
+
+/// Bytes of the duration summary table that the segment keeps in memory.
+pub fn Segment.durs_kept(s: Segment) -> u64 { s.kept_durs_bytes.load(.Relaxed) }
+
+/// Runs `body` with the duration summary table, caching it when it fits in `room`.
+pub fn Segment.with_durs(s: Segment, room: Atomic<i64>, body: DurTable -> ()) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, SegError } {
+    if s.meta.durs.len == 0 {
+        body(DurTable.new())
+        return
+    }
+    let kept = s.kept_durs.with { mut slot =>
+        if slot is .Some(table) { body(table) }
+        slot.is_some()
+    }
+    if kept { return }
+    let table = s.load_durs()?
+    body(table)
+    let bytes = table.bytes()
+    if room.fetch_sub(bytes.to_i64(), .Relaxed) < bytes.to_i64() { return }
+    let loaded: Option<DurTable> = .Some(table)
+    s.kept_durs.with { mut slot =>
+        if slot.is_none() {
+            std.mem.swap(mut slot, mut loaded)
+            s.kept_durs_bytes.store(bytes, .Relaxed)
         }
     }
 }

@@ -52,9 +52,25 @@ priv fn aggregate(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.S
     let srcs = segments_in_range(p)
     let units: Vec<Unit> = []
     let counts = CountPlan {}
+    let dur_plan = DurPlan { small_groups: key_table(plan.seed), room: std.sync.Atomic.new(0i64) }
     if on_tables(q, plan) {
         counts = plan_counts(p, srcs)
         units = scan_units(p, counts.scans)
+    } else if on_durs(q, plan) {
+        dur_plan = plan_durs(p, plan, srcs)?
+        if dur_plan.route is .UseTable {
+            open_segments(p, dur_plan.scans, mut units)?
+            if dur_plan.small_f is .Some(sf) {
+                let small_units: Vec<Unit> = []
+                let sp = planner(q, sf, pats, segs, t)
+                open_segments(sp, dur_plan.tables, mut small_units)?
+                for u in mut small_units { u.small = true }
+                units.append_move(move small_units)
+            }
+        } else {
+            dur_plan.tables.clear()
+            open_segments(p, srcs, mut units)?
+        }
     } else {
         open_segments(p, srcs, mut units)?
     }
@@ -62,8 +78,11 @@ priv fn aggregate(q: olly.core.Query, pats: olly.api.Patterns, segs: [std.sync.S
     let scanned: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let pool: std.sync.Mutex<Option<Partial>> = std.sync.Mutex.new(Option<Partial>.None)
     let grid = grid_plan(p, plan, srcs)
-    let job = GroupJob { q, f, pats, segs, tables: counts.tables, units, g, plan, grid }
-    let ended = std.tasks.par_map_dynamic(worker_ids(counts.cells / TASK_CELLS + 1 + units.len()), 1) { _ => try group_worker(job, pool, next, scanned) }
+    let job = GroupJob {
+        q, f, pats, segs, tables: counts.tables, dur_tables: dur_plan.tables, dur_room: dur_plan.room
+        small_groups: dur_plan.small_groups, small_f: if dur_plan.small_f is .Some(sf) { .Some(sf) } else { .None }, units, g, plan, grid
+    }
+    let ended = std.tasks.par_map_dynamic(worker_ids(counts.cells / TASK_CELLS + 1 + dur_plan.tables.len() + units.len()), 1) { _ => try group_worker(job, pool, next, scanned) }
     let merged = std.sync.Mutex.into_inner(move pool)
     for r in move ended { r? }
     check_limits(g)?
@@ -109,8 +128,12 @@ priv struct GroupJob {
     f: view olly.core.Filter
     pats: view olly.api.Patterns
     segs: [std.sync.Shared<olly.seg.Segment>]
-    /// The work: first the tables, then the units.
+    /// The work: first the count tables, then the duration tables, then the units.
     tables: [TableUse]
+    dur_tables: [u64]
+    dur_room: view std.sync.Atomic<i64>
+    small_groups: view KeyTable
+    small_f: Option<view olly.core.Filter>
     units: [Unit]
     g: view Guard
     plan: view AggPlan
@@ -168,12 +191,30 @@ priv fn scan_groups(j: GroupJob, pool: std.sync.Mutex<Option<Partial>>, next: st
     defer track(j.g, held, 0)
     while !halted(j.g) {
         let i = next.fetch_add(1, .Relaxed)
-        if i >= j.tables.len() + j.units.len() { break }
-        if i < j.tables.len() {
+        let n_tables = j.tables.len()
+        let n_durs = j.dur_tables.len()
+        if i >= n_tables + n_durs + j.units.len() { break }
+        if i < n_tables {
             let x = j.tables[i]
             (j.segs[x.src].with { s => try add_table(j, x, s.meta.counts, mut w, mut t) })?
+        } else if i < n_tables + n_durs {
+            let src = j.dur_tables[i - n_tables]
+            let io_err: Option<std.sys.IoError> = .None
+            let seg_err: Option<olly.seg.SegError> = .None
+            let q_err: Option<olly.core.QueryError> = .None
+            j.segs[src].with { s =>
+                s.with_durs(j.dur_room) { d =>
+                    add_dur_table(j, d, mut w, mut t) catch { e => q_err = .Some(e) }
+                } catch {
+                    std.sys.IoError { path, kind } => io_err = .Some(std.sys.IoError { path, kind })
+                    olly.seg.SegError { msg } => seg_err = .Some(olly.seg.SegError { msg })
+                }
+            }
+            if io_err is .Some(e) { fail io_error(e.path, e.kind) }
+            if seg_err is .Some(e) { fail damaged(e.msg) }
+            if q_err is .Some(e) { fail e }
         } else {
-            group_unit(j, j.units[i - j.tables.len()], mut w, mut t, scanned)?
+            group_unit(j, j.units[i - n_tables - n_durs], mut w, mut t, scanned)?
         }
         let now = buffer_bytes(w)
         track(j.g, held, now)
@@ -262,12 +303,21 @@ priv fn group_unit(j: GroupJob, u: Unit, mut w: GroupScan, mut t: Partial, scann
 priv fn add_group(j: GroupJob, u: Unit, seg: olly.seg.Segment, mut w: GroupScan, mut t: Partial) needs { std.sys.Fs, std.tasks.Tasks } fails { olly.core.QueryError } {
     next_group(mut w.s)
     let only_rows = j.q.group_by.len() == 0 && !j.plan.wants.any({ x => x.kind != S_ROWS })
-    if u.known == UNKNOWN && add_runs(j, u, seg, mut w, mut t)? { return }
+    let active_f = if u.small && j.small_f is .Some(sf) { sf } else { j.f }
+    if !u.small && u.known == UNKNOWN && add_runs(j, u, seg, mut w, mut t)? { return }
     let n = u.known.to_u64()
-    if u.known == UNKNOWN && u.whole is .Some((e, count)) && only_rows && covers(u.t, u.min_ts, u.max_ts) {
-        n = u.sure.to_u64() + count_whole(j.f, seg, u.at.to_u64(), count.to_u64(), e.to_u64(), mut w.s)?
-    } else if u.known == UNKNOWN || !only_rows || !covers(u.t, u.min_ts, u.max_ts) {
-        select_rows(j.f, j.q, j.pats, seg, u, mut w.s, mut w.sel)?
+    let counted = false
+    if u.known == UNKNOWN && only_rows && covers(u.t, u.min_ts, u.max_ts) && searches_body(active_f) && u.cls.len() > 0 && !u.cls.any({ c => c == REBUILD }) {
+        match count_streams(active_f, seg, u.at.to_u64(), u.cls, mut w.s)? {
+            .Exact(found) | .WithIds(found) => {
+                n = u.sure.to_u64() + found
+                counted = true
+            }
+            .NeedIds => ()
+        }
+    }
+    if !counted && (u.known == UNKNOWN || !only_rows || !covers(u.t, u.min_ts, u.max_ts)) {
+        select_rows(active_f, j.q, j.pats, seg, u, mut w.s, mut w.sel)?
         n = count_bits(w.sel)
     }
     if n == 0 { return }

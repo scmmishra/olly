@@ -94,3 +94,59 @@ test "a walk over ranks allocates nothing after its first page" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn sketch_ints_again(mut s: olly.core.Sketch, vals: [i64]) {
+    s.add_ints(vals)
+}
+
+test "Sketch.add_ints allocates nothing after warm-up" {
+    let vals: Vec<i64> = Vec.from_fn(20_000) { i => 1000 + (std.hash.mix64(i) % 50_000).to_i64() }
+    let s = olly.core.Sketch.new()
+    s.add_ints(vals)
+    sketch_ints_again(mut s, vals)
+    assert s.n == 40_000
+}
+
+@budget(max_heap_allocs: 60)
+priv fn count_streams_again(s: Segment, open: [bool], needle: [u8], ci: bool, mut sc: Scratch) -> StreamCount needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    s.count_streams(
+        0, open, needle, mut sc
+        { data => olly.core.find_sub(data, needle, ci) < data.len() }
+        { data, offs, mut hits =>
+            olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+            for i in 0..offs.len() - 1 {
+                let entry = data[offs[i].to_u64()..offs[i + 1].to_u64()]
+                if olly.core.find_sub(entry, needle, ci) < entry.len() { set_bit(mut hits, i) }
+            }
+        }
+    )?
+}
+
+test "count_streams does not allocate per row for FORM_WORDS and FORM_TEXT" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let n: u64 = 12_000
+        let recs: Vec<olly.core.Record> = Vec.from_fn(n) { i =>
+            let body = if i % 2 == 0 {
+                "wordslot item-${std.hash.mix64(i) % 500} ok"
+            } else {
+                "textslot raw-${i}-${std.hash.mix64(i)}!"
+            }
+            olly.core.Record { ts: i.to_i64(), seq: i + 1, body }
+        }
+        let _ = write_batches("/csb.seg", olly.core.Signal.Logs, 1, [buf_of(recs, 0)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: n })?
+        let s = Segment.open("/csb.seg")?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        let templates = olly.core.StrList.new()
+        s.read_templates(0, mut sc, mut templates)?
+        let word_open = Vec.from_fn(templates.len()) { e => olly.core.find_sub(templates.entry(e), "wordslot", false) < templates.entry(e).len() }
+        let text_open = Vec.from_fn(templates.len()) { e => !word_open[e] }
+        let _ = count_streams_again(s, word_open, "item-42", true, mut sc)?
+        assert count_streams_again(s, word_open, "item-42", true, mut sc)? is .Exact(_)
+        let _ = count_streams_again(s, text_open, "zzz-absent-zzz", false, mut sc)?
+        assert count_streams_again(s, text_open, "zzz-absent-zzz", false, mut sc)? == .Exact(0)
+        let _ = count_streams_again(s, text_open, "raw-77-", false, mut sc)?
+        assert count_streams_again(s, text_open, "raw-77-", false, mut sc)? is .Exact(_)
+    }
+}

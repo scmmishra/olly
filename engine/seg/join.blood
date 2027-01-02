@@ -13,6 +13,7 @@ priv struct Joiner {
     at: FileOff
     templates: TemplateIndexer
     counter: Counter
+    durs: DurBuilder
     buf: std.bytes.Bytes
 }
 
@@ -24,7 +25,7 @@ pub const JOIN_BYTES: u64 = 16_777_216
 
 /// Memory that this segment adds to a join: its templates, its counts and its footer, each once as they are and once in the result.
 pub fn Segment.join_bytes(s: Segment) -> u64 {
-    let n = s.meta.templates.raw_len * 4 + s.meta.counts.bytes() * 4 + (s.meta.trace.ends.len() + s.meta.body.ends.len()) * 8
+    let n = (s.meta.templates.raw_len + s.meta.durs.raw_len) * 4 + s.meta.counts.bytes() * 4 + (s.meta.trace.ends.len() + s.meta.body.ends.len()) * 8
     for g in s.meta.groups {
         n += g.runs.len() * 8
         for c in g.chunks { n += (std.mem.size_of<Chunk>() + c.value.len() + c.absent.len() + c.filter.len()) * 2 }
@@ -40,7 +41,7 @@ pub fn join_segments(path: str, signal: olly.core.Signal, gen: u64, segs: [Share
     let working: Atomic<u64> = Atomic.new(0u64)
     worker_begin(gate, working)
     defer worker_end(gate, working)
-    let j = Joiner { meta: joined_meta(signal, gen, segs), at: FileOff { n: 0 }, templates: template_indexer_new(), counter: counter_new(), buf: std.bytes.Bytes.new() }
+    let j = Joiner { meta: joined_meta(signal, gen, segs), at: FileOff { n: 0 }, templates: template_indexer_new(), counter: counter_new(), durs: dur_builder_new(), buf: std.bytes.Bytes.new() }
     j.meta.replaces = replaces.clone()
     for s in segs { join_shared(s, fd, mut j)? }
     let out: Vec<u8> = []
@@ -57,6 +58,7 @@ pub fn join_segments(path: str, signal: olly.core.Signal, gen: u64, segs: [Share
         out.clear()
     }
     put_templates(j.at, j.templates.index, mut j.meta, mut out)
+    if signal is .Traces { put_durs(j.at, finish_durs(std.mem.replace(mut j.durs, dur_builder_new())), j.at.n + out.len(), mut j.meta, mut out) }
     j.meta.counts = finish_counts(j.counter, j.at.n + out.len())
     put_footer(j.at, encode_footer(j.meta), mut out)
     std.sys.Fs.write_all(fd, out)?
@@ -68,7 +70,7 @@ pub fn join_segments(path: str, signal: olly.core.Signal, gen: u64, segs: [Share
 priv fn joined_meta(signal: olly.core.Signal, gen: u64, segs: [Shared<Segment>]) -> Meta {
     let m = Meta {
         signal, gen, rows: 0, min_ts: std.i64.MAX, max_ts: std.i64.MIN, min_seq: std.u64.MAX, max_seq: 0, attrs: [], groups: []
-        trace: no_index(), body: no_index(), templates: NO_BLOB, counts: CountTable.new()
+        trace: no_index(), body: no_index(), templates: NO_BLOB, durs: NO_BLOB, counts: CountTable.new()
     }
     for s in segs {
         s.with { f =>
@@ -127,6 +129,7 @@ priv fn join_one(s: Segment, fd: std.os.Fd, mut j: Joiner) needs { std.sys.Fs, s
     }
     add_template_index(mut j.templates, s.load_templates()?, s.meta.groups.len())
     add_table(mut j.counter, s.meta.counts)
+    if s.meta.signal is .Traces { add_dur_table(mut j.durs, s.load_durs()?) }
 }
 
 priv fn joined_col(ids: [u32], col: u32) -> u32 { if col < C_ATTRS { col } else { ids[(col - C_ATTRS).to_u64()] } }

@@ -1,12 +1,13 @@
 namespace olly.seg
 
-// Segment file format, version 6. All integers are little-endian.
+// Segment file format, version 7. All integers are little-endian.
 //
 //   chunk*            one per (row group, column) that has at least one value, back to back. Columns of
 //                     a row group with equal chunks share one
 //   trace index       buckets of a key index, see keyindex.blood (absent when no row has a trace id)
 //   body index        buckets of a key index over the words of the bodies, see textindex.blood (absent without bodies)
 //   template index    see textindex.blood (absent without bodies)
+//   duration table    see durs.blood (trace segments only; absent when omitted)
 //   footer
 //   trailer           TRAILER_LEN bytes at the end of the file:
 //     +0  footer offset: u64     +8  footer stored length: u32     +12 footer raw length: u32
@@ -29,7 +30,7 @@ namespace olly.seg
 // their variables in slots.blood.
 //
 // Footer: signal u8, gen u64, rows u64, min_ts i64, max_ts i64, min_seq u64, max_seq u64,
-//   trace index and body index (offset u64, n u32, then n ends of buckets u32: each), template index (offset, length, raw length, xxh64: u64 each),
+//   trace index and body index (offset u64, n u32, then n ends of buckets u32: each), template index and duration table (offset, length, raw length, xxh64: u64 each),
 //   n u32, then n attribute columns (type u8, key), sorted by (key bytes, type),
 //   n u32, then n row groups (rows u32, min_ts i64, max_ts i64, longest_hex u32, word_vars u8, n u32, then n chunks, n u32, then n run
 //   lengths u32), the count table (counts.blood), n u32, then n files that this one replaces (gen u64, part u32, id u64), see store/compact.blood.
@@ -41,7 +42,7 @@ namespace olly.seg
 /// Rows per row group. The last row group of a segment may be shorter.
 pub const RG_ROWS: u64 = 16384
 
-priv const VERSION: u32 = 6
+priv const VERSION: u32 = 7
 priv const MAGIC: u32 = 0x4745_534F
 priv const TRAILER_LEN: u64 = 40
 
@@ -307,6 +308,8 @@ pub struct Meta {
     pub body: KeyIndex
     /// Where the template index is. Its length is 0 when no row has a body.
     pub templates: Blob
+    /// Where the core duration summary table is (`Signal.Traces` only). Length is 0 when absent or omitted.
+    pub durs: Blob
     /// Rows by run key and minute. Without keys when that would take too much room.
     pub counts: CountTable
     /// The files whose rows this one holds, when it was made by a compaction. They are gone, or about to go.
@@ -371,6 +374,7 @@ priv fn encode_footer(m: Meta) -> Vec<u8> {
     put_index_place(mut out, m.trace)
     put_index_place(mut out, m.body)
     for x in [m.templates.off.n, m.templates.len, m.templates.raw_len, m.templates.sum] { out.push_u64_le(x) }
+    for x in [m.durs.off.n, m.durs.len, m.durs.raw_len, m.durs.sum] { out.push_u64_le(x) }
     out.push_u32_le(m.attrs.len().to_u32())
     for a in m.attrs {
         out.push_byte(a.ty)
@@ -440,12 +444,15 @@ priv fn decode_footer(d: [u8], data_end: FileOff) -> Meta fails { SegError } {
         trace: take_index_place(d, mut at, data_end)?
         body: take_index_place(d, mut at, data_end)?
         templates: Blob { off: take_off(d, mut at)?, len: take_u64(d, mut at)?, raw_len: take_u64(d, mut at)?, sum: take_u64(d, mut at)? }
+        durs: Blob { off: take_off(d, mut at)?, len: take_u64(d, mut at)?, raw_len: take_u64(d, mut at)?, sum: take_u64(d, mut at)? }
         attrs: []
         groups: []
         counts: CountTable.new()
     }
     check_span(m.templates.off, m.templates.len, data_end)?
     if m.templates.raw_len > MAX_CHUNK_BYTES { fail bad("impossible template index length") }
+    check_span(m.durs.off, m.durs.len, data_end)?
+    if m.durs.raw_len > MAX_CHUNK_BYTES { fail bad("impossible duration table length") }
     let n_attrs = take_u32(d, mut at)?
     for i in 0..n_attrs {
         let ty = take_u8(d, mut at)?

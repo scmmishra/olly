@@ -554,14 +554,22 @@ priv fn lazy_find(mut z: Lazy, from: u64, len: u64) -> [u8] from { z } fails { S
         k += 1
     }
     if joined { return raw_slice(z, z.parts[first], from, len) }
-    // Parts that do not lie side by side are copied.
+    // Parts that do not lie side by side are copied. Whole-part ranges are recorded in z.raw so repeat reads are zero-copy.
+    let whole = from == z.parts[first].raw_at && end == z.parts[k - 1].raw_at + z.parts[k - 1].raw_len
     let at = z.raw.len()
+    z.raw.reserve_u8(len)
     for i in first..k {
         let p = z.parts[i]
         let a = std.num.max(from, p.raw_at)
         let n = std.num.min(end, p.raw_at + p.raw_len) - a
         let piece = raw_slice(z, p, a, n).to_vec()
         z.raw.push_bytes(piece)
+    }
+    if whole {
+        for i in first..k {
+            z.parts[i].pos = BufOff { n: at + (z.parts[i].raw_at - from) }
+            z.parts[i].len = 0
+        }
     }
     z.raw.view_range(at, at + len)
 }

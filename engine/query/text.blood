@@ -332,12 +332,14 @@ priv fn find_next(f: Finder, d: [u8], at: u64) -> u64 {
     if hit >= starts { d.len() } else { hit }
 }
 
-/// Marks the entries of `list` that hold what `find` looks for. With `whole` it must be a token there. An entry starts and
-/// ends where a token may.
-priv fn find_vars(find: Finder, whole: bool, list: olly.core.StrList, mut out: Vec<u64>) {
-    clear_bits(mut out, list.len())
-    let d = list.data.view_of()
-    let offs = list.offs.view_of()
+/// Marks the entries of `(d, offs)` that hold what `find` looks for. With `whole` it must be a token there.
+/// An entry starts and ends where a token may.
+priv fn find_vars_slice(find: Finder, whole: bool, d: [u8], offs: [u32], mut out: Vec<u64>) {
+    if offs.len() <= 1 {
+        out.clear()
+        return
+    }
+    clear_bits(mut out, offs.len() - 1)
     let len = find.text.len()
     let at: u64 = 0
     let v: u64 = 0
@@ -354,6 +356,11 @@ priv fn find_vars(find: Finder, whole: bool, list: olly.core.StrList, mut out: V
         set_one(mut out, v)
         at = end
     }
+}
+
+/// Marks the entries of `list` that hold what `find` looks for.
+priv fn find_vars(find: Finder, whole: bool, list: olly.core.StrList, mut out: Vec<u64>) {
+    find_vars_slice(find, whole, list.data, list.offs, mut out)
 }
 
 /// True when the token bytes `s[at..at + len]` are no part of a longer token.

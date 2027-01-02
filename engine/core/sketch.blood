@@ -1,0 +1,159 @@
+namespace olly.core
+
+// Quantile histogram with logarithmic buckets shared by query aggregation and segment duration summaries.
+//
+// The bucket of a number is its exponent and the top 6 bits of its mantissa. A bucket is at most 1/64
+// of its lower bound wide and answers its middle, so the relative error is below 0.79%.
+// Subnormal numbers (below 2.3e-308) are the exception: there the absolute error is tiny, but not the relative one.
+
+pub const BUCKET_SHIFT: u64 = 46
+/// Bucket of infinity.
+pub const INF_BUCKET: u64 = 131008
+
+/// Strong index for a logarithmic magnitude bucket (`f64_bits >> BUCKET_SHIFT`).
+@derive(Copy, Eq, Ord, Show)
+pub struct BucketIdx {
+    pub n: u64
+}
+
+/// Counts of the buckets `base..base + counts.len()`.
+pub struct Buckets {
+    pub base: u64 = 0
+    pub counts: Vec<u64> = []
+}
+
+pub fn Buckets.add(mut b: Buckets, at: BucketIdx, n: u64) requires n > 0 {
+    if b.counts.len() == 0 { b.base = at.n }
+    if at.n < b.base {
+        // Room on the left for a few more, so that falling values do not move the array each time.
+        let base = if at.n < 64 { 0 } else { at.n - 64 }
+        let wider: Vec<u64> = Vec.filled(b.base - base, 0u64)
+        wider.append_copy(b.counts)
+        b.counts = wider
+        b.base = base
+    }
+    let need = at.n - b.base + 1
+    if b.counts.len() < need {
+        b.counts.reserve(need - b.counts.len())
+        while b.counts.len() < need { b.counts.push(0) }
+    }
+    b.counts[at.n - b.base] += n
+}
+
+pub fn Buckets.merge(mut b: Buckets, other: Buckets) {
+    for i in 0..other.counts.len() {
+        if other.counts[i] != 0 { b.add(BucketIdx { n: other.base + i }, other.counts[i]) }
+    }
+}
+
+/// Middle of a bucket of positive numbers.
+priv fn bucket_middle(at: BucketIdx) -> f64 {
+    if at.n >= INF_BUCKET { return std.f64.INFINITY }
+    let lo = std.f64.from_bits(at.n << BUCKET_SHIFT)
+    let hi = std.f64.from_bits((at.n + 1) << BUCKET_SHIFT)
+    if hi == std.f64.INFINITY { lo } else { lo + (hi - lo) / 2.0 }
+}
+
+pub struct Sketch {
+    pub n: u64 = 0
+    pub zeros: u64 = 0
+    pub lo: f64
+    pub hi: f64
+    pub pos: Buckets
+    /// Buckets of the absolute values of the negative numbers.
+    pub neg: Buckets
+}
+
+pub fn Sketch.new() -> Sketch {
+    Sketch { lo: std.f64.INFINITY, hi: std.f64.NEG_INFINITY, pos: Buckets {}, neg: Buckets {} }
+}
+
+/// `x` is not NaN.
+pub fn Sketch.add(mut s: Sketch, x: f64) requires x == x ensures { _ => s.n > 0 && s.lo <= s.hi } {
+    s.n += 1
+    if x < s.lo { s.lo = x }
+    if x > s.hi { s.hi = x }
+    if x == 0.0 {
+        s.zeros += 1
+    } else if x > 0.0 {
+        s.pos.add(BucketIdx { n: std.f64.to_bits(x) >> BUCKET_SHIFT }, 1)
+    } else {
+        s.neg.add(BucketIdx { n: std.f64.to_bits(-x) >> BUCKET_SHIFT }, 1)
+    }
+}
+
+/// `add` for many integers. Seeds `pos` before entering the fast loop so a cold sketch avoids copying `vals`.
+@overflow(wrap)
+pub fn Sketch.add_ints(mut s: Sketch, vals: [i64]) {
+    let start: u64 = 0
+    while start < vals.len() && s.pos.counts.len() == 0 {
+        s.add(vals[start].to_f64())
+        start += 1
+    }
+    if start == vals.len() { return }
+    let tail = vals[start..]
+    let rest: Vec<i64> = []
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let base = s.pos.base
+    let len = s.pos.counts.len()
+    let counts = s.pos.counts.items.slice_mut(0, len)
+    for v in tail {
+        // A negative number has the sign bit set, and 0 no bit, so neither is near the buckets.
+        let at = (std.f64.to_bits(v.to_f64()) >> BUCKET_SHIFT) - base
+        if at < len && v > 0 {
+            counts[at] += 1
+            lo = if v < lo { v } else { lo }
+            hi = if v > hi { v } else { hi }
+        } else {
+            rest.push(v)
+        }
+    }
+    if hi > 0 {
+        s.n += tail.len() - rest.len()
+        s.lo = std.num.min(s.lo, lo.to_f64())
+        s.hi = std.num.max(s.hi, hi.to_f64())
+    }
+    for v in rest { s.add(v.to_f64()) }
+}
+
+pub fn Sketch.merge(mut s: Sketch, o: Sketch) ensures { _ => s.n >= o.n } {
+    s.n += o.n
+    s.zeros += o.zeros
+    if o.lo < s.lo { s.lo = o.lo }
+    if o.hi > s.hi { s.hi = o.hi }
+    s.pos.merge(o.pos)
+    s.neg.merge(o.neg)
+}
+
+/// Index of the answer among `n` sorted values, from 1.
+pub fn rank_of(q: f64, n: u64) -> u64 requires n > 0 && q >= 0.0 && q <= 1.0 {
+    std.num.min(std.num.max(std.f64.ceil(q * n.to_f64()).to_u64(), 1), n)
+}
+
+pub fn Sketch.quantile(s: Sketch, q: f64) -> f64 requires s.n > 0 && q >= 0.0 && q <= 1.0 {
+    let rank = rank_of(q, s.n)
+    if rank == 1 { return s.lo }
+    if rank == s.n { return s.hi }
+    let x = s.value_at(rank)
+    if x < s.lo { s.lo } else if x > s.hi { s.hi } else { x }
+}
+
+pub fn Sketch.value_at(s: Sketch, rank: u64) -> f64 {
+    let seen: u64 = 0
+    let i = s.neg.counts.len()
+    while i > 0 {
+        i -= 1
+        seen += s.neg.counts[i]
+        if seen >= rank { return -bucket_middle(BucketIdx { n: s.neg.base + i }) }
+    }
+    seen += s.zeros
+    if seen >= rank { return 0.0 }
+    for k in 0..s.pos.counts.len() {
+        seen += s.pos.counts[k]
+        if seen >= rank { return bucket_middle(BucketIdx { n: s.pos.base + k }) }
+    }
+    s.hi
+}
+
+pub fn Sketch.bytes(s: Sketch) -> u64 { 112 + (s.pos.counts.len() + s.neg.counts.len()) * 8 }

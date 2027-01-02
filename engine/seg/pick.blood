@@ -148,10 +148,27 @@ priv fn put_entries(mut z: Lazy, l: ListPick, ids: [u64], put: (u64, [u8]) -> ()
     entries_at(mut z, l, [x >> 32 for x in order]) { i, x => put(order[i] & 0xFFFF_FFFF, x) }?
 }
 
-/// Reads all entries into `out`.
+/// Reads all entries into `out` with a single `lazy_get` over the entry bytes.
 priv fn list_all(mut z: Lazy, l: ListPick, mut out: olly.core.StrList) fails { SegError } {
     olly.core.list_clear(mut out)
-    entries_at(mut z, l, Vec.from_fn(l.lens.n) { e => e }) { _, x => olly.core.list_push(mut out, x) }?
+    let n = l.lens.n
+    if n == 0 { return }
+    let lens: Vec<u64> = []
+    int_run(mut z, l.lens, 0, n, mut lens)?
+    let total: u64 = 0
+    for x in lens {
+        let len = entry_len(x)?
+        if len > 0xFFFF_FFFF - total { fail bad("string data is too long") }
+        total += len
+    }
+    let data = lazy_get(mut z, l.bytes, total)?
+    out.data.push_bytes(data)
+    out.offs.reserve(n)
+    let pos: u64 = 0
+    for x in lens {
+        pos += x
+        out.offs.push(pos.to_u32())
+    }
 }
 
 /// Reads the head of an open Dict chunk: the entries, and the rows of each and of none.
@@ -330,7 +347,9 @@ priv fn take_variables(mut z: Lazy, p: Slots, s: u64, at: [u64], mut out: olly.c
             let k = word_count(mut z, mut from)?
             skip_filter(mut z, mut from)?
             let l = pick_list(mut z, from, k)?
-            let ids = IntsPick { base: 0, width: word_planes(k), planes: word_planes(k) > 1, n, at: list_end(mut z, l)? }
+            let after_list = list_end(mut z, l)?
+            let _ = pick_ints(mut z, mut after_list, k)?
+            let ids = IntsPick { base: 0, width: word_planes(k), planes: word_planes(k) > 1, n, at: after_list }
             ints_at(mut z, ids, at, mut vals)?
             if vals.any({ e => e >= k }) { fail bad("word index out of range") }
             let words = olly.core.StrList.new()

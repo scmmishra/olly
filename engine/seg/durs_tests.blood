@@ -153,3 +153,159 @@ test "damaged duration tables never trap" (seed: u64, mut t: std.Tape) {
     extra.push(0)
     assert (try decode_durs(extra, 40)) is .Err(_)
 }
+
+priv fn build_raw_durs(keys: [Vec<u8>], counts: [u64], sums: [f64], los: [i64], his: [i64], zeros: [u64], pos: [olly.core.Buckets], neg: [olly.core.Buckets]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = keys.len()
+    out.push_u32_le(n.to_u32())
+    if n == 0 { return out }
+    let list = olly.core.StrList.new()
+    for k in keys { olly.core.list_push(mut list, k) }
+    put_list(mut out, list, mut [], mut [])
+    put_ints(mut out, counts, mut [])
+    for s in sums { out.push_u64_le(std.f64.to_bits(s)) }
+    put_ints(mut out, [bias(x) for x in los], mut [])
+    put_ints(mut out, [bias(x) for x in his], mut [])
+    put_ints(mut out, zeros, mut [])
+    for k in 0..n {
+        put_buckets(mut out, pos[k], mut [])
+        put_buckets(mut out, neg[k], mut [])
+    }
+    out
+}
+
+test "DurNum add and merge obey identity, commutativity, associativity and extremes" {
+    let empty = DurNum {}
+    let a = DurNum {}
+    a.add(std.i64.MIN)
+    a.add(-1)
+    a.add(0)
+    assert a.n == 3 && a.lo <= a.hi && a.lo == std.i64.MIN && a.hi == 0
+
+    let b = DurNum {}
+    b.add(1)
+    b.add(std.i64.MAX)
+    assert b.n == 2 && b.lo <= b.hi && b.lo == 1 && b.hi == std.i64.MAX
+
+    let c = DurNum {}
+    c.add(42)
+
+    // Identity on both sides.
+    let id_r = a
+    id_r.merge(empty)
+    assert id_r.n == a.n && id_r.sum == a.sum && id_r.lo == a.lo && id_r.hi == a.hi
+    let id_l = empty
+    id_l.merge(a)
+    assert id_l.n == a.n && id_l.sum == a.sum && id_l.lo == a.lo && id_l.hi == a.hi
+
+    // Commutativity.
+    let ab = a
+    ab.merge(b)
+    let ba = b
+    ba.merge(a)
+    assert ab.n == ba.n && ab.sum == ba.sum && ab.lo == ba.lo && ab.hi == ba.hi && ab.lo <= ab.hi
+
+    // Associativity (using moderate values whose exact sum fits f64 mantissa).
+    let x = DurNum {}
+    x.add(100)
+    x.add(-25)
+    let y = DurNum {}
+    y.add(500)
+    let xy_c = x
+    xy_c.merge(y)
+    xy_c.merge(c)
+    let yc = y
+    yc.merge(c)
+    let x_yc = x
+    x_yc.merge(yc)
+    assert xy_c.n == x_yc.n && xy_c.sum == x_yc.sum && xy_c.lo == x_yc.lo && xy_c.hi == x_yc.hi
+}
+
+priv fn bp_of() -> olly.core.Buckets {
+    let b = olly.core.Buckets {}
+    b.add(olly.core.BucketIdx { n: std.f64.to_bits(10.0) >> olly.core.BUCKET_SHIFT }, 1)
+    b
+}
+
+priv fn be_of() -> olly.core.Buckets { olly.core.Buckets {} }
+
+test "decode_durs rejects every malformed wire invariant without trapping" {
+    let k0 = dur_key_of("a", "op", 0, 0)
+    let k1 = dur_key_of("b", "op", 0, 0)
+
+    // Sanity check valid 1-key table.
+    let good = build_raw_durs([k0.clone()], [1], [10.0], [10], [10], [0], [bp_of()], [be_of()])
+    assert decode_durs(good, 1)?.len() == 1
+
+    // n > rows.
+    assert (try decode_durs(good, 0)) is .Err(_)
+
+    // n > MAX_DUR_KEYS.
+    let too_many: Vec<u8> = []
+    too_many.push_u32_le((MAX_DUR_KEYS + 1).to_u32())
+    assert (try decode_durs(too_many, MAX_DUR_KEYS + 1)) is .Err(_)
+
+    // Bad key: len < 4.
+    assert (try decode_durs(build_raw_durs([b"ab".to_vec()], [1], [10.0], [10], [10], [0], [bp_of()], [be_of()]), 1)) is .Err(_)
+
+    // Bad key: missing KEY_MARK.
+    assert (try decode_durs(build_raw_durs([b"abcd".to_vec()], [1], [10.0], [10], [10], [0], [bp_of()], [be_of()]), 1)) is .Err(_)
+
+    // Bad key: invalid UTF-8 byte in service or name.
+    let bad_utf8_svc: Vec<u8> = [0xFFu8, KEY_MARK, 'o', KEY_MARK, 0, 0]
+    let bad_utf8_name: Vec<u8> = ['s', KEY_MARK, 0xFFu8, KEY_MARK, 0, 0]
+    assert (try decode_durs(build_raw_durs([bad_utf8_svc], [1], [10.0], [10], [10], [0], [bp_of()], [be_of()]), 1)) is .Err(_)
+    assert (try decode_durs(build_raw_durs([bad_utf8_name], [1], [10.0], [10], [10], [0], [bp_of()], [be_of()]), 1)) is .Err(_)
+
+    // Out-of-order and duplicate keys.
+    assert (try decode_durs(build_raw_durs([k1.clone(), k0.clone()], [1, 1], [10.0, 10.0], [10, 10], [10, 10], [0, 0], [bp_of(), bp_of()], [be_of(), be_of()]), 2)) is .Err(_)
+    assert (try decode_durs(build_raw_durs([k0.clone(), k0.clone()], [1, 1], [10.0, 10.0], [10, 10], [10, 10], [0, 0], [bp_of(), bp_of()], [be_of(), be_of()]), 2)) is .Err(_)
+
+    // Zero count and count sum != rows.
+    assert (try decode_durs(build_raw_durs([k0.clone()], [0], [0.0], [0], [0], [0], [be_of()], [be_of()]), 0)) is .Err(_)
+    assert (try decode_durs(build_raw_durs([k0.clone()], [1], [10.0], [10], [10], [0], [bp_of()], [be_of()]), 2)) is .Err(_)
+
+    // NaN in sum.
+    assert (try decode_durs(build_raw_durs([k0.clone()], [1], [std.f64.NAN], [10], [10], [0], [bp_of()], [be_of()]), 1)) is .Err(_)
+
+    // lo > hi.
+    assert (try decode_durs(build_raw_durs([k0.clone()], [1], [10.0], [20], [10], [0], [bp_of()], [be_of()]), 1)) is .Err(_)
+
+    // zeros > count.
+    assert (try decode_durs(build_raw_durs([k0.clone()], [1], [0.0], [0], [0], [2], [be_of()], [be_of()]), 1)) is .Err(_)
+
+    // Sketch bucket base > INF_BUCKET + 1.
+    let bad_base = olly.core.Buckets { base: olly.core.INF_BUCKET + 2, counts: [1] }
+    assert (try decode_durs(build_raw_durs([k0.clone()], [1], [10.0], [10], [10], [0], [bad_base], [be_of()]), 1)) is .Err(_)
+
+    // zeros + pos_sum + neg_sum != count.
+    assert (try decode_durs(build_raw_durs([k0.clone()], [2], [10.0], [10], [10], [0], [bp_of()], [be_of()]), 2)) is .Err(_)
+}
+
+test "join_segments omits duration table when any input lacks one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let recs_a: Vec<olly.core.Record> = Vec.from_fn(60) { i =>
+            trace_rec(i, 1000 + i.to_i64(), "api", "GET", 1, 0, (100 + i * 7).to_i64())
+        }
+        let recs_b: Vec<olly.core.Record> = Vec.from_fn(MAX_DUR_KEYS + 10) { i =>
+            trace_rec(60 + i, 2000 + i.to_i64(), "svc-$i", "op", 1, 0, (50 + i * 3).to_i64())
+        }
+        let ba = buf_of(recs_a, 0)
+        let bb = buf_of(recs_b, recs_a.len())
+        let _ = write_batches("/jp_a.seg", olly.core.Signal.Traces, 1, [ba.clone()], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 30 })?
+        let _ = write_batches("/jp_b.seg", olly.core.Signal.Traces, 2, [bb.clone()], std.i64.MIN, std.i64.MAX, WriteOptions {})?
+        let pair: Vec<Shared<Segment>> = Vec.new_linear()
+        defer pair.drain_with { move s => Shared.release_with(move s) { move x => Segment.close(move x) } }
+        let sa = Segment.open("/jp_a.seg")?
+        assert sa.meta.durs.len > 0
+        pair.push_linear(Shared.new(move sa))
+        let sb = Segment.open("/jp_b.seg")?
+        assert sb.meta.durs.len == 0
+        pair.push_linear(Shared.new(move sb))
+        let _ = join_segments("/jp_out.seg", olly.core.Signal.Traces, 3, pair.view_linear(), Gate.new(), [])?
+        let sj = Segment.open("/jp_out.seg")?
+        defer Segment.close(move sj)
+        assert sj.meta.durs.len == 0
+        assert same_all(read_all(sj)?, expected([ba, bb], std.i64.MIN, std.i64.MAX))
+    }
+}

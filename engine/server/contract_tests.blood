@@ -1,0 +1,356 @@
+namespace olly.server
+
+priv fn abs_f(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+priv fn c_post(path: str, body: str) -> http.TestRes needs { http.Exchange } {
+    call(http.TestReq.post(path).body_text(body))
+}
+
+priv fn c_abs_group_map(bytes: [u8]) -> Vec<(str, Vec<f64>)> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<(str, Vec<f64>)> = []
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "groups") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                let svc = ""
+                let vals: Vec<f64> = []
+                p.enter_object()?
+                while p.next_field_key()? is .Some(gk) {
+                    if std.json.key_eq(gk, "key") {
+                        p.enter_array()?
+                        while p.next_elem_kind()? is .Some(_) {
+                            svc = p.read_str()?
+                        }
+                    } else if std.json.key_eq(gk, "values") {
+                        p.enter_array()?
+                        while p.next_elem_kind()? is .Some(_) {
+                            let num = std.num.parse_f64_bytes(p.read_raw()?)?
+                            vals.push(num)
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+                out.push((svc, vals))
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    out
+}
+
+priv fn c_single_count(bytes: [u8]) -> u64 fails { std.json.Bad, std.Malformed } {
+    let groups = c_abs_group_map(bytes)?
+    assert groups.len() == 1 && groups[0].1.len() == 1
+    groups[0].1[0].to_u64()
+}
+
+priv fn c_next_cursor(bytes: [u8]) -> Option<str> fails { std.json.Bad } {
+    let out: Option<str> = .None
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "next_cursor") {
+            out = .Some(p.read_str()?)
+        } else {
+            p.skip_value()?
+        }
+    }
+    out
+}
+
+priv fn c_row_count(bytes: [u8]) -> u64 fails { std.json.Bad } {
+    let n: u64 = 0
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "rows") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.skip_value()?
+                n += 1
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    n
+}
+
+priv fn c_trace_counts(bytes: [u8]) -> (u64, u64) fails { std.json.Bad } {
+    let spans: u64 = 0
+    let logs: u64 = 0
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "spans") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.skip_value()?
+                spans += 1
+            }
+        } else if std.json.key_eq(raw, "logs") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.skip_value()?
+                logs += 1
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    (spans, logs)
+}
+
+priv fn c_bucket_keys_ok(bytes: [u8]) -> bool fails { std.json.Bad } {
+    let saw: u64 = 0
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_eq(raw, "groups") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(gk) {
+                    if std.json.key_eq(gk, "key") {
+                        p.enter_array()?
+                        let elems: u64 = 0
+                        while p.next_elem_kind()? is .Some(_) {
+                            if !(p.peek_kind()? is .Number) { return false }
+                            p.skip_value()?
+                            elems += 1
+                        }
+                        if elems != 1 { return false }
+                        saw += 1
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    saw > 0
+}
+
+priv fn c_compress(plain: [u8], enc: str) -> Vec<u8> {
+    match enc {
+        "gzip" => std.compress.gzip.compress(plain)
+        "zstd" => std.compress.zstd.compress(plain)
+        _ => plain.to_vec()
+    }
+}
+
+priv fn c_unique_lines(count: u64, pad_len: u64) -> Vec<u8> {
+    let out = ""
+    for i in 0..count {
+        let raw: Vec<u8> = []
+        raw.push_u64_le(std.hash.mix64(i))
+        let piece = std.enc.hex_str(raw)
+        let pad = ""
+        while pad.len() < pad_len { pad.push(piece) }
+        out.push("{\"message\":\"u-$i-$pad\"}\n")
+    }
+    std.bytes.of_str(out)
+}
+
+test "contract: live HTTP ingest codecs round-trip through flush, query and trace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = olly.engine.Config { data_dir: dir.join("data")?, stable_sync: false }
+        let now = std.sys.Clock.wall().ns
+        provide { olly.store.Store.Live(cfg.clone()), olly.engine.Engine.Live(cfg.query_memory_bytes), State.Live(100_000_000, HOUR_NS, 4), Api } {
+            let cases: Vec<(IngestRoute, Format)> = [
+                (.Logs, .Proto), (.Logs, .Json), (.Traces, .Proto), (.Traces, .Json), (.Ndjson, .Ndjson),
+            ]
+            let encs: [str; 3] = ["identity", "gzip", "zstd"]
+            let idx: i64 = 0
+            for (route, format) in cases {
+                for enc in encs {
+                    let rec = olly.core.Record {
+                        ts: now + idx * 100
+                        dur: 1000 + idx * 10
+                        num1: if route is .Traces { 2 } else { 9 }
+                        trace_id: b"0123456789abcdef"
+                        span_id: b"12345678"
+                        service: "svc-${idx % 3}"
+                        name: if route is .Traces { "op" } else { "INFO" }
+                        body: "codec token_$idx $enc"
+                        attrs: [olly.core.Attr { key: "tag", val: .Int(idx) }]
+                    }
+                    let body = c_compress(encoded(route, format, [rec]), enc)
+                    let res = call(upload(route, format, body).header("Content-Encoding", enc))
+                    assert res.status == 200
+                    idx += 1
+                }
+            }
+            olly.engine.Engine.flush()?
+
+            // Walk all 9 log rows across pages of 5 using next_cursor.
+            let total: u64 = 0
+            let cursor: Option<str> = .None
+            loop {
+                let q = match cursor {
+                    .Some(c) => "{\"signal\":\"logs\",\"order\":\"asc\",\"limit\":5,\"cursor\":\"$c\"}"
+                    .None => "{\"signal\":\"logs\",\"order\":\"asc\",\"limit\":5}"
+                }
+                let res = c_post("/query", q)
+                assert res.status == 200
+                total += c_row_count(res.body)?
+                cursor = c_next_cursor(res.body)?
+                if cursor.is_none() { break }
+            }
+            assert total == 9
+
+            // Group by service with count and count_distinct(body).
+            let g_res = c_post("/query", "{\"signal\":\"logs\",\"group_by\":[\"service\"],\"aggs\":[{\"fn\":\"count\"},{\"fn\":\"count_distinct\",\"field\":\"body\"}]}")
+            assert g_res.status == 200
+            let gs = c_abs_group_map(g_res.body)?
+            assert gs.len() == 3
+            let g_sum: u64 = 0
+            for g in gs {
+                assert g.1.len() == 2 && g.1[0] == g.1[1]
+                g_sum += g.1[0].to_u64()
+            }
+            assert g_sum == 9
+
+            // Time-bucketed group_by.
+            let b_res = c_post("/query", "{\"signal\":\"logs\",\"group_by\":[{\"bucket\":1000}],\"aggs\":[{\"fn\":\"count\"}]}")
+            assert b_res.status == 200 && c_bucket_keys_ok(b_res.body)?
+
+            // Body contains, icontains and token count aggregations.
+            assert c_single_count(c_post("/query", "{\"signal\":\"logs\",\"filter\":{\"contains\":[\"body\",\"gzip\"]},\"aggs\":[{\"fn\":\"count\"}]}").body)? == 3
+            assert c_single_count(c_post("/query", "{\"signal\":\"logs\",\"filter\":{\"icontains\":[\"body\",\"ZSTD\"]},\"aggs\":[{\"fn\":\"count\"}]}").body)? == 3
+            assert c_single_count(c_post("/query", "{\"signal\":\"logs\",\"filter\":{\"token\":[\"body\",\"codec\"]},\"aggs\":[{\"fn\":\"count\"}]}").body)? == 9
+
+            // GET /trace/{hex} returns all 6 spans and 9 correlated logs.
+            let tr = get("/trace/$TRACE_HEX")
+            assert tr.status == 200
+            let (spans, logs) = c_trace_counts(tr.body)?
+            assert spans == 6 && logs == 9
+        }
+    }
+}
+
+test "contract: live HTTP trace duration aggregations hit flushed DurTable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = olly.engine.Config { data_dir: dir.join("data")?, stable_sync: false }
+        let now = std.sys.Clock.wall().ns
+        let checkout_durs: Vec<i64> = []
+        let auth_durs: Vec<i64> = []
+        provide { olly.store.Store.Live(cfg.clone()), olly.engine.Engine.Live(cfg.query_memory_bytes), State.Live(100_000_000, HOUR_NS, 4), Api } {
+            let sent: u64 = 0
+            while sent < 4500 {
+                let batch: Vec<olly.core.Record> = []
+                for j in 0..500 {
+                    let i = sent + j
+                    let d = (1000 + (i * 37) % 100_000).to_i64()
+                    checkout_durs.push(d)
+                    batch.push(olly.core.Record { ts: now + i.to_i64() * 10, dur: d, num1: 2, service: "checkout", name: "POST /pay" })
+                }
+                let res = call(upload(.Traces, .Proto, encoded(.Traces, .Proto, batch)))
+                assert res.status == 200
+                sent += 500
+            }
+            let auth_batch: Vec<olly.core.Record> = []
+            for i in 0..40 {
+                let d = (500 + i * 111).to_i64()
+                auth_durs.push(d)
+                auth_batch.push(olly.core.Record { ts: now + i.to_i64() * 10, dur: d, num1: 2, service: "auth", name: "GET /me" })
+            }
+            let gz = c_compress(encoded(.Traces, .Json, auth_batch), "gzip")
+            assert call(upload(.Traces, .Json, gz).header("Content-Encoding", "gzip")).status == 200
+            olly.engine.Engine.flush()?
+            assert olly.engine.Engine.stats().segment_rows >= 4540
+
+            let q = "{\"signal\":\"traces\",\"group_by\":[\"service\"],\"aggs\":[{\"fn\":\"count\"},{\"fn\":\"sum\",\"field\":\"duration\"},{\"fn\":\"avg\",\"field\":\"duration\"},{\"fn\":\"min\",\"field\":\"duration\"},{\"fn\":\"max\",\"field\":\"duration\"},{\"fn\":\"quantile\",\"field\":\"duration\",\"q\":0.5},{\"fn\":\"quantile\",\"field\":\"duration\",\"q\":0.99}]}"
+            let res = c_post("/query", q)
+            assert res.status == 200
+            let groups = c_abs_group_map(res.body)?
+            assert groups.len() == 2
+
+            checkout_durs.sort_by { a, b => a.cmp(b) }
+            auth_durs.sort_by { a, b => a.cmp(b) }
+            for g in groups {
+                let exact = g.0 == "auth"
+                let ds = if exact { auth_durs.view_of() } else { checkout_durs.view_of() }
+                let want_sum: f64 = 0.0
+                for d in ds { want_sum += d.to_f64() }
+                let want_avg = want_sum / ds.len().to_f64()
+                let want_p50 = ds[olly.core.rank_of(0.5, ds.len()) - 1].to_f64()
+                let want_p99 = ds[olly.core.rank_of(0.99, ds.len()) - 1].to_f64()
+                assert g.1[0].to_u64() == ds.len()
+                assert g.1[1] == want_sum
+                assert abs_f(g.1[2] - want_avg) <= 1e-6 * want_avg
+                assert g.1[3] == ds[0].to_f64()
+                assert g.1[4] == ds[ds.len() - 1].to_f64()
+                if exact {
+                    assert g.1[5] == want_p50 && g.1[6] == want_p99
+                } else {
+                    assert abs_f(g.1[5] - want_p50) / want_p50 <= 0.01
+                    assert abs_f(g.1[6] - want_p99) / want_p99 <= 0.01
+                }
+            }
+        }
+    }
+}
+
+test "contract: live HTTP operational and error status codes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir1 = std.r#test.TempDir.with_prefix("ollys")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let cfg1 = olly.engine.Config { data_dir: dir1.join("data")?, stable_sync: false }
+        provide { olly.store.Store.Live(cfg1.clone()), olly.engine.Engine.Live(cfg1.query_memory_bytes), State.Live(100_000_000, HOUR_NS, 4), Api } {
+            let bad_json = c_post("/query", "{")
+            assert bad_json.status == 400 && text(bad_json).contains("\"code\":\"bad_query\"")
+            let bad_re = c_post("/query", "{\"signal\":\"logs\",\"filter\":{\"regex\":[\"body\",\"(\"]}}")
+            assert bad_re.status == 400 && text(bad_re).contains("\"code\":\"bad_query\"")
+
+            assert call(upload(.Ndjson, .Ndjson, c_unique_lines(50, 20))).status == 200
+            let oom = c_post("/query", "{\"signal\":\"logs\",\"group_by\":[\"body\"],\"aggs\":[{\"fn\":\"count\"}],\"max_memory_bytes\":1}")
+            assert oom.status == 422 && text(oom).contains("\"code\":\"memory_exceeded\"")
+
+            let cancel_ok = c_post("/query/42/cancel", "")
+            assert cancel_ok.status == 202 && cancel_ok.body.len() == 0
+            let cancel_bad = c_post("/query/0/cancel", "")
+            assert cancel_bad.status == 400 && text(cancel_bad).contains("\"code\":\"bad_query\"")
+
+            let stats = get("/stats")
+            assert stats.status == 200
+            assert text(stats).contains("\"active_queries\":0") && text(stats).contains("\"integrity_errors\":0")
+            let metrics = get("/metrics")
+            assert metrics.status == 200 && text(metrics).contains("olly_ingest_rows_logs_total 50")
+        }
+
+        // 413 too_large from Store.Live (State.Live ceiling stays high so ingest_gate passes).
+        let dir2 = std.r#test.TempDir.with_prefix("ollys")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        let cfg2 = olly.engine.Config { data_dir: dir2.join("data")?, max_memory_bytes: 65_536, stable_sync: false }
+        provide { olly.store.Store.Live(cfg2.clone()), olly.engine.Engine.Live(cfg2.query_memory_bytes), State.Live(100_000_000, HOUR_NS, 4), Api } {
+            let big = call(upload(.Ndjson, .Ndjson, c_unique_lines(300, 300)))
+            assert big.status == 413 && text(big).contains("\"code\":\"too_large\"")
+            assert c_single_count(c_post("/query", "{\"signal\":\"logs\",\"aggs\":[{\"fn\":\"count\"}]}").body)? == 0
+            assert call(upload(.Ndjson, .Ndjson, c_unique_lines(2, 16))).status == 200
+        }
+
+        // 507 disk_full with evict_oldest = false leaves prior rows queryable.
+        let dir3 = std.r#test.TempDir.with_prefix("ollys")?
+        defer std.r#test.TempDir.close_quiet(move dir3)
+        let cfg3 = olly.engine.Config { data_dir: dir3.join("data")?, max_disk_bytes: 32_768, evict_oldest: false, stable_sync: false }
+        provide { olly.store.Store.Live(cfg3.clone()), olly.engine.Engine.Live(cfg3.query_memory_bytes), State.Live(100_000_000, HOUR_NS, 4), Api } {
+            assert call(upload(.Ndjson, .Ndjson, c_unique_lines(2, 16))).status == 200
+            let full = call(upload(.Ndjson, .Ndjson, c_unique_lines(150, 300)))
+            assert full.status == 507 && text(full).contains("\"code\":\"disk_full\"")
+            let ready = get("/readyz")
+            assert ready.status == 503 && text(ready) == "read only\n"
+            assert c_single_count(c_post("/query", "{\"signal\":\"logs\",\"aggs\":[{\"fn\":\"count\"}]}").body)? == 2
+        }
+    }
+}

@@ -1,0 +1,247 @@
+namespace olly.seg
+
+priv fn cs_find(s: Segment, open: [bool], needle: [u8], ci: bool, mut sc: Scratch) -> StreamCount needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    s.count_streams(
+        0, open, needle, mut sc
+        { data => olly.core.find_sub(data, needle, ci) < data.len() }
+        { data, offs, mut hits =>
+            olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+            for i in 0..offs.len() - 1 {
+                let entry = data[offs[i].to_u64()..offs[i + 1].to_u64()]
+                if olly.core.find_sub(entry, needle, ci) < entry.len() { set_bit(mut hits, i) }
+            }
+        }
+    )?
+}
+
+priv fn cs_expected(templates: olly.core.StrList, ids: [u32], vars: olly.core.StrList, first: [u32], open: [bool], needle: [u8], ci: bool) -> u64 {
+    let want: u64 = 0
+    for i in 0..ids.len() {
+        let tid = ids[i].to_u64()
+        if tid >= open.len() || !open[tid] { continue }
+        let hit = false
+        for v in first[i]..first[i + 1] {
+            let entry = vars.entry(v.to_u64())
+            if olly.core.find_sub(entry, needle, ci) < entry.len() { hit = true }
+        }
+        if hit { want += 1 }
+    }
+    want
+}
+
+priv fn corrupt_body_ids(path: str, s: Segment) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(c) = s.chunk(0, C_BODY_IDS) else { return }
+    let off = c.offset().n
+    let len = c.stored_len.to_u64()
+    assert len > 0
+    let raw = std.sys.Fs.read(path)?
+    for i in off..off + len { raw[i] ^= 0xFF }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, off, raw[off..off + len])?
+}
+
+priv fn stream_of_template(s: Segment, templates: olly.core.StrList, marker: str, mut sc: Scratch) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, SegError } {
+    let .Some(c) = s.chunk(0, C_BODY_VARS) else { fail bad("missing C_BODY_VARS") }
+    open_vars(s, c, templates.len(), mut sc)?
+    for e in 0..templates.len() {
+        if olly.core.find_sub(templates.entry(e), marker, false) < templates.entry(e).len() {
+            let sid = sc.slots.stream[sc.slots.first[e].to_u64()].to_u64()
+            return (e, sid)
+        }
+    }
+    fail bad("template marker not found")
+}
+
+test "count_streams returns NeedIds on batch segments and Exact(0) without C_BODY_VARS" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let recs: Vec<olly.core.Record> = Vec.from_fn(20) { i => olly.core.Record { ts: i.to_i64(), seq: i + 1, body: "item-$i" } }
+        let batch_seg = NewBatch.of(.Logs, buf_of(recs, 0)).number(0)
+        defer Segment.close(move batch_seg)
+        assert cs_find(batch_seg, [true], "item-3", false, mut Scratch.new())? == .NeedIds
+
+        let empties: Vec<olly.core.Record> = Vec.from_fn(20) { i => olly.core.Record { ts: i.to_i64(), seq: i + 1, body: "" } }
+        let _ = write_batches("/cs_empty.seg", olly.core.Signal.Logs, 1, [buf_of(empties, 0)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: 20 })?
+        let s = Segment.open("/cs_empty.seg")?
+        defer Segment.close(move s)
+        assert cs_find(s, [true], "anything", false, mut Scratch.new())? == .Exact(0)
+    }
+}
+
+test "count_streams returns Exact across all six forms without reading C_BODY_IDS" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let per_form: u64 = 400
+        let recs: Vec<olly.core.Record> = []
+        let seq: u64 = 1
+        for i in 0..per_form {
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "kwords:item_${i % 20} ok" })
+            seq += 1
+        }
+        for i in 0..per_form {
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "kdecim=${100 + i} ok" })
+            seq += 1
+        }
+        let hex_sample = std.enc.hex_str(le8(std.hash.mix64(7)))
+        for i in 0..per_form {
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "khexxx/${std.enc.hex_str(le8(std.hash.mix64(i)))} ok" })
+            seq += 1
+        }
+        for i in 0..per_form {
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "kprefx#pfx_${10000 + i} ok" })
+            seq += 1
+        }
+        for i in 0..per_form {
+            let a = 'g' + (i % 20).to_u8()
+            let b = 'g' + ((i / 20) % 20).to_u8()
+            let fx = std.text.from_utf8_lossy([a, b, '1'])
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "kfixed@$fx ok" })
+            seq += 1
+        }
+        for i in 0..per_form {
+            let a = 'g' + (i % 20).to_u8()
+            let pad = "x".repeat(i % 10)
+            let tx = std.text.from_utf8_lossy([a])
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "ktextt~$tx$pad${i}z ok" })
+            seq += 1
+        }
+        let path = "/cs_forms.seg"
+        let _ = write_batches(path, olly.core.Signal.Logs, 1, [buf_of(recs, 0)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: recs.len() })?
+        let s = Segment.open(path)?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        let templates = olly.core.StrList.new()
+        let ids: Vec<u32> = []
+        let vars = olly.core.StrList.new()
+        let first: Vec<u32> = []
+        s.read_templates(0, mut sc, mut templates)?
+        s.read_template_ids(0, mut sc, mut ids)?
+        s.read_body_vars_of(0, templates, ids, mut sc, mut vars)?
+        first_vars(templates, ids, vars.len(), mut first)?
+
+        let cases: [(str, u8, str, bool); 6] = [
+            ("kwords", FORM_WORDS, "item_7", true),
+            ("kdecim", FORM_DECIMAL, "23", false),
+            ("khexxx", FORM_HEX, hex_sample[2..10].clone(), false),
+            ("kprefx", FORM_PREFIXED, "10042", false),
+            ("kfixed", FORM_FIXED, "hh1", false),
+            ("ktextt", FORM_TEXT, "xx12z", false),
+        ]
+        // Compute expected counts and verify each template chose its intended variable form before corrupting C_BODY_IDS.
+        let wants: Vec<(u64, u64)> = []
+        for c in cases {
+            let (e, sid) = stream_of_template(s, templates, c.0, mut sc)?
+            assert form_of(sc.slots.kind[sid]) == c.1
+            let open = Vec.filled(templates.len(), false)
+            open[e] = true
+            let want = cs_expected(templates, ids, vars, first, open, c.2, c.3)
+            assert want > 0
+            wants.push((e, want))
+        }
+        // Corrupt C_BODY_IDS so any direct path touching it fails checksum.
+        corrupt_body_ids(path, s)?
+        let id_failed = false
+        s.read_template_ids(0, mut sc, mut []) catch {
+            std.sys.IoError { .. } | SegError { .. } => id_failed = true
+        }
+        assert id_failed
+        for i in 0..cases.len() {
+            let open = Vec.filled(templates.len(), false)
+            open[wants[i].0] = true
+            assert cs_find(s, open, cases[i].2, cases[i].3, mut sc)? == .Exact(wants[i].1)
+        }
+    }
+}
+
+test "count_streams handles indirect multi-slot and shared-stream templates without double-counting" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let recs: Vec<olly.core.Record> = []
+        let seq: u64 = 1
+        // Multi-slot template: matching in both slots on the same row must count once.
+        for i in 0..400 {
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "mpair x${i % 10} x${(i / 10) % 10}" })
+            seq += 1
+        }
+        // Two templates sharing identical LONG (6-byte) prefix and 1-byte suffix around their variable.
+        for i in 0..300 {
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "alpha shared item_${i % 15} end" })
+            seq += 1
+        }
+        for i in 0..300 {
+            recs.push(olly.core.Record { ts: seq.to_i64(), seq, body: "beta shared item_${i % 15} end" })
+            seq += 1
+        }
+        let path = "/cs_ind.seg"
+        let _ = write_batches(path, olly.core.Signal.Logs, 1, [buf_of(recs, 0)], std.i64.MIN, std.i64.MAX, WriteOptions { rg_rows: recs.len() })?
+        let s = Segment.open(path)?
+        defer Segment.close(move s)
+        let sc = Scratch.new()
+        let templates = olly.core.StrList.new()
+        let ids: Vec<u32> = []
+        let vars = olly.core.StrList.new()
+        let first: Vec<u32> = []
+        s.read_templates(0, mut sc, mut templates)?
+        s.read_template_ids(0, mut sc, mut ids)?
+        s.read_body_vars_of(0, templates, ids, mut sc, mut vars)?
+        first_vars(templates, ids, vars.len(), mut first)?
+
+        let (e_pair, _) = stream_of_template(s, templates, "mpair", mut sc)?
+        let (e_alpha, s_alpha) = stream_of_template(s, templates, "alpha", mut sc)?
+        let (e_beta, s_beta) = stream_of_template(s, templates, "beta", mut sc)?
+        assert s_alpha == s_beta
+
+        // Multi-slot open template: x3 matches slot 0 (40), slot 1 (40), overlap (4) => 76 rows, not 80.
+        let open_pair = Vec.filled(templates.len(), false)
+        open_pair[e_pair] = true
+        let want_pair = cs_expected(templates, ids, vars, first, open_pair, "x3", false)
+        assert want_pair == 76
+        assert cs_find(s, open_pair, "x3", false, mut sc)? == .WithIds(want_pair)
+
+        // Shared indirect stream with hits in the open template counts only open template rows.
+        let open_alpha = Vec.filled(templates.len(), false)
+        open_alpha[e_alpha] = true
+        let want_alpha = cs_expected(templates, ids, vars, first, open_alpha, "item_4", false)
+        assert want_alpha == 20
+        assert cs_find(s, open_alpha, "item_4", false, mut sc)? == .WithIds(want_alpha)
+
+        // Shared indirect stream with 0 hits returns Exact(0) without reading C_BODY_IDS.
+        corrupt_body_ids(path, s)?
+        assert cs_find(s, open_alpha, "zzz-miss", false, mut sc)? == .Exact(0)
+    }
+}
+
+priv fn raw_words_stream(words: [str], counts: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(words.len().to_u16())
+    out.push_byte(NO_FILTER)
+    let list = olly.core.StrList.new()
+    for w in words { olly.core.list_push(mut list, w) }
+    put_list(mut out, list, mut [], mut [])
+    put_ints(mut out, counts, mut [])
+    out
+}
+
+priv fn run_count_words(raw: [u8], n: u64, needle: [u8]) -> u64 fails { SegError } {
+    let z = lazy_new()
+    lazy_bytes(mut z, raw)
+    count_in_words(
+        mut z, 0, n, needle, mut [], mut [], mut []
+        { data, offs, mut hits =>
+            olly.core.fill_all(mut hits, words_for(offs.len() - 1), 0u64)
+            for i in 0..offs.len() - 1 {
+                let entry = data[offs[i].to_u64()..offs[i + 1].to_u64()]
+                if olly.core.find_sub(entry, needle, false) < entry.len() { set_bit(mut hits, i) }
+            }
+        }
+    )?
+}
+
+test "FORM_WORDS rejects mismatched or truncated per-word counts without trapping" {
+    let ok = raw_words_stream(["hit", "miss"], [4, 6])
+    assert run_count_words(ok, 10, "hit")? == 4
+    // Sum < n.
+    assert (try run_count_words(raw_words_stream(["hit", "miss"], [3, 4]), 10, "hit")) is .Err(_)
+    // Sum > n.
+    assert (try run_count_words(raw_words_stream(["hit", "miss"], [6, 6]), 10, "hit")) is .Err(_)
+    // Truncated inside word counts.
+    assert (try run_count_words(ok[..ok.len() - 1], 10, "hit")) is .Err(_)
+}

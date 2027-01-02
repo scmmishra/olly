@@ -1,0 +1,254 @@
+namespace olly.engine
+
+priv fn assert_agrees(q: olly.core.Query, recs: [olly.core.Record]) needs { Engine } {
+    assert agrees(q, recs, std.i64.MIN)
+}
+
+priv fn find_signal_seg(seg_dir: str, prefix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(seg_dir)? {
+        if e.name.starts_with(prefix) && e.name.ends_with(".seg") {
+            return std.path.join(seg_dir, e.name)
+        }
+    }
+    fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: seg_dir.clone() }
+}
+
+priv fn verify_durs(t: Truth, mid_lo: i64, mid_hi: i64, exact_tiny_p99: f64) needs { Engine } {
+    let recs = t.traces.view_of()
+    // Ungrouped summary + quantile.
+    let q_all = olly.core.Query {
+        signal: .Traces, start: std.i64.MIN, end: std.i64.MAX
+        aggs: [
+            olly.core.Agg { func: .Count }
+            olly.core.Agg { func: .Sum, field: .Some(.Dur) }
+            olly.core.Agg { func: .Avg, field: .Some(.Dur) }
+            olly.core.Agg { func: .Min, field: .Some(.Dur) }
+            olly.core.Agg { func: .Max, field: .Some(.Dur) }
+            olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.5 }
+            olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.99 }
+        ]
+    }
+    assert_agrees(q_all, recs)
+
+    // Grouped by service: exercises big-svc sketch (> 4096) alongside tiny-svc exact (<= 4096).
+    let q_svc = olly.core.Query {
+        signal: .Traces, start: std.i64.MIN, end: std.i64.MAX
+        group_by: [.Field(.Service)]
+        aggs: [
+            olly.core.Agg { func: .Count }
+            olly.core.Agg { func: .Avg, field: .Some(.Dur) }
+            olly.core.Agg { func: .Min, field: .Some(.Dur) }
+            olly.core.Agg { func: .Max, field: .Some(.Dur) }
+            olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.99 }
+        ]
+    }
+    assert_agrees(q_svc, recs)
+    let gres = Engine.query_groups(q_svc) catch { _ => { assert false; return } }
+    let saw_tiny = false
+    for g in gres.groups {
+        if g.key.len() == 1 && g.key[0] is .Some(.Str(svc)) && svc == "tiny-svc" {
+            assert g.vals[4] == .Some(exact_tiny_p99)
+            saw_tiny = true
+        }
+    }
+    assert saw_tiny
+
+    let json = std.bytes.Bytes.new()
+    Engine.query_groups_json(q_svc, mut json) catch { _ => { assert false; return } }
+    assert std.text.from_utf8_lossy(json).starts_with("{\"groups\":[")
+
+    // Filtered multi-key group query.
+    let q_filt = olly.core.Query {
+        signal: .Traces, start: std.i64.MIN, end: std.i64.MAX
+        filter: .Cmp { field: .Num1, op: .Ge, value: .Int(1) }
+        group_by: [.Field(.Service), .Field(.Name)]
+        aggs: [olly.core.Agg { func: .Count }, olly.core.Agg { func: .Avg, field: .Some(.Dur) }]
+    }
+    assert_agrees(q_filt, recs)
+
+    // Partial time-range query slicing across segment boundaries.
+    let q_win = olly.core.Query {
+        signal: .Traces, start: mid_lo, end: mid_hi
+        group_by: [.Field(.Service)]
+        aggs: [olly.core.Agg { func: .Count }, olly.core.Agg { func: .Sum, field: .Some(.Dur) }, olly.core.Agg { func: .Quantile, field: .Some(.Dur), q: 0.95 }]
+    }
+    assert_agrees(q_win, recs)
+}
+
+test "e2e: DurTable trace duration aggregations across flush, join compaction and restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye2e")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("data")?
+        // compact_rows=10000 => rewrite_rows=1250; flushing 3 batches of 2000 forces join_segments.
+        let cfg = Config { data_dir: data.clone(), compact_rows: 10_000, stable_sync: false }
+        let r = std.rand.seeded(42)
+        let names: [str; 3] = ["GET", "POST", "op-2"]
+        let total: u64 = 6250
+        let recs: Vec<olly.core.Record> = []
+        let tiny_durs: Vec<i64> = []
+        let big_left: u64 = 4700
+        let tiny_left: u64 = 50
+        for i in 0..total {
+            let svc = if tiny_left > 0 && i % 120 == 10 {
+                tiny_left -= 1
+                "tiny-svc"
+            } else if big_left > 0 && (i % 4 != 0 || total - i <= big_left) {
+                big_left -= 1
+                "big-svc"
+            } else {
+                "mid-svc"
+            }
+            let dur: i64 = match r.below(12) {
+                0 => 0
+                1 => -(r.below(500).to_i64() + 1)
+                _ => r.below(100_000).to_i64() + 1
+            }
+            if svc == "tiny-svc" { tiny_durs.push(dur) }
+            recs.push(olly.core.Record {
+                ts: 1_000_000 + i.to_i64() * 100
+                dur
+                num1: r.below(4).to_u8()
+                num2: r.below(3).to_u8()
+                service: svc.clone()
+                name: names[r.below(3)].clone()
+            })
+        }
+        assert tiny_durs.len() == 50
+        tiny_durs.sort_by { a, b => a.cmp(b) }
+        let exact_tiny_p99 = tiny_durs[olly.core.rank_of(0.99, tiny_durs.len()) - 1].to_f64()
+        let mid_lo = recs[1500].ts
+        let mid_hi = recs[4500].ts
+
+        let t = Truth {}
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            for b in 0..3 {
+                send(mut t, .Traces, recs[b * 2000..(b + 1) * 2000])?
+                Engine.flush()?
+            }
+            send(mut t, .Traces, recs[6000..6150])?
+            verify_durs(t, mid_lo, mid_hi, exact_tiny_p99)
+
+            Engine.flush()?
+            let compacted: u64 = 0
+            loop {
+                let rep = Engine.tick()?
+                if rep.compacted_segments == 0 { break }
+                compacted += rep.compacted_segments
+            }
+            assert compacted >= 3
+            let seg_path = find_signal_seg(std.path.join(data, "seg"), "traces-")?
+            let seg = olly.seg.Segment.open(seg_path) catch { _ => { assert false; return } }
+            let has_durs = seg.meta.durs.len > 0
+            olly.seg.Segment.close(move seg)
+            assert has_durs
+
+            send(mut t, .Traces, recs[6150..])?
+            verify_durs(t, mid_lo, mid_hi, exact_tiny_p99)
+            let st = Engine.stats()
+            assert st.integrity_errors == 0 && st.active_queries == 0
+        }
+
+        // Reopen fresh Store.Live + Engine.Live on the same data directory (WAL replay + compacted DurTable).
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            verify_durs(t, mid_lo, mid_hi, exact_tiny_p99)
+            let st = Engine.stats()
+            assert st.integrity_errors == 0 && st.active_queries == 0
+        }
+    }
+}
+
+priv fn verify_body_counts(t: Truth, mid_lo: i64, mid_hi: i64) needs { Engine } {
+    let recs = t.logs.view_of()
+    let filters: [olly.core.Filter; 11] = [
+        .Contains { field: .Body, needle: "word-17", ci: false }
+        .Contains { field: .Body, needle: "WORD-17", ci: true }
+        .Contains { field: .Body, needle: "uniq-42-", ci: false }
+        .Contains { field: .Body, needle: "a3", ci: false }
+        .Contains { field: .Body, needle: "static alert", ci: false }
+        .Contains { field: .Body, needle: "zzz-none", ci: false }
+        .Token { field: .Body, token: "word-17" }
+        .Token { field: .Body, token: "static" }
+        .Token { field: .Body, token: "a3" }
+        .Prefix { field: .Body, needle: "svc word-17", ci: false }
+        .Prefix { field: .Body, needle: "raw uniq-42-", ci: false }
+    ]
+    for f in filters {
+        assert_agrees(olly.core.Query { signal: .Logs, start: std.i64.MIN, end: std.i64.MAX, filter: f.clone(), aggs: [olly.core.Agg { func: .Count }] }, recs)
+        assert_agrees(olly.core.Query { signal: .Logs, start: std.i64.MIN, end: std.i64.MAX, filter: f.clone(), group_by: [.Field(.Service)], aggs: [olly.core.Agg { func: .Count }] }, recs)
+        assert_agrees(olly.core.Query { signal: .Logs, start: mid_lo, end: mid_hi, filter: f.clone(), group_by: [.Bucket(1000)], aggs: [olly.core.Agg { func: .Count }] }, recs)
+    }
+    // Compound and / or / not filters.
+    let f_and = olly.core.Filter.And([
+        .Contains { field: .Body, needle: "word-17", ci: false }
+        .Cmp { field: .Service, op: .Eq, value: .Str("api") }
+    ])
+    let f_or = olly.core.Filter.Or([
+        .Contains { field: .Body, needle: "word-17", ci: false }
+        .Contains { field: .Body, needle: "uniq-42-", ci: false }
+    ])
+    let f_not = olly.core.Filter.Not(Box.new(.Contains { field: .Body, needle: "word-17", ci: false }))
+    for f in [f_and, f_or, f_not] {
+        assert_agrees(olly.core.Query { signal: .Logs, start: std.i64.MIN, end: std.i64.MAX, filter: f.clone(), aggs: [olly.core.Agg { func: .Count }] }, recs)
+    }
+}
+
+test "e2e: multi-row-group count_streams body counts across flush, join compaction and restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ollye2e")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("data")?
+        // compact_rows=4000 => rewrite_rows=500; flushing 6 batches of 600 joins into >= 5 row groups.
+        let cfg = Config { data_dir: data.clone(), compact_rows: 4_000, stable_sync: false }
+        let svcs: [str; 3] = ["api", "web", "worker"]
+        let total: u64 = 3800
+        let recs: Vec<olly.core.Record> = Vec.from_fn(total) { i =>
+            let body = match i % 5 {
+                0 => "svc word-${i % 40} ok"
+                1 => "raw uniq-${i}-${std.hash.mix64(i)}!"
+                2 => "pair a${i % 10} b${i % 12}"
+                3 => "static alert fired"
+                _ => ""
+            }
+            olly.core.Record { ts: 1_000_000 + i.to_i64() * 100, service: svcs[i % 3].clone(), body }
+        }
+        let mid_lo = recs[700].ts
+        let mid_hi = recs[3100].ts
+
+        let t = Truth {}
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            for b in 0..6 {
+                send(mut t, .Logs, recs[b * 600..(b + 1) * 600])?
+                Engine.flush()?
+            }
+            send(mut t, .Logs, recs[3600..3700])?
+            verify_body_counts(t, mid_lo, mid_hi)
+
+            Engine.flush()?
+            let compacted: u64 = 0
+            loop {
+                let rep = Engine.tick()?
+                if rep.compacted_segments == 0 { break }
+                compacted += rep.compacted_segments
+            }
+            assert compacted >= 4
+            let seg_path = find_signal_seg(std.path.join(data, "seg"), "logs-")?
+            let seg = olly.seg.Segment.open(seg_path) catch { _ => { assert false; return } }
+            let groups = seg.group_count()
+            olly.seg.Segment.close(move seg)
+            assert groups >= 5
+
+            send(mut t, .Logs, recs[3700..])?
+            verify_body_counts(t, mid_lo, mid_hi)
+            let st = Engine.stats()
+            assert st.integrity_errors == 0 && st.active_queries == 0
+        }
+
+        // Reopen fresh Store.Live + Engine.Live on the same data directory.
+        provide { olly.store.Store.Live(cfg.clone()), Engine.Live(cfg.query_memory_bytes) } {
+            verify_body_counts(t, mid_lo, mid_hi)
+            let st = Engine.stats()
+            assert st.integrity_errors == 0 && st.active_queries == 0
+        }
+    }
+}

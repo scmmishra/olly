@@ -91,8 +91,8 @@ check "rows come back in time order" "$ROWS" '[r["body"] for r in d["rows"]] == 
 R=$(query '{"signal":"logs","filter":{"eq":["code",500]}}')
 check "a filter on an attribute" "$R" '[r["body"] for r in d["rows"]] == ["tail me please"]'
 GROUPS_QUERY='{"signal":"logs","group_by":["service"],"aggs":[{"fn":"count"},{"fn":"max","field":"code"}]}'
-R=$(query "$GROUPS_QUERY")
-check "groups" "$R" '[(g["key"], g["values"]) for g in d["groups"]] == [(["api"], [2, 500]), (["web"], [2, 7])]'
+GROUP_ROWS=$(query "$GROUPS_QUERY")
+check "groups" "$GROUP_ROWS" '[(g["key"], g["values"]) for g in d["groups"]] == [(["api"], [2, 500]), (["web"], [2, 7])]'
 SPANS=$(curl -sSf "$URL/trace/$TRACE")
 check "/trace returns the span and its log" "$SPANS" 'len(d["spans"]) == 1 and d["spans"][0]["duration"] == 5000 and [r["body"] for r in d["logs"]] == ["hello world"]'
 CODE=$(curl -s -o "$WORK/bad" -w '%{http_code}' -d '{"signal":"logs","filter":{"regex":["body","("]}}' "$URL/query")
@@ -125,13 +125,27 @@ wait "$TAIL_PID" 2>/dev/null || true
 TAIL_PID=
 start
 [ "$(query "$ROWS_QUERY")" = "$ROWS" ] || fail "rows differ after a restart"
+[ "$(query "$GROUPS_QUERY")" = "$GROUP_ROWS" ] || fail "groups differ after a restart"
 [ "$(curl -sSf "$URL/trace/$TRACE")" = "$SPANS" ] || fail "the trace differs after a restart"
-ok "a restart brings the same rows back"
+ok "a restart brings the same rows and groups back"
+python3 "$(dirname "$0")/smoke_e2e.py" proto-gzip "$PORT" || fail "proto/gzip ingest check failed"
+python3 "$(dirname "$0")/smoke_e2e.py" http-contracts "$PORT" || fail "HTTP contracts check failed"
+stop
+
+# ---- flushed DurTable traces ----
+SMALL=(--max-memory-bytes 4194304)
+start "${SMALL[@]}"
+python3 "$(dirname "$0")/smoke_e2e.py" traces-send "$PORT" "$NOW" || fail "flushed trace send failed"
+ls "$DATA"/seg/traces-*.seg >/dev/null 2>&1 || fail "expected flushed traces-*.seg file"
+ok "flushed trace segment created"
+python3 "$(dirname "$0")/smoke_e2e.py" traces-check "$PORT" || fail "trace duration aggregation check failed before restart"
+stop
+start "${SMALL[@]}"
+python3 "$(dirname "$0")/smoke_e2e.py" traces-check "$PORT" || fail "trace duration aggregation check failed after restart"
 stop
 
 # ---- kill -9 ----
 # The memory ceiling makes memtables of 1 MiB, so the kill also hits flushes.
-SMALL=(--max-memory-bytes 4194304)
 for i in $(seq "$BURSTS"); do
     start "${SMALL[@]}"
     python3 "$(dirname "$0")/burst.py" send "$PORT" "$i" "$WORK/acked" &
